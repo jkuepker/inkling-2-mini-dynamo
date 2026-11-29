@@ -1,0 +1,195 @@
+#pragma once
+
+// src/kernels/moe_dispatch.hpp — Module 2 (`kernels-moe-gemm`) Pure-C++20 Dispatcher
+// Composed into the concrete `KernelRegistry` by Worker 4 (`model-and-dspark`) per #37.
+// Zero Objective-C leakage: safe to include from pure `.cpp` translation units.
+
+#include "dynamo/kernels.hpp"
+
+namespace dynamo {
+
+class MoeDispatcher {
+public:
+    MoeDispatcher() = default;
+    ~MoeDispatcher() = default;
+
+    MoeDispatcher(const MoeDispatcher&) = delete;
+    MoeDispatcher& operator=(const MoeDispatcher&) = delete;
+
+    Status init(MetalDevice& device);
+
+    // Phase 10 zero-frozen-edit tree topology ABI (R=2..16):
+    void set_tree_topology(const int8_t parent[16],
+                           const uint32_t pos_lane[16],
+                           const uint32_t ancestor_mask[16],
+                           uint32_t R);
+    void clear_tree_topology();
+
+    // Core 6 `KernelRegistry` methods owned by Module 2 (`kernels-moe-gemm`):
+    void encode_in_proj(MetalCommandStream& s, const InProjDispatch& p);
+    void encode_wo_proj(MetalCommandStream& s, const WoProjDispatch& p);
+    void encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p);
+    void encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedTailDispatch& p);
+    void encode_head_screen_greedy(MetalCommandStream& s, const HeadScreenDispatch& p);
+    void encode_lm_head_full(MetalCommandStream& s, const LmHeadFullDispatch& p);
+
+    // Reusable single-matrix GEMV / NAX GEMM dispatcher (used for wo_ud, wr, sink, controllers):
+    void encode_dense_linear(MetalCommandStream& s,
+                             const QuantWeightView& w,
+                             const BufferView& x,
+                             const BufferView& gate,
+                             const BufferView& y,
+                             uint32_t num_rows,
+                             bool f32_out,
+                             bool fuse_gate,
+                             bool exact_rows);
+
+    // Opt-in range-guarded (`<= 65504`) `half` NAX FP8 GEMM path:
+    void encode_half_fp8_nax(MetalCommandStream& s,
+                             const QuantWeightView& w_fp8,
+                             const BufferView& x_bf16,
+                             const BufferView& scratch_half_x,
+                             const BufferView& y,
+                             uint32_t num_rows,
+                             bool f32_out);
+
+private:
+    bool alloc_nax_scratch(MetalCommandStream& s,
+                           uint64_t x_bytes,
+                           uint64_t sc_bytes,
+                           BufferView* out_x,
+                           BufferView* out_sc);
+
+    bool initialized_ = false;
+    uint32_t aux_ring_idx_ = 0;
+    uint64_t nax_x_off_    = 0;
+    uint64_t nax_scale_off_ = 0;
+
+    // Persistent internal scratch buffers allocated once at `init()` (zero runtime allocs!):
+    MetalBuffer screen_logits_buf_; // 12.5 MiB F32 scratch for HeadScreen Stage 1 (R <= 16) & fallback
+    MetalBuffer moe_aux_buf_;       // 4 MiB internal union/grouping/HeadScreen ring workspace
+    MetalBuffer nax_x_buf_;         // 32 MiB bumping ring for range-guarded `half` / pre-gated BF16 NAX inputs
+    MetalBuffer nax_scale_buf_;     // 1 MiB bumping ring for lossless `2^k` per-row scales (up to T=32768)
+    MetalBuffer dummy_buf_;         // 256 B resident zero buffer for optional bindings
+
+    // MoE pipelines (`nvfp4_moe.metal` & `mxfp8_moe.metal`)
+    MetalPipeline p_moe_build_union_;
+    MetalPipeline p_moe_split_union_w4_;
+    MetalPipeline p_moe_group_pairs_;
+    MetalPipeline p_moe_gather_x_sorted_;
+    MetalPipeline p_moe_gather_x_sorted_f16_;
+    MetalPipeline p_moe_gather_tail_;
+    MetalPipeline p_moe_combine_prefill_;
+
+    MetalPipeline p_nv_w13_r1_;
+    MetalPipeline p_nv_w2_r1_;
+    MetalPipeline p_nv_w13_union_r4_;
+    MetalPipeline p_nv_w13_union_r8_;
+    MetalPipeline p_nv_w13_union_;
+    MetalPipeline p_nv_w2_union_r4_;
+    MetalPipeline p_nv_w2_union_r8_;
+    MetalPipeline p_nv_w2_union_;
+    MetalPipeline p_nv_w2_tail_mr_;
+    MetalPipeline p_nv_nax_gu_16_, p_nv_nax_gu_, p_nv_nax_gu_64_;
+    MetalPipeline p_nv_nax_dn_16_, p_nv_nax_dn_, p_nv_nax_dn_64_;
+
+    MetalPipeline p_mx_w13_r1_;
+    MetalPipeline p_mx_w2_r1_;
+    MetalPipeline p_mx_w13_union_r4_;
+    MetalPipeline p_mx_w13_union_r8_;
+    MetalPipeline p_mx_w13_union_;
+    MetalPipeline p_mx_w2_union_r4_;
+    MetalPipeline p_mx_w2_union_r8_;
+    MetalPipeline p_mx_w2_union_;
+    MetalPipeline p_mx_w2_tail_mr_;
+    MetalPipeline p_mx_nax_gu_16_, p_mx_nax_gu_, p_mx_nax_gu_64_;
+    MetalPipeline p_mx_nax_dn_16_, p_mx_nax_dn_, p_mx_nax_dn_64_;
+    MetalPipeline p_mx_nax_gu_f16_32_, p_mx_nax_gu_f16_64_;
+    MetalPipeline p_mx_nax_dn_f16_32_, p_mx_nax_dn_f16_64_;
+
+    // Dense GEMV pipelines (`dense_proj.metal`)
+    MetalPipeline p_dense_bf16_bf16_m1_, p_dense_bf16_bf16_m8_;
+    MetalPipeline p_dense_bf16_f32_m1_,  p_dense_bf16_f32_m8_;
+    MetalPipeline p_dense_p12_bf16_m1_,  p_dense_p12_bf16_m8_;
+    MetalPipeline p_dense_p12_f32_m1_,   p_dense_p12_f32_m8_;
+    MetalPipeline p_dense_fp8_bf16_m1_,  p_dense_fp8_bf16_m8_;
+    MetalPipeline p_dense_fp8_f32_m1_,   p_dense_fp8_f32_m8_;
+    MetalPipeline p_dense_nvfp4_bf16_m1_,p_dense_nvfp4_bf16_m8_;
+    MetalPipeline p_dense_nvfp4_f32_m1_, p_dense_nvfp4_f32_m8_;
+
+    MetalPipeline p_inproj_uni_bf16_m1_, p_inproj_uni_bf16_m8_;
+    MetalPipeline p_inproj_uni_p12_m1_,  p_inproj_uni_p12_m8_;
+    MetalPipeline p_inproj_uni_fp8_m1_,  p_inproj_uni_fp8_m8_;
+    MetalPipeline p_inproj_main_fp8_m1_, p_inproj_main_fp8_m8_;
+    MetalPipeline p_inproj_main_nv_m1_,  p_inproj_main_nv_m8_;
+    MetalPipeline p_kv_taps_bf16_m1_,    p_kv_taps_bf16_m8_;
+    MetalPipeline p_kv_taps_p12_m1_,     p_kv_taps_p12_m8_;
+    MetalPipeline p_kv_taps_fp8_m1_,     p_kv_taps_fp8_m8_;
+
+    MetalPipeline p_lm_head_bf16_m1_,    p_lm_head_bf16_m8_,  p_lm_head_bf16_m16_;
+    MetalPipeline p_lm_head_p12_m1_,     p_lm_head_p12_m8_,   p_lm_head_p12_m16_;
+    MetalPipeline p_lm_head_fp8_m1_,     p_lm_head_fp8_m8_,   p_lm_head_fp8_m16_;
+    MetalPipeline p_lm_head_nvfp4_m1_,   p_lm_head_nvfp4_m8_, p_lm_head_nvfp4_m16_;
+
+    // NAX GEMM pipelines (`nax_gemm.metal`)
+    MetalPipeline p_nax_bf16_bf16_64_,   p_nax_bf16_bf16_32_;
+    MetalPipeline p_nax_bf16_f32_64_,    p_nax_bf16_f32_32_;
+    MetalPipeline p_nax_bf16_gated_;
+    MetalPipeline p_nax_p12_gated_bf16_;
+    MetalPipeline p_nax_fp8_gated_bf16_;
+    MetalPipeline p_nax_nvfp4_gated_bf16_;
+    MetalPipeline p_nax_p12_bf16_,       p_nax_p12_f32_;
+    MetalPipeline p_nax_fp8_bf16_,       p_nax_fp8_f32_;
+    MetalPipeline p_nax_nvfp4_bf16_,     p_nax_nvfp4_f32_;
+    MetalPipeline p_nax_inproj_uni_bf16_;
+    MetalPipeline p_nax_inproj_uni_p12_;
+    MetalPipeline p_nax_inproj_uni_fp8_;
+    MetalPipeline p_nax_inproj_main_fp8_;
+    MetalPipeline p_nax_inproj_main_nv_;
+    MetalPipeline p_nax_cast_bf16_half_;
+    MetalPipeline p_nax_apply_gate_bf16_;
+    MetalPipeline p_nax_cast_half_rowscale_;
+    MetalPipeline p_nax_half_fp8_bf16_,  p_nax_half_fp8_f32_;
+    MetalPipeline p_nax_half_fp8_sc_bf16_64_, p_nax_half_fp8_sc_bf16_32_;
+    MetalPipeline p_nax_half_fp8_sc_f32_64_,  p_nax_half_fp8_sc_f32_32_;
+    MetalPipeline p_nax_inproj_uni_half_fp8_;
+    MetalPipeline p_nax_inproj_main_half_fp8_;
+    MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_64_;
+    MetalPipeline p_nax_nv_moe_gu_f16_64_;
+    MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_64_;
+    MetalPipeline p_nax_nv_moe_dn_f16_64_;
+    MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_;
+    MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_;
+
+    // Exact FP8 HeadScreen pipelines (`lm_head_screen.metal` & `dense_proj.metal`)
+    MetalPipeline p_screen_fp8_gemv_;
+    MetalPipeline p_screen_fp8_gemv_p1_;
+    MetalPipeline p_head_screen_hn_mr_;
+    MetalPipeline p_screen_fp8_gemv_p1_m4_;
+    MetalPipeline p_screen_fp8_gemv_p1_m8_;
+    MetalPipeline p_screen_fp8_gemv_p1_m16_;
+    MetalPipeline p_head_screen_cands_;
+    MetalPipeline p_head_screen_p1_;
+    MetalPipeline p_head_screen_p2_;
+    MetalPipeline p_head_screen_compact_;
+    MetalPipeline p_head_screen_p2_compact_;
+    MetalPipeline p_head_screen_p2_compact_mr_;
+    MetalPipeline p_screen_argmax_;
+    MetalPipeline p_hs_gather_argmax_bf16_;
+    MetalPipeline p_hs_gather_argmax_p12_;
+    MetalPipeline p_hs_gather_argmax_fp8_;
+    MetalPipeline p_hs_gather_argmax_nvfp4_;
+    bool is_turbo_model_       = false;
+    bool allow_dense_half_fp8_ = false;
+    bool allow_fp8_pass0_half_ = false;
+    bool allow_turbo_half_fp8_ = true;
+    bool allow_mx_half_fp8_    = true;
+    bool allow_fast_nv_nax_    = true;
+    bool allow_nv_f16_moe_     = false;
+
+    bool     tree_active_       = false;
+    uint32_t tree_R_            = 0;
+    uint32_t tree_parent_pk_[4] = {};
+};
+
+} // namespace dynamo

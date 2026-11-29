@@ -1,0 +1,38 @@
+# Build outputs
+build/
+build-*/
+cmake-build-*/
+*.o
+*.a
+*.dylib
+*.air
+*.metallib
+
+# Worktrees & local working state
+.worktrees/
+.scratch/
+STATE.md
+*.xcresult
+
+# Packed model bundles & KV cache artifacts
+*.dynamo
+*.ips
+*.idt
+*.safetensors
+*.gguf
+*.npz
+*.jsonl
+
+# Python / uv
+.venv/
+tools/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/
+compile_commands.json

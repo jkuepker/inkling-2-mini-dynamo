@@ -1,0 +1,6314 @@
+// src/model/inkling_graph.cpp — Complete 48-Visit `inkling2_loop` Forward Graph,
+// Composite KernelRegistry, Stage-0 Suffix Automaton + Stage-1 DSpark Cascade, and InklingEngine.
+
+#include "inkling_graph.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unistd.h>
+
+// Auto-wire Worker 2 (`kernels-moe-gemm`), Worker 3 (`kernels-attn-loop`),
+// and Worker 5 (`kv-ssd-cache`) when present on integrated branches!
+#if __has_include("../kernels/moe_dispatch.hpp")
+#include "../kernels/moe_dispatch.hpp"
+#define DYNAMO_HAS_MOE_DISPATCHER 1
+#else
+#define DYNAMO_HAS_MOE_DISPATCHER 0
+#endif
+
+#if __has_include("../kernels/attn_dispatch.hpp")
+#include "../kernels/attn_dispatch.hpp"
+#define DYNAMO_HAS_ATTN_DISPATCHER 1
+#else
+#define DYNAMO_HAS_ATTN_DISPATCHER 0
+#endif
+
+#if __has_include("../cache/kv_pool_views.hpp")
+#include "../cache/kv_pool_views.hpp"
+#define DYNAMO_HAS_KV_POOL_VIEWS 1
+#else
+#define DYNAMO_HAS_KV_POOL_VIEWS 0
+#endif
+
+namespace dynamo {
+
+namespace {
+
+inline uint64_t align_up_128(uint64_t v) noexcept {
+    return (v + kDynamoTensorAlign - 1ULL) & ~(kDynamoTensorAlign - 1ULL);
+}
+
+struct EmbedNormParams {
+    uint32_t num_tokens;
+    uint32_t hidden_size;
+    uint32_t vocab_size;
+    float    eps;
+};
+
+struct RmsNormParamsLocal {
+    uint32_t num_rows;
+    uint32_t dim;
+    float    eps;
+    uint32_t pad;
+};
+
+// Local exact #46 fallback when `src/cache/kv_pool_views.hpp` is absent in standalone worktree.
+#if !DYNAMO_HAS_KV_POOL_VIEWS
+struct VisitKVViews {
+    BufferView kv_cache_k, kv_cache_v;
+    BufferView kv_scales_k, kv_scales_v;
+    BufferView kv_hot_bf16;
+    BufferView page_table;
+    BufferView conv_ring_k, conv_ring_v;
+    BufferView conv_ring_attn, conv_ring_mlp;
+};
+
+struct DSparkKVViews {
+    BufferView kv_k[kDsparkNumLayers];
+    BufferView kv_v[kDsparkNumLayers];
+    BufferView f_rnn_ring;
+};
+
+VisitKVViews resolve_visit_kv_views(const KVCacheManager& /*mgr*/,
+                                    const SequenceKVState& slot,
+                                    uint32_t visit_idx) {
+    VisitKVViews v{};
+    const uint32_t conv_rows = kSConvHistory + kRingMargin; // 19
+    const uint64_t k_conv_b    = static_cast<uint64_t>(conv_rows) * kKVDim * 2ULL;      // 38,912 B
+    const uint64_t v_conv_b    = static_cast<uint64_t>(conv_rows) * kKVDim * 2ULL;      // 38,912 B
+    const uint64_t attn_conv_b = static_cast<uint64_t>(conv_rows) * kHiddenSize * 2ULL; // 87,552 B
+    const uint64_t mlp_conv_b  = static_cast<uint64_t>(conv_rows) * kHiddenSize * 2ULL; // 87,552 B
+    const uint64_t visit_conv_b = k_conv_b + v_conv_b + attn_conv_b + mlp_conv_b;       // 252,928 B
+
+    if (slot.conv_rings.size >= static_cast<uint64_t>(visit_idx + 1u) * visit_conv_b) {
+        const uint64_t base = static_cast<uint64_t>(visit_idx) * visit_conv_b;
+        v.conv_ring_k    = slot.conv_rings.slice(base, k_conv_b);
+        v.conv_ring_v    = slot.conv_rings.slice(base + k_conv_b, v_conv_b);
+        v.conv_ring_attn = slot.conv_rings.slice(base + k_conv_b + v_conv_b, attn_conv_b);
+        v.conv_ring_mlp  = slot.conv_rings.slice(base + k_conv_b + v_conv_b + attn_conv_b, mlp_conv_b);
+    }
+
+    if (is_full_visit(visit_idx)) {
+        const uint32_t fv = full_visit_index(visit_idx);
+        v.page_table = slot.full_page_table_gpu;
+        const uint64_t hot_per_visit =
+            static_cast<uint64_t>(kSinkAnchorTokens + kHotTailTokens) * 2ULL * kNumKVHeads * kHeadDim * 2ULL;
+        if (slot.full_hot_bf16.size >= static_cast<uint64_t>(fv + 1u) * hot_per_visit) {
+            v.kv_hot_bf16 = slot.full_hot_bf16.slice(static_cast<uint64_t>(fv) * hot_per_visit, hot_per_visit);
+        }
+    } else {
+        const uint32_t lv = local_visit_index(visit_idx);
+        const uint64_t ring_cap = kSlidingWindow + kRingMargin; // 1040
+        const uint64_t half_visit_bytes = static_cast<uint64_t>(kNumKVHeads) * ring_cap * kHeadDim * 2ULL;
+        const uint64_t visit_bytes = 2ULL * half_visit_bytes;
+        if (slot.swa_kv_rings.size >= static_cast<uint64_t>(lv + 1u) * visit_bytes) {
+            const uint64_t base = static_cast<uint64_t>(lv) * visit_bytes;
+            v.kv_cache_k = slot.swa_kv_rings.slice(base, half_visit_bytes);
+            v.kv_cache_v = slot.swa_kv_rings.slice(base + half_visit_bytes, half_visit_bytes);
+        }
+    }
+    return v;
+}
+
+DSparkKVViews resolve_dspark_kv_views(const SequenceKVState& slot) {
+    DSparkKVViews d{};
+    d.f_rnn_ring = slot.dspark_f_rnn_ring;
+    if (slot.dspark_kv_rings.size > 0) {
+        const uint64_t per_layer = slot.dspark_kv_rings.size / kDsparkNumLayers;
+        const uint64_t half = per_layer / 2ULL;
+        for (uint32_t i = 0; i < kDsparkNumLayers; ++i) {
+            d.kv_k[i] = slot.dspark_kv_rings.slice(i * per_layer, half);
+            d.kv_v[i] = slot.dspark_kv_rings.slice(i * per_layer + half, half);
+        }
+    }
+    return d;
+}
+#else
+VisitKVViews resolve_visit_kv_views(const KVCacheManager& mgr,
+                                    const SequenceKVState& slot,
+                                    uint32_t visit_idx) {
+    return get_visit_kv_views(mgr, slot, visit_idx);
+}
+
+DSparkKVViews resolve_dspark_kv_views(const SequenceKVState& slot) {
+    return get_dspark_kv_views(slot);
+}
+#endif
+
+bool is_stop_token(int32_t tok, const SamplingParams& sp, uint32_t generated_after) noexcept {
+    if (sp.ignore_eos || generated_after <= sp.min_tokens) return false;
+    if (tok == kTokEos) return true;
+    for (int32_t s : sp.stop_token_ids) {
+        if (tok == s) return true;
+    }
+    return false;
+}
+
+} // namespace
+
+// ============================================================================
+// CompositeKernelRegistry (Worker 2 + Worker 3 + Worker 4 composition per #37)
+// ============================================================================
+struct CompositeKernelRegistry::Impl {
+#if DYNAMO_HAS_MOE_DISPATCHER
+    MoeDispatcher moe;
+#endif
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    AttnDispatcher attn;
+#endif
+};
+
+CompositeKernelRegistry::CompositeKernelRegistry() : impl_(std::make_unique<Impl>()) {}
+CompositeKernelRegistry::~CompositeKernelRegistry() = default;
+
+namespace {
+inline bool is_nvfp4_kind(QuantKind q) noexcept {
+    return q == QuantKind::NVFP4_G16 || q == QuantKind::NVFP4_AWQ_GPTQ;
+}
+} // namespace
+
+Status CompositeKernelRegistry::init(MetalDevice& device) {
+    Status st;
+#if DYNAMO_HAS_MOE_DISPATCHER
+    if (!(st = impl_->moe.init(device)).ok()) return st;
+#endif
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    if (!(st = impl_->attn.init(device)).ok()) return st;
+#endif
+    if (!(st = dspark_.init(device)).ok()) return st;
+    if (!(st = sampler_.init(device, 32u, 256u)).ok()) return st;
+    return Status::Ok();
+}
+
+void CompositeKernelRegistry::encode_in_proj(MetalCommandStream& s, const InProjDispatch& p) {
+#if DYNAMO_HAS_MOE_DISPATCHER
+    impl_->moe.encode_in_proj(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_wo_proj(MetalCommandStream& s, const WoProjDispatch& p) {
+#if DYNAMO_HAS_MOE_DISPATCHER
+    impl_->moe.encode_wo_proj(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p) {
+#if DYNAMO_HAS_MOE_DISPATCHER
+    impl_->moe.encode_moe(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedTailDispatch& p) {
+#if DYNAMO_HAS_MOE_DISPATCHER
+    impl_->moe.encode_moe_fused_tail(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_head_screen_greedy(MetalCommandStream& s, const HeadScreenDispatch& p) {
+#if DYNAMO_HAS_MOE_DISPATCHER
+    impl_->moe.encode_head_screen_greedy(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_lm_head_full(MetalCommandStream& s, const LmHeadFullDispatch& p) {
+#if DYNAMO_HAS_MOE_DISPATCHER
+    impl_->moe.encode_lm_head_full(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_visit_prep_inproj(MetalCommandStream& s, const VisitPrepInProjDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_visit_prep_inproj(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_attn_decode_fused(MetalCommandStream& s, const AttnDecodeFusedDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_attn_decode_fused(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_attn_prefill_nax(MetalCommandStream& s, const AttnPrefillNaxDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_attn_prefill_nax(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_wo_postnorm_route(MetalCommandStream& s, const WoPostNormRouteDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_wo_postnorm_route(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_loop_msg_pre(MetalCommandStream& s, const LoopMsgPreDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_loop_msg_pre(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_mix_route_fused(MetalCommandStream& s, const MixRouteFusedDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_mix_route_fused(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_conv_next_mix_fused(MetalCommandStream& s, const ConvNextMixFusedDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_conv_next_mix_fused(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+void CompositeKernelRegistry::encode_dspark_ingest(MetalCommandStream& s, const DSparkIngestDispatch& p) {
+    dspark_.encode_dspark_ingest(s, p);
+}
+
+void CompositeKernelRegistry::encode_dspark_draft(MetalCommandStream& s, const DSparkBlockAndMarkovDispatch& p) {
+    dspark_.encode_dspark_draft(s, p);
+}
+
+void CompositeKernelRegistry::encode_sample_or_verify(MetalCommandStream& s, const SamplerDispatch& p) {
+    sampler_.encode_sample_or_verify(s, p);
+}
+
+void CompositeKernelRegistry::encode_prompt_logprobs(MetalCommandStream& s, const PromptLogprobsTopKDispatch& p) {
+    sampler_.encode_prompt_logprobs(s, p);
+}
+
+namespace {
+
+template <typename D>
+concept HasTreeTopoMethods = requires(D& d, const int8_t p[16], const uint32_t pos[16],
+                                      const uint32_t m[16], uint32_t R) {
+    d.set_tree_topology(p, pos, m, R);
+    d.clear_tree_topology();
+};
+
+template <typename D>
+concept HasTreeCompactMethod = requires(D& d) {
+    &D::encode_tree_commit_compact;
+};
+
+template <typename Fn>
+struct SecondArgType;
+template <typename C, typename Ret, typename Arg1, typename Arg2>
+struct SecondArgType<Ret (C::*)(Arg1, const Arg2&)> {
+    using type = Arg2;
+};
+
+template <typename D>
+constexpr bool has_tree_topo_v = HasTreeTopoMethods<D>;
+
+template <typename D>
+constexpr bool has_tree_compact_v = HasTreeCompactMethod<D>;
+
+template <typename D>
+void maybe_set_tree_topo(D& d,
+                         const int8_t parent[16],
+                         const uint32_t pos_lane[16],
+                         const uint32_t ancestor_mask[16],
+                         uint32_t R) {
+    if constexpr (HasTreeTopoMethods<D>) {
+        d.set_tree_topology(parent, pos_lane, ancestor_mask, R);
+    } else {
+        (void)d; (void)parent; (void)pos_lane; (void)ancestor_mask; (void)R;
+    }
+}
+
+template <typename D>
+void maybe_clear_tree_topo(D& d) {
+    if constexpr (HasTreeTopoMethods<D>) {
+        d.clear_tree_topology();
+    } else {
+        (void)d;
+    }
+}
+
+template <typename AttnD>
+void maybe_encode_tree_compact(AttnD& attn,
+                               MetalCommandStream& s,
+                               const SequenceKVState& slot,
+                               const KVCacheManager& kv_mgr,
+                               uint32_t pos0,
+                               uint32_t kv_page_tokens,
+                               const uint32_t win_lanes[16],
+                               uint32_t win_len,
+                               uint32_t num_cand_rows) {
+    if constexpr (HasTreeCompactMethod<AttnD>) {
+        using DispatchT = typename SecondArgType<decltype(&AttnD::encode_tree_commit_compact)>::type;
+        using VisitT    = std::remove_const_t<std::remove_pointer_t<decltype(DispatchT{}.visits)>>;
+        VisitT visits[kNumVisits]{};
+        for (uint32_t vi = 0u; vi < kNumVisits; ++vi) {
+            const VisitKVViews kv = resolve_visit_kv_views(kv_mgr, slot, vi);
+            VisitT& dst        = visits[vi];
+            dst.kv_cache_k     = kv.kv_cache_k;
+            dst.kv_cache_v     = kv.kv_cache_v;
+            dst.kv_scales_k    = kv.kv_scales_k;
+            dst.kv_scales_v    = kv.kv_scales_v;
+            dst.kv_hot_bf16    = kv.kv_hot_bf16;
+            dst.page_table     = kv.page_table;
+            dst.conv_ring_k    = kv.conv_ring_k;
+            dst.conv_ring_v    = kv.conv_ring_v;
+            dst.conv_ring_attn = kv.conv_ring_attn;
+            dst.conv_ring_mlp  = kv.conv_ring_mlp;
+            dst.visit_idx      = vi;
+            dst.is_full_visit  = is_full_visit(vi);
+        }
+        DispatchT disp{};
+        disp.visits        = visits;
+        disp.num_visits    = kNumVisits;
+        disp.pos0          = pos0;
+        disp.ring_capacity = kSlidingWindow + kRingMargin;
+        disp.page_tokens   = kv_page_tokens;
+        disp.kv_dtype      = slot.kv_dtype;
+        for (uint32_t i = 0u; i < std::min<uint32_t>(win_len, 16u); ++i) {
+            disp.win_lanes[i] = win_lanes[i];
+        }
+        disp.win_len       = win_len;
+        disp.num_cand_rows = num_cand_rows;
+        attn.encode_tree_commit_compact(s, disp);
+    } else {
+        (void)attn; (void)s; (void)slot; (void)kv_mgr;
+        (void)pos0; (void)kv_page_tokens; (void)win_lanes;
+        (void)win_len; (void)num_cand_rows;
+    }
+}
+
+} // namespace
+
+bool CompositeKernelRegistry::has_tree_support() const noexcept {
+#if DYNAMO_HAS_ATTN_DISPATCHER && DYNAMO_HAS_MOE_DISPATCHER
+    return has_tree_topo_v<AttnDispatcher> &&
+           has_tree_topo_v<MoeDispatcher> &&
+           has_tree_compact_v<AttnDispatcher>;
+#else
+    return false;
+#endif
+}
+
+void CompositeKernelRegistry::set_tree_topology(const int8_t parent[16],
+                                                const uint32_t pos_lane[16],
+                                                const uint32_t ancestor_mask[16],
+                                                uint32_t R) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    maybe_set_tree_topo(impl_->attn, parent, pos_lane, ancestor_mask, R);
+#else
+    (void)parent; (void)pos_lane; (void)ancestor_mask; (void)R;
+#endif
+#if DYNAMO_HAS_MOE_DISPATCHER
+    maybe_set_tree_topo(impl_->moe, parent, pos_lane, ancestor_mask, R);
+#endif
+}
+
+void CompositeKernelRegistry::clear_tree_topology() {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    maybe_clear_tree_topo(impl_->attn);
+#endif
+#if DYNAMO_HAS_MOE_DISPATCHER
+    maybe_clear_tree_topo(impl_->moe);
+#endif
+}
+
+void CompositeKernelRegistry::encode_tree_commit_compact(MetalCommandStream& s,
+                                                         const SequenceKVState& slot,
+                                                         const KVCacheManager& kv_mgr,
+                                                         uint32_t pos0,
+                                                         uint32_t kv_page_tokens,
+                                                         const uint32_t win_lanes[16],
+                                                         uint32_t win_len,
+                                                         uint32_t num_cand_rows) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    maybe_encode_tree_compact(impl_->attn, s, slot, kv_mgr, pos0, kv_page_tokens,
+                              win_lanes, win_len, num_cand_rows);
+#else
+    (void)s; (void)slot; (void)kv_mgr; (void)pos0; (void)kv_page_tokens;
+    (void)win_lanes; (void)win_len; (void)num_cand_rows;
+#endif
+}
+
+// ============================================================================
+// InklingGraph — Exact 48-Visit `inkling2_loop` Forward Engine
+// ============================================================================
+InklingGraph::InklingGraph(const EngineConfig& cfg,
+                           const DynamoWeights& weights,
+                           MetalDevice& device,
+                           MetalCommandStream& stream,
+                           KernelRegistry& kernels,
+                           KVCacheManager& kv_mgr,
+                           MemoryArena& arena)
+    : cfg_(cfg),
+      weights_(weights),
+      device_(device),
+      stream_(stream),
+      kernels_(kernels),
+      kv_mgr_(kv_mgr),
+      arena_(arena),
+      head_screen_enabled_(cfg.spec.enable_head_screen),
+      max_chunk_rows_([]() {
+          if (const char* s = std::getenv("DYNAMO_MAX_CHUNK_ROWS")) {
+              const uint32_t v = static_cast<uint32_t>(std::strtoul(s, nullptr, 10));
+              if (v >= 16u && v <= 8192u) return v;
+          }
+          return 0u;
+      }() ? std::max<uint32_t>({cfg.prefill_chunk, cfg.busy_chunk, cfg.max_num_seqs,
+                                static_cast<uint32_t>(std::strtoul(std::getenv("DYNAMO_MAX_CHUNK_ROWS"), nullptr, 10))})
+          : std::max<uint32_t>({cfg.prefill_chunk, cfg.busy_chunk, cfg.max_num_seqs,
+                                (cfg.prefill_chunk >= 2048u) ? 2080u : 16u})) {}
+
+Status InklingGraph::init() {
+    // Load lightweight embed_norm + rmsnorm pipelines if metallib is loaded (graceful in mock tests)
+    if (device_.get_pipeline("dspark_embed_norm", &pl_embed_norm_).ok() &&
+        device_.get_pipeline("dspark_rmsnorm", &pl_rmsnorm_).ok()) {
+        has_embed_pipeline_ = true;
+    }
+    if (device_.get_pipeline("dspark_batch_loop_msg_pre", &pl_batch_loop_msg_pre_).ok() &&
+        device_.get_pipeline("dspark_batch_visit_prep_pair", &pl_batch_visit_prep_).ok() &&
+        device_.get_pipeline("dspark_batch_mix_route_part", &pl_batch_mix_route_part_).ok() &&
+        device_.get_pipeline("dspark_batch_loop_down", &pl_batch_loop_down_).ok() &&
+        device_.get_pipeline("dspark_batch_loop_gf_y", &pl_batch_loop_gf_y_).ok() &&
+        device_.get_pipeline("dspark_batch_loop_norm", &pl_batch_loop_norm_).ok() &&
+        device_.get_pipeline("dspark_batch_route_union", &pl_batch_route_union_).ok() &&
+        device_.get_pipeline("dspark_batch_conv_next_mix_fused", &pl_batch_conv_next_mix_).ok()) {
+        constexpr uint32_t kMaxFastBatch = 16u;
+        const uint32_t d_hidden = weights_.config().dims.hidden_size;
+        const uint32_t g_rank   = weights_.config().dims.gate_rank;
+        const uint32_t n_exp    = weights_.config().dims.num_experts;
+        if (device_.alloc_private(3ULL * kMaxFastBatch * 2ULL * d_hidden * sizeof(uint16_t), 128ULL, &batch_pair_buf_).ok() &&
+            device_.alloc_private(3ULL * kMaxFastBatch * d_hidden * sizeof(float), 128ULL, &batch_dest_buf_).ok() &&
+            device_.alloc_private(3ULL * kMaxFastBatch * g_rank * sizeof(uint16_t), 128ULL, &batch_h_buf_).ok() &&
+            device_.alloc_private(3ULL * kMaxFastBatch * d_hidden * sizeof(float), 128ULL, &batch_y_ws_).ok() &&
+            device_.alloc_private(3ULL * kMaxFastBatch * 72ULL * sizeof(float), 128ULL, &batch_ss_ws_).ok() &&
+            device_.alloc_private(static_cast<uint64_t>(kMaxFastBatch) * n_exp * sizeof(float), 128ULL, &batch_route_logits_).ok() &&
+            device_.alloc_shared(256ULL, 128ULL, &batch_ctr_).ok() &&
+            device_.alloc_private(128ULL * 1024ULL, 128ULL, &batch_dummy_).ok()) {
+            if (batch_ctr_.host_ptr) std::memset(batch_ctr_.host_ptr, 0, batch_ctr_.size);
+            has_batch_pipelines_ = true;
+            has_batch_loop_fused_norm_ =
+                device_.get_pipeline("dspark_batch_loop_gf_y_norm", &pl_batch_loop_gf_y_norm_).ok();
+        }
+    }
+
+    {
+        const auto& dims = weights_.config().dims;
+        auto q_ok = [](QuantKind q) {
+            return q == QuantKind::None || q == QuantKind::P12_Lossless || q == QuantKind::FP8_PerRow;
+        };
+        bool ok = (dims.hidden_size <= 2304u) && ((dims.hidden_size & 7u) == 0u) &&
+                  (dims.gate_rank == 64u) && (dims.num_experts <= 128u);
+        for (const auto& ve : weights_.config().visits) {
+            if (!ok) break;
+            if (!ve.is_looped) continue;
+            const LayerWeights& lw = weights_.layers()[ve.layer_idx];
+            if (!q_ok(lw.ctrl[3].down.quant_kind) ||
+                !q_ok(lw.ctrl[3].gain.quant_kind) ||
+                !q_ok(lw.ctrl[3].forget.quant_kind)) {
+                ok = false;
+                break;
+            }
+            for (int c = 0; c < 3; ++c) {
+                if (!q_ok(lw.ctrl[c].down.quant_kind) ||
+                    !q_ok(lw.ctrl[c].gain.quant_kind) ||
+                    !q_ok(lw.ctrl[c].forget.quant_kind)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (lw.ctrl[0].down.quant_kind   != lw.ctrl[1].down.quant_kind ||
+                lw.ctrl[0].down.quant_kind   != lw.ctrl[2].down.quant_kind ||
+                lw.ctrl[0].gain.quant_kind   != lw.ctrl[1].gain.quant_kind ||
+                lw.ctrl[0].gain.quant_kind   != lw.ctrl[2].gain.quant_kind ||
+                lw.ctrl[0].forget.quant_kind != lw.ctrl[1].forget.quant_kind ||
+                lw.ctrl[0].forget.quant_kind != lw.ctrl[2].forget.quant_kind) {
+                ok = false;
+            }
+        }
+        batch_weights_supported_ = ok;
+    }
+
+    const uint32_t T = max_chunk_rows_;
+    const uint32_t D = weights_.config().dims.hidden_size;
+    const uint32_t V = weights_.config().dims.vocab_size_real;
+    const uint32_t core_layers = weights_.config().dims.core_end - weights_.config().dims.core_start;
+    max_plp_rows_ = std::min<uint32_t>(T, 64u); // Bounds logits_buf_ to <= 51 MiB
+
+    auto a = [&](uint64_t bytes, BufferView* out) -> Status {
+        return arena_.alloc(align_up_128(std::max<uint64_t>(bytes, 128ULL)), kDynamoTensorAlign, out);
+    };
+
+    Status st;
+    // AttnRes block banks (4 blocks) + running partial + prelude backup + final hidden + 4 DSpark taps
+    if (!(st = a(4ULL * T * D * 2ULL, &blocks_buf_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &partial_buf_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &prelude_partial_buf_)).ok()) return st;
+    if (!(st = a(static_cast<uint64_t>(core_layers) * 4ULL * T * D * sizeof(float), &pass_msgs_buf_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &h_final_buf_)).ok()) return st;
+    for (int i = 0; i < 4; ++i) {
+        if (!(st = a(1ULL * T * D * 2ULL, &tap_bufs_[i])).ok()) return st;
+    }
+
+    // Per-visit activations & attention scratch
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_x_q_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_x_k_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_x_v_)).ok()) return st;
+    if (!(st = a(1ULL * T * kQDim * 2ULL, &scratch_q_)).ok()) return st;
+    if (!(st = a(1ULL * T * kRDim * 2ULL, &scratch_r_)).ok()) return st;
+    if (!(st = a(1ULL * T * kQDim * 2ULL, &scratch_gate_)).ok()) return st;
+    if (!(st = a(1ULL * T * kNumQHeads * 2ULL, &scratch_sink_)).ok()) return st; // [T, 24] BF16 per #41/#42!
+    if (!(st = a(1ULL * T * kKVDim * 2ULL, &scratch_k_)).ok()) return st;
+    if (!(st = a(1ULL * T * kKVDim * 2ULL, &scratch_v_)).ok()) return st;
+    if (!(st = a(1ULL * T * kDynTapDim * 2ULL, &scratch_k_taps_)).ok()) return st;
+    if (!(st = a(1ULL * T * kDynTapDim * 2ULL, &scratch_v_taps_)).ok()) return st;
+    if (!(st = a(1ULL * T * kQDim * 2ULL, &scratch_attn_gated_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_attn_proj_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_attn_conv_)).ok()) return st;
+    split_kv_per_seq_ = align_up_128(36ULL * kNumQHeads * (kHeadDim + 8ULL) * sizeof(float));
+    const uint32_t split_kv_slots = std::max<uint32_t>(cfg_.max_num_seqs, 32u);
+    if (!(st = a(static_cast<uint64_t>(split_kv_slots) * split_kv_per_seq_, &scratch_split_kv_)).ok()) return st;
+    if (!(st = a(1ULL * T * (kQDim + kRDim + 2ULL * kKVDim) * 2ULL, &scratch_prefill_ws_)).ok()) return st;
+
+    // MoE router, union table (3088 B per #41/#42), indirect grid (32 B per #41/#42), and experts scratch
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_mlp_in_)).ok()) return st;
+    if (!(st = a(1ULL * T * kTopKExperts * sizeof(int32_t), &scratch_expert_ids_)).ok()) return st;
+    if (!(st = a(1ULL * T * kTopKExperts * sizeof(float), &scratch_expert_wts_)).ok()) return st;
+    if (!(st = a(3088ULL, &scratch_union_table_)).ok()) return st;
+    if (!(st = a(32ULL, &scratch_indirect_grid_)).ok()) return st;
+    if (!(st = a(64ULL, &scratch_tg_counter_)).ok()) return st;
+    // Size 3x (`mid_bytes + ypair_bytes` where H = 2*I) so T>=16 prefill hits grouped NAX `*_nax_dn` (#82).
+    if (!(st = a(3ULL * T * kTopKExperts * kIntermediateSize * 2ULL, &scratch_moe_mid_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_half_x_)).ok()) return st;
+    if (!(st = a(1ULL * T * D * 2ULL, &scratch_moe_out_)).ok()) return st;
+
+    // LM Head, Sampler, DSpark & TokenFeedbackRing
+    if (!(st = a(1ULL * T * sizeof(int32_t), &token_ids_in_)).ok()) return st;
+    if (!(st = a(1ULL * max_plp_rows_ * V * sizeof(float), &logits_buf_)).ok()) return st;
+    if (!(st = a(16ULL * 65ULL * sizeof(int32_t), &head_screen_cands_)).ok()) return st;
+    if (!(st = a(16ULL * sizeof(int32_t), &head_screen_out_id_)).ok()) return st;
+    if (!(st = a(16ULL * sizeof(float), &head_screen_out_max_)).ok()) return st;
+    const uint32_t bias_slots = std::max<uint32_t>(cfg_.max_num_seqs, 32u);
+    if (!(st = a(static_cast<uint64_t>(bias_slots) * 256ULL * sizeof(int32_t), &bias_ids_buf_)).ok()) return st;
+    if (!(st = a(static_cast<uint64_t>(bias_slots) * 256ULL * sizeof(float), &bias_vals_buf_)).ok()) return st;
+    if (!(st = a(32ULL * sizeof(int32_t), &draft_ids_buf_)).ok()) return st;
+    if (!(st = a(32ULL * sizeof(float), &draft_probs_buf_)).ok()) return st;
+    if (!(st = a(16ULL * sizeof(uint32_t), &draft_k_buf_)).ok()) return st;
+    if (!(st = a(16ULL * D * 2ULL, &anchor_embed_buf_)).ok()) return st;
+    if (!(st = a(16ULL * sizeof(int32_t), &dflash_mask_tok_buf_)).ok()) return st;
+    if (!(st = a(1ULL * D * 2ULL, &dflash_mask_embed_buf_)).ok()) return st;
+    pending_taps_.reserve(16);
+    if (!(st = a(64ULL * sizeof(TokenFeedbackSlot), &feedback_ring_)).ok()) return st;
+    if (!(st = a(1ULL * max_plp_rows_ * sizeof(int32_t), &plp_prompt_ids_)).ok()) return st;
+    if (!(st = a(1ULL * max_plp_rows_ * 65ULL * sizeof(int32_t), &plp_out_ids_)).ok()) return st;
+    if (!(st = a(1ULL * max_plp_rows_ * 65ULL * sizeof(float), &plp_out_logprobs_)).ok()) return st;
+    if (!(st = a(1ULL * max_plp_rows_ * 65ULL * sizeof(int32_t), &plp_out_ranks_)).ok()) return st;
+
+    // Optional Native Metal 4 DFlash2 Drafter activation via #222 env ABI (`DYNAMO_DFLASH_MODE` / `DYNAMO_DFLASH_DIR`)
+    use_dflash_  = false;
+    dflash_only_ = false;
+    if (cfg_.spec.mode != SpecMode::Off) {
+        const char* df_mode = std::getenv("DYNAMO_DFLASH_MODE");
+        const char* df_dir  = std::getenv("DYNAMO_DFLASH_DIR");
+        const bool explicit_off = (df_mode != nullptr) &&
+            (std::strcmp(df_mode, "0") == 0 || std::strcmp(df_mode, "off") == 0);
+        const bool explicit_on = (df_mode != nullptr && !explicit_off) ||
+            (df_mode == nullptr && df_dir != nullptr && df_dir[0] != '\0');
+        if (explicit_on) {
+            auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+            if (comp != nullptr) {
+                std::string hf_default;
+                if (const char* hub = std::getenv("HF_HUB_CACHE"); hub && hub[0] != '\0') {
+                    hf_default = std::string(hub) + "/models--incoai--Inkling-2-Mini-DFlash2";
+                } else if (const char* hf_home = std::getenv("HF_HOME"); hf_home && hf_home[0] != '\0') {
+                    hf_default = std::string(hf_home) + "/hub/models--incoai--Inkling-2-Mini-DFlash2";
+                } else if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
+                    hf_default = std::string(home) + "/.cache/huggingface/hub/models--incoai--Inkling-2-Mini-DFlash2";
+                }
+                const bool use_raw = (std::getenv("DYNAMO_DFLASH_RAW") != nullptr);
+                std::string resolved_dir = (df_dir != nullptr && df_dir[0] != '\0') ? std::string(df_dir) : hf_default;
+                if (!use_raw && (resolved_dir.empty() || resolved_dir == hf_default)) {
+                    if (::access("weights/dflash2-prequant/model.safetensors", R_OK) == 0) {
+                        resolved_dir = std::string("weights/dflash2-prequant");
+                    } else if (::access(".worktrees/weights/dflash2-prequant/model.safetensors", R_OK) == 0) {
+                        resolved_dir = std::string(".worktrees/weights/dflash2-prequant");
+                    }
+                }
+                if (!comp->dflash().is_ready()) {
+                    st = comp->dflash().load_and_init(
+                        resolved_dir, device_, std::max<uint32_t>(cfg_.max_num_seqs, 16u));
+                    if (!st.ok()) return st;
+                }
+                const auto& gw = weights_.globals();
+                QuantWeightView fp8v{};
+                if (gw.has_head_screen && gw.screen_fp8.valid()) {
+                    fp8v.data       = gw.screen_fp8;
+                    fp8v.scales     = gw.screen_scale;
+                    fp8v.rows       = weights_.config().dims.vocab_size_real;
+                    fp8v.cols       = D;
+                    fp8v.quant_kind = QuantKind::FP8_HeadScreen;
+                } else if (gw.unembed.quant_kind == QuantKind::FP8_PerRow && gw.unembed.data.valid()) {
+                    fp8v = gw.unembed;
+                }
+                const QuantWeightView nv4v = weights_.dspark().loaded
+                    ? weights_.dspark().draft_unembed
+                    : QuantWeightView{};
+                comp->dflash().bind_target_heads(fp8v, nv4v, gw.unembed);
+                const QuantWeightView sel_head = comp->dflash().select_head_weight();
+                if (!sel_head.data.valid() || !comp->dflash().supports_head_kind(sel_head.quant_kind)) {
+                    return Status::Err(ErrorCode::Unsupported,
+                                       "DFlash2: unsupported or missing target unembed head weight");
+                }
+
+                if (gw.embed.valid()) {
+                    const int32_t mask_id = static_cast<int32_t>(comp->dflash().config().mask_token_id);
+                    if (dflash_mask_tok_buf_.host_ptr) {
+                        std::memcpy(dflash_mask_tok_buf_.host_ptr, &mask_id, sizeof(int32_t));
+                    }
+                    st = stream_.begin_frame();
+                    if (!st.ok()) return st;
+                    if (comp->dflash().use_embed_norm() && has_embed_pipeline_) {
+                        encode_embed_norm(dflash_mask_tok_buf_, 1u, dflash_mask_embed_buf_);
+                    } else {
+                        comp->dflash().encode_lookup_embed(
+                            stream_, dflash_mask_tok_buf_, 1u, gw.embed, dflash_mask_embed_buf_);
+                    }
+                    uint64_t ev = 0;
+                    st = stream_.commit(&ev);
+                    if (!st.ok()) return st;
+                    st = stream_.wait_event(ev);
+                    if (!st.ok()) return st;
+                    comp->dflash().set_mask_embed(dflash_mask_embed_buf_);
+                } else if (weights_.dspark().loaded && weights_.dspark().mask_embed.valid()) {
+                    comp->dflash().set_mask_embed(weights_.dspark().mask_embed);
+                }
+
+                use_dflash_ = true;
+                dflash_only_ = (cfg_.spec.mode == SpecMode::DSpark) ||
+                    (df_mode != nullptr && std::strcmp(df_mode, "dflash_only") == 0);
+                if (std::getenv("DYNAMO_DFLASH_K") != nullptr) {
+                    dflash_k_ = comp->dflash().config().block_size - 1u;
+                } else if (cfg_.spec.max_draft_k >= 1u && cfg_.spec.max_draft_k <= 15u) {
+                    dflash_k_ = cfg_.spec.max_draft_k;
+                } else {
+                    dflash_k_ = comp->dflash().config().block_size - 1u;
+                }
+                const char* tree_env = std::getenv("DYNAMO_DFLASH_TREE");
+                const bool tree_cap_ok = comp->has_tree_support() &&
+                                         comp->dflash().has_tree_build() &&
+                                         comp->sampler().has_verify_tree();
+                if (tree_env != nullptr && tree_env[0] != '\0') {
+                    const bool env_off = (std::strcmp(tree_env, "0") == 0 ||
+                                          std::strcmp(tree_env, "off") == 0 ||
+                                          std::strcmp(tree_env, "false") == 0 ||
+                                          std::strcmp(tree_env, "no") == 0);
+                    dflash_tree_enabled_  = !env_off && tree_cap_ok;
+                    dflash_tree_force_on_ = !env_off && tree_cap_ok;
+                } else {
+                    // Per Phase 10 policy (#361/#380): keep --spec dflash on linear chain by default
+                    // (0% regression across all tiers & temps); tree stays opt-in via --spec dflash-tree / DYNAMO_DFLASH_TREE=1.
+                    dflash_tree_enabled_  = false;
+                    dflash_tree_force_on_ = false;
+                }
+            }
+        }
+    }
+
+    initialized_ = true;
+    return Status::Ok();
+}
+
+void InklingGraph::encode_embed_norm(const BufferView& tok_ids_view,
+                                     uint32_t num_tokens,
+                                     const BufferView& out_x0) {
+    if (!has_embed_pipeline_ || num_tokens == 0) return;
+    EmbedNormParams ep{};
+    ep.num_tokens  = num_tokens;
+    ep.hidden_size = weights_.config().dims.hidden_size;
+    ep.vocab_size  = weights_.config().dims.vocab_size_real;
+    ep.eps         = weights_.config().dims.rms_norm_eps;
+
+    const BufferView bufs[4] = {
+        tok_ids_view,
+        weights_.globals().embed,
+        weights_.globals().embed_norm,
+        out_x0,
+    };
+    stream_.dispatch_threadgroups(pl_embed_norm_, num_tokens, 1, 1, 256, 1, 1,
+                                  bufs, 4, &ep, sizeof(ep));
+    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+}
+
+bool InklingGraph::can_use_head_screen(const SamplingParams& sp,
+                                       const BufferView& grammar_mask,
+                                       uint32_t generated_so_far) const noexcept {
+    // Exact FP8 HeadScreen MUST ONLY be used on greedy 1-row steps with no mask/bias/ignore_eos!
+    if (!head_screen_enabled_ || !weights_.globals().has_head_screen) return false;
+    if (sp.temperature > 0.0f) return false;
+    if (grammar_mask.valid()) return false;
+    if (!sp.logit_bias.empty()) return false;
+    if (sp.ignore_eos || generated_so_far < sp.min_tokens) return false;
+    return true;
+}
+
+Status InklingGraph::encode_forward_48_visits(SequenceKVState& slot,
+                                              const int32_t* tokens,
+                                              uint32_t num_tokens,
+                                              uint32_t pos0,
+                                              bool open_verify,
+                                              bool export_dspark_taps,
+                                              ForwardTraceStats* out_trace,
+                                              bool force_exact_rows,
+                                              const DFlashTreePlan* tree_plan) {
+    if (!initialized_) {
+        return Status::Err(ErrorCode::InvalidArgument, "InklingGraph::init() not called");
+    }
+    if (num_tokens == 0 || num_tokens > max_chunk_rows_) {
+        return Status::Err(ErrorCode::InvalidArgument, "num_tokens out of range");
+    }
+
+    struct TreeTopoScope {
+        CompositeKernelRegistry* comp = nullptr;
+        ~TreeTopoScope() {
+            if (comp) comp->clear_tree_topology();
+        }
+    } topo_scope;
+
+    const bool use_tree_topo = (tree_plan != nullptr && tree_plan->is_tree && tree_plan->R > 1u && num_tokens <= 16u);
+    if (use_tree_topo) {
+        if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+            comp->set_tree_topology(tree_plan->parent, tree_plan->pos_lane, tree_plan->ancestor_mask, tree_plan->R);
+            topo_scope.comp = comp;
+        }
+    }
+
+    const ModelConfig& mcfg = weights_.config();
+    const GlobalWeights& gw = weights_.globals();
+    const uint32_t D = mcfg.dims.hidden_size;
+    const uint64_t row_bytes_bf16 = static_cast<uint64_t>(num_tokens) * D * 2ULL;
+    const uint64_t row_bytes_f32  = static_cast<uint64_t>(num_tokens) * D * sizeof(float);
+
+    if (token_ids_in_.host_ptr != nullptr && tokens != nullptr) {
+        std::memcpy(token_ids_in_.host_ptr, tokens, static_cast<size_t>(num_tokens) * sizeof(int32_t));
+    }
+
+    // 0. Embedding + post-embed RMSNorm -> partial_buf_
+    encode_embed_norm(token_ids_in_, num_tokens, partial_buf_);
+
+    const bool is_prefill = (num_tokens > 16u);
+    const bool use_macro  = cfg_.enable_macro_fused && !is_prefill && (num_tokens <= 8u);
+    const bool exact_rows = is_prefill ? false : (num_tokens == 1u || open_verify || force_exact_rows || cfg_.strict_rows_exact);
+
+    // Zero atomic TG barrier counter once for macro-fused Launch 3
+    if (use_macro) {
+        stream_.fill_buffer(scratch_tg_counter_, 64, 0);
+        stream_.stage_barrier(StageBarrier::BlitToDispatch);
+    }
+
+    const uint32_t num_visits = static_cast<uint32_t>(mcfg.visits.size());
+    for (uint32_t vi = 0; vi < num_visits; ++vi) {
+        const VisitScheduleEntry& ve = mcfg.visits[vi];
+        const LayerWeights& lw = weights_.layers()[ve.layer_idx];
+        const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, slot, ve.visit_idx);
+
+        if (out_trace) {
+            ++out_trace->visits_executed;
+            if (ve.is_full) ++out_trace->full_visits_executed;
+            else            ++out_trace->local_visits_executed;
+        }
+
+        // Prelude snapshot save at entry to v06 (L6, p0): blocks[0] = x0 stays intact; save partial = P(L0..5).
+        if (ve.is_prelude_save) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(partial_buf_, prelude_partial_buf_, row_bytes_bf16);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) ++out_trace->prelude_saves;
+        }
+
+        // Loop core restart at entry to v18 (L6, p1) and v30 (L6, p2):
+        //   1. Compute ALL 12x4 = 48 cross-pass message mixes from bank = [blocks[2]=P(6..11), partial=P(12..17)]
+        //   2. Restore prelude state: blocks_count=1 (blocks[0]=x0), partial = prelude_partial (P(0..5))!
+        if (ve.is_loop_restart) {
+            LoopMsgPreDispatch mp{};
+            mp.bank0      = blocks_buf_.slice(2ULL * row_bytes_bf16, row_bytes_bf16);
+            mp.bank1      = partial_buf_.slice(0, row_bytes_bf16);
+            mp.loop_msg_q = gw.all_loop_msg_queries;
+            mp.out_msgs   = pass_msgs_buf_;
+            mp.num_rows   = num_tokens;
+            kernels_.encode_loop_msg_pre(stream_, mp);
+            stream_.stage_barrier(StageBarrier::AllToAll);
+
+            stream_.copy_buffer(prelude_partial_buf_, partial_buf_, row_bytes_bf16);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) ++out_trace->loop_restarts;
+        }
+
+        // Export DSpark taps [5, 23, 41] = `partial` entering visits {5, 23, 41}!
+        const bool want_tap = export_dspark_taps && (ve.dspark_tap_slot >= 0);
+        if (want_tap && !use_macro) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(partial_buf_, tap_bufs_[ve.dspark_tap_slot], row_bytes_bf16);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) {
+                ++out_trace->dspark_taps_exported;
+                out_trace->tap_visit_ids[static_cast<size_t>(ve.dspark_tap_slot)] = ve.visit_idx;
+            }
+        }
+
+        const uint32_t core_off = ve.is_looped ? (ve.layer_idx - mcfg.dims.core_start) : 0u;
+        const BufferView layer_msgs_qkv = ve.is_looped
+            ? pass_msgs_buf_.slice(static_cast<uint64_t>(core_off) * 4ULL * row_bytes_f32, 3ULL * row_bytes_f32)
+            : BufferView{};
+        const BufferView layer_msg_mlp = ve.is_looped
+            ? pass_msgs_buf_.slice((static_cast<uint64_t>(core_off) * 4ULL + 3ULL) * row_bytes_f32, row_bytes_f32)
+            : BufferView{};
+
+        auto fill_in_proj = [&](InProjDispatch& ip) {
+            ip.x_q             = scratch_x_q_;
+            ip.x_k             = (lw.is_full_layer || ve.is_looped) ? scratch_x_k_ : scratch_x_q_;
+            ip.x_v             = (lw.is_full_layer || ve.is_looped) ? scratch_x_v_ : scratch_x_q_;
+            ip.w_unified       = lw.in_proj;
+            ip.w_main          = lw.in_proj_main;
+            ip.w_r             = lw.wr_du;
+            ip.w_sink          = lw.sink_proj;
+            ip.w_kv_taps       = lw.kv_taps;
+            ip.out_q           = scratch_q_;
+            ip.out_r           = scratch_r_;
+            ip.out_gate        = scratch_gate_;
+            ip.out_sink        = scratch_sink_;
+            ip.out_k           = scratch_k_;
+            ip.out_v           = scratch_v_;
+            ip.out_k_taps      = scratch_k_taps_;
+            ip.out_v_taps      = scratch_v_taps_;
+            ip.num_rows        = num_tokens;
+            ip.is_full_layer   = lw.is_full_layer;
+            ip.split_sensitive = lw.split_sensitive;
+            ip.exact_rows      = exact_rows;
+        };
+
+        static const bool kProfEnv = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_prof_calls_r[17] = {};
+        static double s_prof_us[8] = {};
+        static uint32_t s_prof_disp[8] = {};
+        const bool want_prof_row = (num_tokens >= 1u && num_tokens <= 16u);
+        if (kProfEnv && want_prof_row && vi == 0u) {
+            const uint32_t rk = num_tokens;
+            ++s_prof_calls_r[rk];
+            if (s_prof_calls_r[rk] == 3u) {
+                for (int k = 0; k < 8; ++k) { s_prof_us[k] = 0.0; s_prof_disp[k] = 0; }
+            }
+        }
+        const bool prof_this = kProfEnv && want_prof_row && (s_prof_calls_r[num_tokens] == 3u);
+        auto prof_flush = [&](int bucket) {
+            if (!prof_this) return;
+            s_prof_disp[bucket] += stream_.dispatches_in_current_frame();
+            uint64_t pev = 0;
+            if (stream_.commit(&pev).ok() && stream_.wait_event(pev).ok()) {
+                s_prof_us[bucket] += stream_.last_gpu_duration_us();
+            }
+            (void)stream_.begin_frame();
+        };
+        if (prof_this && vi == 0u) { prof_flush(7); }
+
+        if (use_macro) {
+            // ================================================================
+            // 4-LAUNCH MACRO-FUSED VISIT PATH (R = 1..4 decode / small verify)
+            // ================================================================
+            if (out_trace) ++out_trace->macro_fused_visits;
+
+            // Launch 1: ink_visit_prep_inproj (AttnRes + LoopBlend + RMSNorm + tap export + in_proj)
+            VisitPrepInProjDispatch lp1{};
+            lp1.blocks      = blocks_buf_;
+            lp1.partial     = partial_buf_;
+            lp1.attn_q      = (ve.layer_idx > 0u) ? gw.attn_queries[ve.layer_idx - 1u] : BufferView{};
+            lp1.msgs_qkv    = layer_msgs_qkv;
+            if (ve.is_looped) {
+                for (int c = 0; c < 3; ++c) {
+                    lp1.ctrl_down[c]   = lw.ctrl[c].down;
+                    lp1.ctrl_gain[c]   = lw.ctrl[c].gain;
+                    lp1.ctrl_forget[c] = lw.ctrl[c].forget;
+                }
+            }
+            if (lw.is_full_layer) {
+                lp1.norm_w[0] = lw.q_norm;
+                lp1.norm_w[1] = lw.k_norm;
+                lp1.norm_w[2] = lw.v_norm;
+            } else {
+                lp1.norm_w[0] = lw.attn_norm;
+                lp1.norm_w[1] = lw.attn_norm;
+                lp1.norm_w[2] = lw.attn_norm;
+            }
+            fill_in_proj(lp1.in_proj);
+            if (want_tap) {
+                lp1.out_tap    = tap_bufs_[ve.dspark_tap_slot];
+                lp1.export_tap = true;
+                if (out_trace) {
+                    ++out_trace->dspark_taps_exported;
+                    out_trace->tap_visit_ids[static_cast<size_t>(ve.dspark_tap_slot)] = ve.visit_idx;
+                }
+            }
+            lp1.visit_idx          = ve.visit_idx;
+            lp1.num_blocks         = ve.num_blocks_entering;
+            lp1.is_layer0          = (ve.layer_idx == 0u);
+            lp1.looped_pass        = ve.is_looped;
+            lp1.compute_group_sums = (mcfg.weight_tier == WeightTier::Turbo);
+            kernels_.encode_visit_prep_inproj(stream_, lp1);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_flush(ve.is_looped ? 1 : 0);
+
+            // Launch 2: ink_attn_gqa_splitk (KV-sharing GQA Split-K + conv + rel_proj + sink + gate)
+            AttnDecodeFusedDispatch lp2{};
+            lp2.q_raw            = scratch_q_;
+            lp2.r_raw            = scratch_r_;
+            lp2.gate             = scratch_gate_;
+            lp2.sink             = scratch_sink_;
+            lp2.k_raw            = scratch_k_;
+            lp2.v_raw            = scratch_v_;
+            lp2.k_taps           = scratch_k_taps_;
+            lp2.v_taps           = scratch_v_taps_;
+            lp2.q_l2_scale       = lw.q_l2_clip;
+            lp2.rel_l2_scale     = lw.rel_l2_clip;
+            lp2.rel_proj_t       = lw.rel_proj_t;
+            lp2.k_sconv_w        = lw.k_sconv;
+            lp2.v_sconv_w        = lw.v_sconv;
+            lp2.conv_ring_k      = kv.conv_ring_k;
+            lp2.conv_ring_v      = kv.conv_ring_v;
+            lp2.kv_cache_k       = kv.kv_cache_k;
+            lp2.kv_cache_v       = kv.kv_cache_v;
+            lp2.kv_scales_k      = kv.kv_scales_k;
+            lp2.kv_scales_v      = kv.kv_scales_v;
+            lp2.kv_hot_bf16      = kv.kv_hot_bf16;
+            lp2.page_table       = kv.page_table;
+            lp2.out_gated        = scratch_attn_gated_;
+            lp2.scratch_split_kv = scratch_split_kv_;
+            lp2.visit_idx        = ve.visit_idx;
+            lp2.pos0             = pos0;
+            lp2.num_rows         = num_tokens;
+            lp2.ring_capacity    = kSlidingWindow + kRingMargin;
+            lp2.page_tokens      = cfg_.kv_page_tokens;
+            lp2.kv_dtype         = slot.kv_dtype;
+            lp2.is_full_visit    = ve.is_full;
+            lp2.open_verify      = open_verify;
+            lp2.exact_rows       = exact_rows;
+            if (use_tree_topo) {
+                for (uint32_t r = 0u; r < num_tokens; ++r) {
+                    lp2.pos_lane[r]      = tree_plan->pos_lane[r];
+                    lp2.ancestor_mask[r] = tree_plan->ancestor_mask[r];
+                }
+            }
+            kernels_.encode_attn_decode_fused(stream_, lp2);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_flush(2);
+
+            // Launch 3: ink_wo_postnorm_route (wo + attn_sconv + MLP AttnRes + LoopBlend + Router + Union + IndirectGrid)
+            WoPostNormRouteDispatch lp3{};
+            lp3.wo.attn_out       = scratch_attn_gated_;
+            lp3.wo.w_o            = lw.wo_ud;
+            lp3.wo.out_proj       = scratch_attn_proj_;
+            lp3.wo.num_rows       = num_tokens;
+            lp3.wo.fuse_gate      = false;
+            lp3.wo.exact_rows     = exact_rows;
+            lp3.attn_sconv_w      = lw.attn_sconv;
+            lp3.attn_conv_ring    = kv.conv_ring_attn;
+            lp3.blocks            = blocks_buf_;
+            lp3.partial           = partial_buf_;
+            lp3.mlp_query         = gw.mlp_queries[ve.layer_idx];
+            lp3.msg_mlp           = layer_msg_mlp;
+            if (ve.is_looped) {
+                lp3.ctrl_down   = lw.ctrl[3].down;
+                lp3.ctrl_gain   = lw.ctrl[3].gain;
+                lp3.ctrl_forget = lw.ctrl[3].forget;
+            }
+            lp3.mlp_norm_w         = lw.mlp_norm;
+            lp3.router_w           = lw.router_w;
+            lp3.router_bias        = lw.router_bias;
+            lp3.out_attn_conv      = scratch_attn_conv_;
+            lp3.out_mlp_in         = scratch_mlp_in_;
+            lp3.out_expert_ids     = scratch_expert_ids_;
+            lp3.out_expert_wts     = scratch_expert_wts_;
+            lp3.out_union_table    = scratch_union_table_;
+            lp3.out_indirect_grid  = scratch_indirect_grid_;
+            lp3.scratch_tg_counter = scratch_tg_counter_;
+            lp3.num_blocks         = ve.num_blocks_entering;
+            lp3.pos0               = pos0;
+            lp3.is_block_first     = ve.is_block_first;
+            lp3.looped_pass        = ve.is_looped;
+            lp3.open_verify        = open_verify;
+            kernels_.encode_wo_postnorm_route(stream_, lp3);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_flush(ve.is_looped ? 4 : 3);
+
+            // Launch 4: Indirect-dispatched union MoE w13_situ + w2_tail (TAIL=1 on v < 47)
+            const bool is_last = (vi + 1u == num_visits);
+            if (!is_last) {
+                MoeFusedTailDispatch lp4{};
+                lp4.mlp_in                 = scratch_mlp_in_;
+                lp4.expert_ids             = scratch_expert_ids_;
+                lp4.expert_wts             = scratch_expert_wts_;
+                lp4.union_table            = scratch_union_table_;
+                lp4.indirect_grid_gpu_addr = scratch_indirect_grid_.gpu_addr;
+                lp4.w13                    = lw.w13;
+                lp4.w2                     = lw.w2;
+                lp4.scratch_mid            = scratch_moe_mid_;
+                lp4.mlp_sconv_w            = lw.mlp_sconv;
+                lp4.mlp_conv_ring          = kv.conv_ring_mlp;
+                lp4.attn_out               = scratch_attn_conv_;
+                lp4.blocks                 = blocks_buf_;
+                lp4.partial                = partial_buf_;
+                lp4.num_blocks             = ve.num_blocks_entering;
+                lp4.num_rows               = num_tokens;
+                lp4.pos0                   = pos0;
+                lp4.is_block_first         = ve.is_block_first;
+                lp4.open_verify            = open_verify;
+                lp4.fuse_tail              = true;
+                kernels_.encode_moe_fused_tail(stream_, lp4);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+                prof_flush(5);
+            } else {
+                // Final visit v47: run MoE -> ConvNextMixFused(is_final_visit=true) to produce final
+                // AttnResMix(blocks[0..3], partial, output_query, norm.weight) -> h_final_buf_ + tap[3] (v48)!
+                MoeExpertDispatch moe_d{};
+                moe_d.mlp_in         = scratch_mlp_in_;
+                moe_d.expert_ids     = scratch_expert_ids_;
+                moe_d.expert_wts     = scratch_expert_wts_;
+                moe_d.w13            = lw.w13;
+                moe_d.w2             = lw.w2;
+                moe_d.scratch_union  = scratch_union_table_;
+                moe_d.scratch_mid    = scratch_moe_mid_;
+                moe_d.scratch_half_x = scratch_half_x_;
+                moe_d.out_moe        = scratch_moe_out_;
+                moe_d.num_rows       = num_tokens;
+                moe_d.exact_rows     = exact_rows;
+                kernels_.encode_moe(stream_, moe_d);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                ConvNextMixFusedDispatch fin{};
+                fin.moe_out        = scratch_moe_out_;
+                fin.mlp_sconv_w    = lw.mlp_sconv;
+                fin.mlp_conv_ring  = kv.conv_ring_mlp;
+                fin.attn_out       = scratch_attn_conv_;
+                fin.blocks         = blocks_buf_;
+                fin.partial        = partial_buf_;
+                fin.next_attn_q    = gw.output_query;
+                fin.next_norm_w[0] = gw.norm;
+                fin.out_x_q        = h_final_buf_;
+                fin.out_tap        = export_dspark_taps ? tap_bufs_[3] : BufferView{};
+                fin.num_blocks     = ve.num_blocks_entering;
+                fin.num_rows       = num_tokens;
+                fin.pos0           = pos0;
+                fin.is_block_first = ve.is_block_first;
+                fin.is_final_visit = true;
+                fin.export_tap     = export_dspark_taps;
+                fin.exact_rows     = exact_rows;
+                kernels_.encode_conv_next_mix_fused(stream_, fin);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+                prof_flush(5);
+                if (prof_this) {
+                    const double tot = s_prof_us[0] + s_prof_us[1] + s_prof_us[2] + s_prof_us[3] +
+                                       s_prof_us[4] + s_prof_us[5] + s_prof_us[7];
+                    std::fprintf(stderr,
+                        "[DYNAMO_PROFILE_STAGES R=%u 48-visit GPU ms] "
+                        "inproj_base=%.3f(%u) inproj_loop=%.3f(%u) attn=%.3f(%u) "
+                        "wo_route_base=%.3f(%u) wo_route_loop=%.3f(%u) moe=%.3f(%u) "
+                        "embed_msg=%.3f(%u) TOTAL_48V=%.3f ms\n",
+                        num_tokens,
+                        s_prof_us[0]*1e-3, s_prof_disp[0], s_prof_us[1]*1e-3, s_prof_disp[1],
+                        s_prof_us[2]*1e-3, s_prof_disp[2], s_prof_us[3]*1e-3, s_prof_disp[3],
+                        s_prof_us[4]*1e-3, s_prof_disp[4], s_prof_us[5]*1e-3, s_prof_disp[5],
+                        s_prof_us[7]*1e-3, s_prof_disp[7], tot*1e-3);
+                }
+                if (export_dspark_taps && out_trace) {
+                    ++out_trace->dspark_taps_exported;
+                    out_trace->tap_visit_ids[3] = num_visits; // 48
+                }
+            }
+        } else {
+            // ================================================================
+            // MODULAR / CHUNKED PREFILL (T > 16) OR LARGE VERIFY (R = 5..16)
+            // ================================================================
+            // Step 1: Prep attention input(s) & dense in_proj
+            if (ve.layer_idx == 0u || ve.is_loop_restart) {
+                // On v00, v18, v30 (where prior visit couldn't pre-mix across restart), prep via VisitPrepInProj
+                // (or norm x0 + InProj on v00 when T > 16).
+                if (ve.layer_idx == 0u && has_embed_pipeline_ && is_prefill) {
+                    RmsNormParamsLocal np{num_tokens, D, mcfg.dims.rms_norm_eps, 0};
+                    const BufferView nbufs[3] = {partial_buf_, lw.attn_norm, scratch_x_q_};
+                    stream_.dispatch_threadgroups(pl_rmsnorm_, num_tokens, 1, 1, 256, 1, 1,
+                                                  nbufs, 3, &np, sizeof(np));
+                    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                    InProjDispatch ip{};
+                    fill_in_proj(ip);
+                    kernels_.encode_in_proj(stream_, ip);
+                    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+                } else {
+                    VisitPrepInProjDispatch vp{};
+                    vp.blocks   = blocks_buf_;
+                    vp.partial  = partial_buf_;
+                    vp.attn_q   = (ve.layer_idx > 0u) ? gw.attn_queries[ve.layer_idx - 1u] : BufferView{};
+                    vp.msgs_qkv = layer_msgs_qkv;
+                    if (ve.is_looped) {
+                        for (int c = 0; c < 3; ++c) {
+                            vp.ctrl_down[c]   = lw.ctrl[c].down;
+                            vp.ctrl_gain[c]   = lw.ctrl[c].gain;
+                            vp.ctrl_forget[c] = lw.ctrl[c].forget;
+                        }
+                    }
+                    vp.norm_w[0]   = lw.is_full_layer ? lw.q_norm : lw.attn_norm;
+                    vp.norm_w[1]   = lw.is_full_layer ? lw.k_norm : lw.attn_norm;
+                    vp.norm_w[2]   = lw.is_full_layer ? lw.v_norm : lw.attn_norm;
+                    fill_in_proj(vp.in_proj);
+                    vp.visit_idx   = ve.visit_idx;
+                    vp.num_blocks  = ve.num_blocks_entering;
+                    vp.is_layer0   = (ve.layer_idx == 0u);
+                    vp.looped_pass = ve.is_looped;
+                    kernels_.encode_visit_prep_inproj(stream_, vp);
+                    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            } else {
+                // Previous visit's ConvNextMixFused already populated scratch_x_q / x_k / x_v!
+                InProjDispatch ip{};
+                fill_in_proj(ip);
+                kernels_.encode_in_proj(stream_, ip);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            prof_flush(ve.is_looped ? 1 : 0);
+
+            // Step 2: Attention (NAX Flash Prefill for T > 16, KV-Sharing GQA Split-K for R <= 16)
+            if (is_prefill) {
+                if (out_trace) ++out_trace->prefill_nax_visits;
+                AttnPrefillNaxDispatch ap{};
+                ap.q_raw          = scratch_q_;
+                ap.r_raw          = scratch_r_;
+                ap.gate           = scratch_gate_;
+                ap.sink           = scratch_sink_;
+                ap.k_raw          = scratch_k_;
+                ap.v_raw          = scratch_v_;
+                ap.k_taps         = scratch_k_taps_;
+                ap.v_taps         = scratch_v_taps_;
+                ap.q_l2_scale     = lw.q_l2_clip;
+                ap.rel_l2_scale   = lw.rel_l2_clip;
+                ap.rel_proj_t     = lw.rel_proj_t;
+                ap.k_sconv_w      = lw.k_sconv;
+                ap.v_sconv_w      = lw.v_sconv;
+                ap.conv_ring_k    = kv.conv_ring_k;
+                ap.conv_ring_v    = kv.conv_ring_v;
+                ap.kv_cache_k     = kv.kv_cache_k;
+                ap.kv_cache_v     = kv.kv_cache_v;
+                ap.kv_scales_k    = kv.kv_scales_k;
+                ap.kv_scales_v    = kv.kv_scales_v;
+                ap.kv_hot_bf16    = kv.kv_hot_bf16;
+                ap.page_table     = kv.page_table;
+                ap.out_gated      = scratch_attn_gated_;
+                ap.scratch        = scratch_prefill_ws_;
+                ap.visit_idx      = ve.visit_idx;
+                ap.pos0           = pos0;
+                ap.num_tokens     = num_tokens;
+                ap.ring_capacity  = kSlidingWindow + kRingMargin;
+                ap.page_tokens    = cfg_.kv_page_tokens;
+                ap.kv_dtype       = slot.kv_dtype;
+                ap.is_full_visit  = ve.is_full;
+                ap.int8_qk        = cfg_.enable_int8_qk_prefill && ve.is_full;
+                ap.rel_on_the_fly = true;
+                kernels_.encode_attn_prefill_nax(stream_, ap);
+            } else {
+                AttnDecodeFusedDispatch ad{};
+                ad.q_raw            = scratch_q_;
+                ad.r_raw            = scratch_r_;
+                ad.gate             = scratch_gate_;
+                ad.sink             = scratch_sink_;
+                ad.k_raw            = scratch_k_;
+                ad.v_raw            = scratch_v_;
+                ad.k_taps           = scratch_k_taps_;
+                ad.v_taps           = scratch_v_taps_;
+                ad.q_l2_scale       = lw.q_l2_clip;
+                ad.rel_l2_scale     = lw.rel_l2_clip;
+                ad.rel_proj_t       = lw.rel_proj_t;
+                ad.k_sconv_w        = lw.k_sconv;
+                ad.v_sconv_w        = lw.v_sconv;
+                ad.conv_ring_k      = kv.conv_ring_k;
+                ad.conv_ring_v      = kv.conv_ring_v;
+                ad.kv_cache_k       = kv.kv_cache_k;
+                ad.kv_cache_v       = kv.kv_cache_v;
+                ad.kv_scales_k      = kv.kv_scales_k;
+                ad.kv_scales_v      = kv.kv_scales_v;
+                ad.kv_hot_bf16      = kv.kv_hot_bf16;
+                ad.page_table       = kv.page_table;
+                ad.out_gated        = scratch_attn_gated_;
+                ad.scratch_split_kv = scratch_split_kv_;
+                ad.visit_idx        = ve.visit_idx;
+                ad.pos0             = pos0;
+                ad.num_rows         = num_tokens;
+                ad.ring_capacity    = kSlidingWindow + kRingMargin;
+                ad.page_tokens      = cfg_.kv_page_tokens;
+                ad.kv_dtype         = slot.kv_dtype;
+                ad.is_full_visit    = ve.is_full;
+                ad.open_verify      = open_verify;
+                ad.exact_rows       = exact_rows;
+                if (use_tree_topo) {
+                    for (uint32_t r = 0u; r < num_tokens; ++r) {
+                        ad.pos_lane[r]      = tree_plan->pos_lane[r];
+                        ad.ancestor_mask[r] = tree_plan->ancestor_mask[r];
+                    }
+                }
+                kernels_.encode_attn_decode_fused(stream_, ad);
+            }
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            prof_flush(2);
+
+            // Step 3: Output projection wo_ud
+            {
+                WoProjDispatch wo{};
+                wo.attn_out   = scratch_attn_gated_;
+                wo.w_o        = lw.wo_ud;
+                wo.out_proj   = scratch_attn_proj_;
+                wo.num_rows   = num_tokens;
+                wo.fuse_gate  = false;
+                wo.exact_rows = exact_rows;
+                kernels_.encode_wo_proj(stream_, wo);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+
+            // Step 4: Mix + Route (attn_sconv + MLP AttnRes + LoopBlend + mlp_norm + top-8 router)
+            {
+                MixRouteFusedDispatch mr{};
+                mr.attn_proj      = scratch_attn_proj_;
+                mr.attn_sconv_w   = lw.attn_sconv;
+                mr.attn_conv_ring = kv.conv_ring_attn;
+                mr.blocks         = blocks_buf_;
+                mr.partial        = partial_buf_;
+                mr.mlp_query      = gw.mlp_queries[ve.layer_idx];
+                mr.msg_mlp        = layer_msg_mlp;
+                if (ve.is_looped) {
+                    mr.ctrl_down   = lw.ctrl[3].down;
+                    mr.ctrl_gain   = lw.ctrl[3].gain;
+                    mr.ctrl_forget = lw.ctrl[3].forget;
+                }
+                mr.mlp_norm_w     = lw.mlp_norm;
+                mr.router_w       = lw.router_w;
+                mr.router_bias    = lw.router_bias;
+                mr.out_attn_conv  = scratch_attn_conv_;
+                mr.out_mlp_in     = scratch_mlp_in_;
+                mr.out_expert_ids = scratch_expert_ids_;
+                mr.out_expert_wts = scratch_expert_wts_;
+                mr.num_blocks     = ve.num_blocks_entering;
+                mr.num_rows       = num_tokens;
+                mr.pos0           = pos0;
+                mr.is_block_first = ve.is_block_first;
+                mr.looped_pass    = ve.is_looped;
+                mr.exact_rows     = exact_rows;
+                kernels_.encode_mix_route_fused(stream_, mr);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            prof_flush(ve.is_looped ? 4 : 3);
+
+            // Step 5: MoE Experts (R=2..8 union verify, T>=16 NAX grouped GEMM)
+            {
+                MoeExpertDispatch moe{};
+                moe.mlp_in         = scratch_mlp_in_;
+                moe.expert_ids     = scratch_expert_ids_;
+                moe.expert_wts     = scratch_expert_wts_;
+                moe.w13            = lw.w13;
+                moe.w2             = lw.w2;
+                moe.scratch_union  = scratch_union_table_;
+                moe.scratch_mid    = scratch_moe_mid_;
+                moe.scratch_half_x = scratch_half_x_;
+                moe.out_moe        = scratch_moe_out_;
+                moe.num_rows       = num_tokens;
+                moe.exact_rows     = exact_rows;
+                kernels_.encode_moe(stream_, moe);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            prof_flush(5);
+
+            // Step 6: ConvNextMixFused (mlp_sconv + exact residual update + next-visit AttnRes/norm OR final v48 norm!)
+            {
+                const bool is_last = (vi + 1u == num_visits);
+                const bool next_is_restart = !is_last && mcfg.visits[vi + 1u].is_loop_restart;
+
+                ConvNextMixFusedDispatch cm{};
+                cm.moe_out        = scratch_moe_out_;
+                cm.mlp_sconv_w    = lw.mlp_sconv;
+                cm.mlp_conv_ring  = kv.conv_ring_mlp;
+                cm.attn_out       = scratch_attn_conv_;
+                cm.blocks         = blocks_buf_;
+                cm.partial        = partial_buf_;
+                cm.num_blocks     = ve.num_blocks_entering;
+                cm.num_rows       = num_tokens;
+                cm.pos0           = pos0;
+                cm.is_block_first = ve.is_block_first;
+                cm.is_final_visit = is_last;
+                cm.exact_rows     = exact_rows;
+
+                if (is_last) {
+                    cm.next_attn_q    = gw.output_query;
+                    cm.next_norm_w[0] = gw.norm;
+                    cm.out_x_q        = h_final_buf_;
+                    cm.out_tap        = export_dspark_taps ? tap_bufs_[3] : BufferView{};
+                    cm.export_tap     = export_dspark_taps;
+                    if (export_dspark_taps && out_trace) {
+                        ++out_trace->dspark_taps_exported;
+                        out_trace->tap_visit_ids[3] = num_visits; // 48
+                    }
+                } else if (!next_is_restart) {
+                    // Safe to fuse next visit's AttnRes + LoopBlend + norm right here!
+                    const VisitScheduleEntry& nve = mcfg.visits[vi + 1u];
+                    const LayerWeights& nlw = weights_.layers()[nve.layer_idx];
+                    cm.next_attn_q    = gw.attn_queries[nve.layer_idx - 1u];
+                    cm.next_is_full   = nlw.is_full_layer;
+                    cm.next_is_looped = nve.is_looped;
+                    if (nve.is_looped) {
+                        const uint32_t nc = nve.layer_idx - mcfg.dims.core_start;
+                        cm.next_msgs_qkv = pass_msgs_buf_.slice(
+                            static_cast<uint64_t>(nc) * 4ULL * row_bytes_f32, 3ULL * row_bytes_f32);
+                        for (int c = 0; c < 3; ++c) {
+                            cm.ctrl_down[c]   = nlw.ctrl[c].down;
+                            cm.ctrl_gain[c]   = nlw.ctrl[c].gain;
+                            cm.ctrl_forget[c] = nlw.ctrl[c].forget;
+                        }
+                    }
+                    cm.next_norm_w[0] = nlw.is_full_layer ? nlw.q_norm : nlw.attn_norm;
+                    cm.next_norm_w[1] = nlw.is_full_layer ? nlw.k_norm : nlw.attn_norm;
+                    cm.next_norm_w[2] = nlw.is_full_layer ? nlw.v_norm : nlw.attn_norm;
+                    cm.out_x_q        = scratch_x_q_;
+                    cm.out_x_k        = scratch_x_k_;
+                    cm.out_x_v        = scratch_x_v_;
+                }
+                // Note: if next_is_restart (v17->v18 or v29->v30), ConvNextMixFused updates only
+                // mlp_sconv + partial (bank[1]); v18/v30 then computes LoopMsgPre + restores prelude!
+                kernels_.encode_conv_next_mix_fused(stream_, cm);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+                prof_flush(6);
+                if (prof_this && is_last) {
+                    const double tot = s_prof_us[0] + s_prof_us[1] + s_prof_us[2] + s_prof_us[3] +
+                                       s_prof_us[4] + s_prof_us[5] + s_prof_us[6] + s_prof_us[7];
+                    std::fprintf(stderr,
+                        "[DYNAMO_PROFILE_STAGES MODULAR R=1 48-visit GPU ms] "
+                        "inproj_base=%.3f(%u) inproj_loop=%.3f(%u) attn=%.3f(%u) "
+                        "wo_route_base=%.3f(%u) wo_route_loop=%.3f(%u) moe=%.3f(%u) "
+                        "convmix=%.3f(%u) embed_msg=%.3f(%u) TOTAL_48V=%.3f ms\n",
+                        s_prof_us[0]*1e-3, s_prof_disp[0], s_prof_us[1]*1e-3, s_prof_disp[1],
+                        s_prof_us[2]*1e-3, s_prof_disp[2], s_prof_us[3]*1e-3, s_prof_disp[3],
+                        s_prof_us[4]*1e-3, s_prof_disp[4], s_prof_us[5]*1e-3, s_prof_disp[5],
+                        s_prof_us[6]*1e-3, s_prof_disp[6], s_prof_us[7]*1e-3, s_prof_disp[7], tot*1e-3);
+                }
+            }
+        }
+    }
+
+    return Status::Ok();
+}
+
+void InklingGraph::encode_commit_dspark_taps(SequenceKVState& slot,
+                                             uint32_t pos0,
+                                             uint32_t num_commit,
+                                             uint32_t tap_row_offset) {
+    if (num_commit == 0) return;
+    const uint64_t off_bytes = static_cast<uint64_t>(tap_row_offset) * weights_.config().dims.hidden_size * 2ULL;
+
+    if (use_dflash_) {
+        if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+            DFlashIngestDispatch dfi{};
+            for (int i = 0; i < 4; ++i) {
+                dfi.tap_bufs[i] = (tap_row_offset > 0u && off_bytes < tap_bufs_[i].size)
+                    ? tap_bufs_[i].slice(off_bytes, tap_bufs_[i].size - off_bytes)
+                    : tap_bufs_[i];
+            }
+            dfi.slot_idx   = slot.seq_id;
+            dfi.pos0       = pos0;
+            dfi.num_commit = num_commit;
+            comp->dflash().encode_ingest(stream_, dfi);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        return;
+    }
+
+    if (!weights_.dspark().loaded) return;
+
+    const DSparkWeights& dw = weights_.dspark();
+    const DSparkKVViews dkv = resolve_dspark_kv_views(slot);
+
+    DSparkIngestDispatch id{};
+    for (int i = 0; i < 4; ++i) {
+        id.tap_bufs[i] = (tap_row_offset > 0u && off_bytes < tap_bufs_[i].size)
+            ? tap_bufs_[i].slice(off_bytes, tap_bufs_[i].size - off_bytes)
+            : tap_bufs_[i];
+    }
+    id.fuse_alpha      = dw.fuse_alpha;
+    id.dflare_norms[0] = dw.layers[0].dflare_norm;
+    id.dflare_norms[1] = dw.layers[1].dflare_norm;
+    id.dflare_norms[2] = dw.layers[2].dflare_norm;
+    id.dflare_norms[3] = dw.markov_dflare_norm;
+    for (int i = 0; i < 3; ++i) {
+        id.ctx_kv_proj[i] = dw.layers[i].ctx_kv;
+        id.k_norm_ctx[i]  = dw.layers[i].k_norm_ctx;
+        id.draft_kv_k[i]  = dkv.kv_k[i];
+        id.draft_kv_v[i]  = dkv.kv_v[i];
+    }
+    id.f_rnn_ring = dkv.f_rnn_ring;
+    id.pos0       = pos0;
+    id.num_commit = num_commit;
+
+    kernels_.encode_dspark_ingest(stream_, id);
+    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+}
+
+void InklingGraph::flush_pending_dspark_taps_in_frame(SequenceKVState* /*active_slot*/) noexcept {
+    for (const auto& pt : pending_taps_) {
+        if (pt.slot != nullptr && pt.num_commit > 0u) {
+            encode_commit_dspark_taps(*pt.slot, pt.pos0, pt.num_commit, pt.tap_row_offset);
+        }
+    }
+    pending_taps_.clear();
+}
+
+void InklingGraph::clear_pending_dspark_tap_for_slot(const SequenceKVState* slot) noexcept {
+    if (!slot || pending_taps_.empty()) return;
+    pending_taps_.erase(
+        std::remove_if(pending_taps_.begin(), pending_taps_.end(),
+                       [slot](const PendingTapEntry& e) { return e.slot == slot; }),
+        pending_taps_.end());
+}
+
+bool InklingGraph::has_pending_dspark_tap_for_slot(const SequenceKVState* slot) const noexcept {
+    if (!slot) return false;
+    for (const auto& e : pending_taps_) {
+        if (e.slot == slot) return true;
+    }
+    return false;
+}
+
+bool InklingGraph::has_batched_dspark() const noexcept {
+    if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+        return (use_dflash_ || comp->dspark().has_batched_dspark()) &&
+               has_batch_pipelines_ && batch_weights_supported_;
+    }
+    return false;
+}
+
+static uint32_t upload_logit_bias_slot(uint32_t slot_idx,
+                                       uint32_t bias_slots,
+                                       const SamplingParams& sp,
+                                       const BufferView& bias_ids_buf,
+                                       const BufferView& bias_vals_buf,
+                                       BufferView* out_ids,
+                                       BufferView* out_vals) {
+    *out_ids = BufferView{};
+    *out_vals = BufferView{};
+    if (sp.logit_bias.empty() || slot_idx >= bias_slots || !bias_ids_buf.host_ptr || !bias_vals_buf.host_ptr) {
+        return 0u;
+    }
+    const uint32_t bias_cnt = static_cast<uint32_t>(std::min<size_t>(sp.logit_bias.size(), 256u));
+    const uint64_t elem_off = static_cast<uint64_t>(slot_idx) * 256ULL;
+    auto* ids  = static_cast<int32_t*>(bias_ids_buf.host_ptr) + elem_off;
+    auto* vals = static_cast<float*>(bias_vals_buf.host_ptr) + elem_off;
+    for (uint32_t i = 0u; i < bias_cnt; ++i) {
+        ids[i]  = sp.logit_bias[i].first;
+        vals[i] = sp.logit_bias[i].second;
+    }
+    *out_ids  = bias_ids_buf.slice(elem_off * sizeof(int32_t), bias_cnt * sizeof(int32_t));
+    *out_vals = bias_vals_buf.slice(elem_off * sizeof(float), bias_cnt * sizeof(float));
+    return bias_cnt;
+}
+
+void InklingGraph::encode_head_and_sample(const BufferView& h_rows,
+                                          uint32_t num_rows,
+                                          uint32_t pos0,
+                                          const SamplingParams& sp,
+                                          const BufferView& grammar_mask,
+                                          uint32_t generated_so_far,
+                                          bool is_verify_step,
+                                          const BufferView& draft_ids_view,
+                                          const BufferView& draft_probs_view,
+                                          ForwardTraceStats* trace) {
+    const GlobalWeights& gw = weights_.globals();
+    const BufferView fb_slot = feedback_ring_.slice(
+        static_cast<uint64_t>(feedback_cursor_ % 64u) * sizeof(TokenFeedbackSlot),
+        sizeof(TokenFeedbackSlot));
+
+    // Fast lossless path: Exact FP8 HeadScreen on 1-row decode, plus 2..8-row greedy on non-NVFP4 tiers (R>=9 uses NAX LmHeadFull)!
+    static const bool kNoMultiRowHs = (std::getenv("DYNAMO_NO_MULTIROW_HS") != nullptr);
+    const bool multirow_hs_ok = !kNoMultiRowHs && !is_nvfp4_kind(gw.unembed.quant_kind);
+    const bool hs_row_ok = (num_rows == 1u) ? !is_verify_step : (multirow_hs_ok && num_rows >= 2u && num_rows <= 8u);
+    if (hs_row_ok && can_use_head_screen(sp, grammar_mask, generated_so_far)) {
+        const uint64_t row_bytes = static_cast<uint64_t>(weights_.config().dims.hidden_size) * 2ULL;
+        const uint64_t tot_h_bytes = static_cast<uint64_t>(num_rows) * row_bytes;
+        if (h_rows.size >= tot_h_bytes) {
+            HeadScreenDispatch hs{};
+            hs.hidden         = h_rows.slice(0u, tot_h_bytes);
+            hs.screen_fp8     = gw.screen_fp8;
+            hs.screen_scale   = gw.screen_scale;
+            hs.screen_err_l2  = gw.screen_err_l2;
+            hs.unembed_exact  = gw.unembed;
+            hs.scratch_cands  = head_screen_cands_;
+            hs.out_token_id   = head_screen_out_id_.slice(0u, static_cast<uint64_t>(num_rows) * sizeof(int32_t));
+            hs.out_max_logit  = head_screen_out_max_.slice(0u, static_cast<uint64_t>(num_rows) * sizeof(float));
+            hs.max_candidates = 64u;
+            kernels_.encode_head_screen_greedy(stream_, hs);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            if (trace) ++trace->head_screen_calls;
+            return;
+        }
+    }
+
+    // Full unembed -> pre-softcap logits [R, 200058] F32
+    LmHeadFullDispatch lm{};
+    lm.hidden     = h_rows;
+    lm.unembed    = gw.unembed;
+    lm.out_logits = logits_buf_;
+    lm.num_rows   = num_rows;
+    lm.exact_rows = (num_rows <= 16u);
+    kernels_.encode_lm_head_full(stream_, lm);
+    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+    if (trace) ++trace->full_lm_head_calls;
+
+    // Upload sparse logit_bias if present
+    BufferView bias_ids_view{};
+    BufferView bias_vals_view{};
+    const uint32_t bias_cnt = upload_logit_bias_slot(
+        0u, std::max<uint32_t>(cfg_.max_num_seqs, 32u), sp,
+        bias_ids_buf_, bias_vals_buf_, &bias_ids_view, &bias_vals_view);
+
+    const bool straddles_min = is_verify_step && !sp.ignore_eos &&
+                               (generated_so_far < sp.min_tokens) &&
+                               ((generated_so_far + num_rows) > sp.min_tokens);
+    uint32_t row_eos_mask = 0u;
+    if (straddles_min) {
+        const uint32_t rem_min = std::min<uint32_t>(sp.min_tokens - generated_so_far, 31u);
+        row_eos_mask = (1u << rem_min) - 1u;
+    }
+
+    // Mandatory softcap-30 sampler / speculative verifier!
+    SamplerDispatch sd{};
+    sd.logits            = logits_buf_;
+    sd.logit_bias_ids    = bias_ids_view;
+    sd.logit_bias_vals   = bias_vals_view;
+    sd.grammar_mask      = grammar_mask;
+    sd.draft_ids         = draft_ids_view;
+    sd.draft_probs       = draft_probs_view;
+    sd.out_feedback_slot = fb_slot;
+    sd.num_rows          = num_rows;
+    sd.bias_count        = bias_cnt;
+    sd.pos0              = pos0;
+    sd.temperature       = sp.temperature;
+    sd.top_p             = sp.top_p;
+    sd.top_k             = sp.top_k;
+    sd.min_p             = sp.min_p;
+    sd.softcap           = weights_.config().dims.final_logit_softcap; // MANDATORY 30.0f!
+    sd.philox_seed       = sp.has_seed ? sp.seed : 0ULL;
+    sd.ignore_eos        = sp.ignore_eos || (is_verify_step ? ((generated_so_far + num_rows) <= sp.min_tokens) : (generated_so_far < sp.min_tokens));
+    sd.is_verify_step    = is_verify_step;
+    if (is_verify_step && use_dflash_ && draft_probs_view.valid() && (sp.temperature > 0.0f)) {
+        if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+            if (comp->dflash().has_cand_probs()) {
+                comp->sampler().encode_sample_or_verify_mode_b(
+                    stream_, sd, row_eos_mask,
+                    comp->dflash().cand_ids_view(),
+                    comp->dflash().cand_probs_view(),
+                    comp->dflash().cand_stride(), 0u);
+                return;
+            }
+        }
+    }
+    if (straddles_min) {
+        if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+            comp->sampler().encode_sample_or_verify_masked(stream_, sd, row_eos_mask);
+        } else {
+            kernels_.encode_sample_or_verify(stream_, sd);
+        }
+    } else {
+        kernels_.encode_sample_or_verify(stream_, sd);
+    }
+}
+
+Status InklingGraph::run_prefill_step(SequenceKVState& slot,
+                                      const int32_t* all_tokens,
+                                      uint32_t total_len,
+                                      uint32_t pos,
+                                      uint32_t chunk_len,
+                                      const SamplingParams& sampling,
+                                      const BufferView& grammar_mask,
+                                      uint32_t generated_so_far,
+                                      bool export_dspark_taps,
+                                      int32_t* out_first_token,
+                                      bool* out_eos,
+                                      ForwardTraceStats* out_trace) {
+    if (!all_tokens || total_len == 0 || pos >= total_len || chunk_len == 0) {
+        return Status::Err(ErrorCode::InvalidArgument, "Invalid prefill step bounds");
+    }
+
+    const uint32_t cap = std::max<uint32_t>(1u, std::min(chunk_len, max_chunk_rows_));
+    const uint32_t chunk = std::min(cap, total_len - pos);
+    const bool is_last_chunk = (pos + chunk == total_len);
+    const uint32_t D = weights_.config().dims.hidden_size;
+    const bool use_dspark = export_dspark_taps && has_drafter() &&
+                            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+
+    Status st = kv_mgr_.ensure_capacity(slot, is_last_chunk ? total_len : (pos + chunk));
+    if (!st.ok()) return st;
+
+    st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(&slot);
+
+    st = encode_forward_48_visits(slot, all_tokens + pos, chunk, pos,
+                                  /*open_verify=*/false,
+                                  /*export_dspark_taps=*/use_dspark,
+                                  out_trace);
+    if (!st.ok()) return st;
+
+    if (use_dspark) {
+        encode_commit_dspark_taps(slot, pos, chunk);
+    }
+
+    bool used_head_screen = false;
+    if (is_last_chunk) {
+        const uint64_t last_row_off = static_cast<uint64_t>(chunk - 1u) * D * 2ULL;
+        const BufferView h_last = h_final_buf_.slice(last_row_off, static_cast<uint64_t>(D) * 2ULL);
+        used_head_screen = can_use_head_screen(sampling, grammar_mask, generated_so_far);
+        encode_head_and_sample(h_last, 1u, total_len - 1u, sampling, grammar_mask,
+                               generated_so_far, /*is_verify_step=*/false,
+                               BufferView{}, BufferView{}, out_trace);
+    }
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    slot.seq_len = pos + chunk;
+
+    if (is_last_chunk) {
+        int32_t tok = 0;
+        if (used_head_screen) {
+            if (head_screen_out_id_.host_ptr) {
+                std::memcpy(&tok, head_screen_out_id_.host_ptr, sizeof(int32_t));
+            }
+        } else {
+            const auto* fb = reinterpret_cast<const TokenFeedbackSlot*>(
+                static_cast<const uint8_t*>(feedback_ring_.host_ptr) +
+                static_cast<uint64_t>(feedback_cursor_ % 64u) * sizeof(TokenFeedbackSlot));
+            if (fb) tok = fb->token_ids[0];
+            ++feedback_cursor_;
+        }
+        if (out_first_token) *out_first_token = tok;
+        if (out_eos) *out_eos = is_stop_token(tok, sampling, generated_so_far + 1u);
+    }
+    return Status::Ok();
+}
+
+Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
+                                             const int32_t* const* all_tokens,
+                                             const uint32_t* total_lens,
+                                             const uint32_t* positions,
+                                             const uint32_t* chunk_lens,
+                                             const SamplingParams* const* samplings,
+                                             const uint32_t* generated_counts,
+                                             const bool* export_dspark_flags,
+                                             uint32_t num_streams,
+                                             int32_t* out_first_tokens,
+                                             bool* out_eos_flags,
+                                             ForwardTraceStats* out_trace) {
+    if (!initialized_) {
+        return Status::Err(ErrorCode::InvalidArgument, "InklingGraph::run_packed_prefill_step: not initialized");
+    }
+    if (num_streams == 0u || num_streams > 16u || !slots || !all_tokens ||
+        !total_lens || !positions || !chunk_lens || !samplings) {
+        return Status::Err(ErrorCode::InvalidArgument, "Invalid packed prefill arguments");
+    }
+
+    std::array<uint32_t, 16> row_offsets{};
+    std::array<bool, 16>     is_last{};
+    uint32_t total_rows = 0u;
+    bool any_export_dspark = false;
+    for (uint32_t b = 0u; b < num_streams; ++b) {
+        if (!slots[b] || !all_tokens[b] || !samplings[b] || chunk_lens[b] == 0u ||
+            chunk_lens[b] > 2048u || positions[b] >= total_lens[b] ||
+            positions[b] + chunk_lens[b] > total_lens[b]) {
+            return Status::Err(ErrorCode::InvalidArgument, "Invalid packed prefill stream bounds");
+        }
+        row_offsets[b] = total_rows;
+        total_rows += chunk_lens[b];
+        is_last[b] = (positions[b] + chunk_lens[b] == total_lens[b]);
+        if (export_dspark_flags && export_dspark_flags[b] && has_drafter() &&
+            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade)) {
+            any_export_dspark = true;
+        }
+        Status st = kv_mgr_.ensure_capacity(*slots[b], is_last[b] ? total_lens[b] : (positions[b] + chunk_lens[b]));
+        if (!st.ok()) return st;
+    }
+    if (total_rows == 0u || total_rows > max_chunk_rows_) {
+        return Status::Err(ErrorCode::InvalidArgument, "Packed prefill total_rows exceeds max_chunk_rows_");
+    }
+
+    Status st = stream_.begin_frame();
+    if (!st.ok()) return st;
+    flush_pending_dspark_taps_in_frame(nullptr);
+
+    const ModelConfig& mcfg = weights_.config();
+    const GlobalWeights& gw = weights_.globals();
+    const uint32_t D = mcfg.dims.hidden_size;
+    const uint32_t core_layers = (mcfg.dims.core_end > mcfg.dims.core_start)
+                                     ? (mcfg.dims.core_end - mcfg.dims.core_start)
+                                     : 12u;
+    const uint64_t batch_bf16_bytes = static_cast<uint64_t>(total_rows) * D * 2ULL;
+    const uint64_t seq_blocks_bytes = 4ULL * D * 2ULL;
+    const uint64_t seq_msgs_bytes   = static_cast<uint64_t>(core_layers) * 4ULL * D * sizeof(float);
+    const uint64_t prefill_ws_row_bytes =
+        static_cast<uint64_t>(kQDim + kRDim + 2u * kKVDim) * 2ULL; // 11008 B (exact 128 B multiple!)
+
+    if (token_ids_in_.host_ptr) {
+        auto* dst = static_cast<int32_t*>(token_ids_in_.host_ptr);
+        for (uint32_t b = 0u; b < num_streams; ++b) {
+            std::memcpy(dst + row_offsets[b], all_tokens[b] + positions[b],
+                        static_cast<size_t>(chunk_lens[b]) * sizeof(int32_t));
+        }
+    }
+    encode_embed_norm(token_ids_in_, total_rows, partial_buf_);
+
+    struct alignas(4) RmsNormParamsLocal {
+        uint32_t num_rows;
+        uint32_t dim;
+        float    eps;
+        uint32_t pad;
+    };
+
+    const uint32_t num_visits = static_cast<uint32_t>(mcfg.visits.size());
+    for (uint32_t vi = 0u; vi < num_visits; ++vi) {
+        const VisitScheduleEntry& ve = mcfg.visits[vi];
+        const LayerWeights& lw = weights_.layers()[ve.layer_idx];
+        const uint32_t core_off = ve.is_looped ? (ve.layer_idx - mcfg.dims.core_start) : 0u;
+
+        if (out_trace) {
+            ++out_trace->visits_executed;
+            if (ve.is_full) ++out_trace->full_visits_executed;
+            else            ++out_trace->local_visits_executed;
+        }
+
+        if (ve.is_prelude_save) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(partial_buf_, prelude_partial_buf_, batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) ++out_trace->prelude_saves;
+        }
+        if (ve.is_loop_restart) {
+            for (uint32_t b = 0u; b < num_streams; ++b) {
+                const uint32_t roff = row_offsets[b];
+                const uint32_t rcnt = chunk_lens[b];
+                const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+                LoopMsgPreDispatch mp{};
+                mp.bank0      = b_blocks.slice(2ULL * rcnt * D * 2ULL, rcnt * D * 2ULL);
+                mp.bank1      = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                mp.loop_msg_q = gw.all_loop_msg_queries;
+                mp.out_msgs   = pass_msgs_buf_.slice(roff * seq_msgs_bytes, rcnt * seq_msgs_bytes);
+                mp.num_rows   = rcnt;
+                kernels_.encode_loop_msg_pre(stream_, mp);
+            }
+            stream_.stage_barrier(StageBarrier::AllToAll);
+            stream_.copy_buffer(prelude_partial_buf_, partial_buf_, batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) ++out_trace->loop_restarts;
+        }
+
+        if (any_export_dspark && ve.dspark_tap_slot >= 0) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(partial_buf_, tap_bufs_[ve.dspark_tap_slot], batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) {
+                ++out_trace->dspark_taps_exported;
+                out_trace->tap_visit_ids[static_cast<size_t>(ve.dspark_tap_slot)] = ve.visit_idx;
+            }
+        }
+
+        // Step 1: Prep attention inputs + shared InProj over all packed rows
+        if (ve.layer_idx == 0u || ve.is_loop_restart) {
+            if (ve.layer_idx == 0u && has_embed_pipeline_) {
+                RmsNormParamsLocal np{total_rows, D, mcfg.dims.rms_norm_eps, 0};
+                const BufferView nbufs[3] = {partial_buf_, lw.attn_norm, scratch_x_q_};
+                stream_.dispatch_threadgroups(pl_rmsnorm_, total_rows, 1, 1, 256, 1, 1,
+                                              nbufs, 3, &np, sizeof(np));
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                InProjDispatch ip{};
+                ip.x_q             = scratch_x_q_;
+                ip.x_k             = scratch_x_q_;
+                ip.x_v             = scratch_x_q_;
+                ip.w_unified       = lw.in_proj;
+                ip.w_main          = lw.in_proj_main;
+                ip.w_r             = lw.wr_du;
+                ip.w_sink          = lw.sink_proj;
+                ip.w_kv_taps       = lw.kv_taps;
+                ip.out_q           = scratch_q_;
+                ip.out_r           = scratch_r_;
+                ip.out_gate        = scratch_gate_;
+                ip.out_sink        = scratch_sink_;
+                ip.out_k           = scratch_k_;
+                ip.out_v           = scratch_v_;
+                ip.out_k_taps      = scratch_k_taps_;
+                ip.out_v_taps      = scratch_v_taps_;
+                ip.num_rows        = total_rows;
+                ip.is_full_layer   = lw.is_full_layer;
+                ip.split_sensitive = lw.split_sensitive;
+                ip.exact_rows      = false;
+                kernels_.encode_in_proj(stream_, ip);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            } else {
+                for (uint32_t b = 0u; b < num_streams; ++b) {
+                    const uint32_t roff = row_offsets[b];
+                    const uint32_t rcnt = chunk_lens[b];
+                    const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+                    const BufferView b_msgs_qkv = ve.is_looped
+                        ? pass_msgs_buf_.slice(roff * seq_msgs_bytes + static_cast<uint64_t>(core_off) * 4ULL * rcnt * D * sizeof(float),
+                                               3ULL * rcnt * D * sizeof(float))
+                        : BufferView{};
+                    VisitPrepInProjDispatch vp{};
+                    vp.blocks   = b_blocks;
+                    vp.partial  = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.attn_q   = (ve.layer_idx > 0u) ? gw.attn_queries[ve.layer_idx - 1u] : BufferView{};
+                    vp.msgs_qkv = b_msgs_qkv;
+                    if (ve.is_looped) {
+                        for (int c = 0; c < 3; ++c) {
+                            vp.ctrl_down[c]   = lw.ctrl[c].down;
+                            vp.ctrl_gain[c]   = lw.ctrl[c].gain;
+                            vp.ctrl_forget[c] = lw.ctrl[c].forget;
+                        }
+                    }
+                    vp.norm_w[0]               = lw.is_full_layer ? lw.q_norm : lw.attn_norm;
+                    vp.norm_w[1]               = lw.is_full_layer ? lw.k_norm : lw.attn_norm;
+                    vp.norm_w[2]               = lw.is_full_layer ? lw.v_norm : lw.attn_norm;
+                    vp.in_proj.x_q             = scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.in_proj.x_k             = (lw.is_full_layer || ve.is_looped) ? scratch_x_k_.slice(roff * D * 2ULL, rcnt * D * 2ULL) : scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.in_proj.x_v             = (lw.is_full_layer || ve.is_looped) ? scratch_x_v_.slice(roff * D * 2ULL, rcnt * D * 2ULL) : scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.in_proj.w_unified       = lw.in_proj;
+                    vp.in_proj.w_main          = lw.in_proj_main;
+                    vp.in_proj.w_r             = lw.wr_du;
+                    vp.in_proj.w_sink          = lw.sink_proj;
+                    vp.in_proj.w_kv_taps       = lw.kv_taps;
+                    vp.in_proj.out_q           = scratch_q_.slice(roff * kQDim * 2ULL, rcnt * kQDim * 2ULL);
+                    vp.in_proj.out_r           = scratch_r_.slice(roff * kRDim * 2ULL, rcnt * kRDim * 2ULL);
+                    vp.in_proj.out_gate        = scratch_gate_.slice(roff * kQDim * 2ULL, rcnt * kQDim * 2ULL);
+                    vp.in_proj.out_sink        = scratch_sink_.slice(roff * kNumQHeads * 2ULL, rcnt * kNumQHeads * 2ULL);
+                    vp.in_proj.out_k           = scratch_k_.slice(roff * kKVDim * 2ULL, rcnt * kKVDim * 2ULL);
+                    vp.in_proj.out_v           = scratch_v_.slice(roff * kKVDim * 2ULL, rcnt * kKVDim * 2ULL);
+                    vp.in_proj.out_k_taps      = scratch_k_taps_.slice(roff * kDynTapDim * 2ULL, rcnt * kDynTapDim * 2ULL);
+                    vp.in_proj.out_v_taps      = scratch_v_taps_.slice(roff * kDynTapDim * 2ULL, rcnt * kDynTapDim * 2ULL);
+                    vp.in_proj.num_rows        = rcnt;
+                    vp.in_proj.is_full_layer   = lw.is_full_layer;
+                    vp.in_proj.split_sensitive = lw.split_sensitive;
+                    vp.in_proj.exact_rows      = (rcnt <= 8u);
+                    vp.visit_idx               = ve.visit_idx;
+                    vp.num_blocks              = ve.num_blocks_entering;
+                    vp.is_layer0               = (ve.layer_idx == 0u);
+                    vp.looped_pass             = ve.is_looped;
+                    kernels_.encode_visit_prep_inproj(stream_, vp);
+                }
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+        } else {
+            InProjDispatch ip{};
+            ip.x_q             = scratch_x_q_;
+            ip.x_k             = (lw.is_full_layer || ve.is_looped) ? scratch_x_k_ : scratch_x_q_;
+            ip.x_v             = (lw.is_full_layer || ve.is_looped) ? scratch_x_v_ : scratch_x_q_;
+            ip.w_unified       = lw.in_proj;
+            ip.w_main          = lw.in_proj_main;
+            ip.w_r             = lw.wr_du;
+            ip.w_sink          = lw.sink_proj;
+            ip.w_kv_taps       = lw.kv_taps;
+            ip.out_q           = scratch_q_;
+            ip.out_r           = scratch_r_;
+            ip.out_gate        = scratch_gate_;
+            ip.out_sink        = scratch_sink_;
+            ip.out_k           = scratch_k_;
+            ip.out_v           = scratch_v_;
+            ip.out_k_taps      = scratch_k_taps_;
+            ip.out_v_taps      = scratch_v_taps_;
+            ip.num_rows        = total_rows;
+            ip.is_full_layer   = lw.is_full_layer;
+            ip.split_sensitive = lw.split_sensitive;
+            ip.exact_rows      = false;
+            kernels_.encode_in_proj(stream_, ip);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+
+        // Step 2: Concurrent per-stream Attention (NAX Flash Prefill for T > 16, split-K for T <= 16)
+        uint32_t total_split_rows = 0u;
+        for (uint32_t b = 0u; b < num_streams; ++b) {
+            if (chunk_lens[b] <= 16u) total_split_rows += chunk_lens[b];
+        }
+        const uint64_t split_per_row = scratch_split_kv_.size / std::max<uint32_t>(total_split_rows, 1u);
+        uint32_t split_row_cursor = 0u;
+        for (uint32_t b = 0u; b < num_streams; ++b) {
+            const uint32_t roff = row_offsets[b];
+            const uint32_t rcnt = chunk_lens[b];
+            const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
+            if (rcnt > 16u) {
+                if (out_trace) ++out_trace->prefill_nax_visits;
+                AttnPrefillNaxDispatch ap{};
+                ap.q_raw          = scratch_q_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+                ap.r_raw          = scratch_r_.slice(static_cast<uint64_t>(roff) * kRDim * 2ULL, static_cast<uint64_t>(rcnt) * kRDim * 2ULL);
+                ap.gate           = scratch_gate_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+                ap.sink           = scratch_sink_.slice(static_cast<uint64_t>(roff) * kNumQHeads * 2ULL, static_cast<uint64_t>(rcnt) * kNumQHeads * 2ULL);
+                ap.k_raw          = scratch_k_.slice(static_cast<uint64_t>(roff) * kKVDim * 2ULL, static_cast<uint64_t>(rcnt) * kKVDim * 2ULL);
+                ap.v_raw          = scratch_v_.slice(static_cast<uint64_t>(roff) * kKVDim * 2ULL, static_cast<uint64_t>(rcnt) * kKVDim * 2ULL);
+                ap.k_taps         = scratch_k_taps_.slice(static_cast<uint64_t>(roff) * kDynTapDim * 2ULL, static_cast<uint64_t>(rcnt) * kDynTapDim * 2ULL);
+                ap.v_taps         = scratch_v_taps_.slice(static_cast<uint64_t>(roff) * kDynTapDim * 2ULL, static_cast<uint64_t>(rcnt) * kDynTapDim * 2ULL);
+                ap.q_l2_scale     = lw.q_l2_clip;
+                ap.rel_l2_scale   = lw.rel_l2_clip;
+                ap.rel_proj_t     = lw.rel_proj_t;
+                ap.k_sconv_w      = lw.k_sconv;
+                ap.v_sconv_w      = lw.v_sconv;
+                ap.conv_ring_k    = kv.conv_ring_k;
+                ap.conv_ring_v    = kv.conv_ring_v;
+                ap.kv_cache_k     = kv.kv_cache_k;
+                ap.kv_cache_v     = kv.kv_cache_v;
+                ap.kv_scales_k    = kv.kv_scales_k;
+                ap.kv_scales_v    = kv.kv_scales_v;
+                ap.kv_hot_bf16    = kv.kv_hot_bf16;
+                ap.page_table     = kv.page_table;
+                ap.out_gated      = scratch_attn_gated_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+                ap.scratch        = scratch_prefill_ws_.slice(static_cast<uint64_t>(roff) * prefill_ws_row_bytes,
+                                                              static_cast<uint64_t>(rcnt) * prefill_ws_row_bytes);
+                ap.visit_idx      = ve.visit_idx;
+                ap.pos0           = positions[b];
+                ap.num_tokens     = rcnt;
+                ap.ring_capacity  = kSlidingWindow + kRingMargin;
+                ap.page_tokens    = cfg_.kv_page_tokens;
+                ap.kv_dtype       = slots[b]->kv_dtype;
+                ap.is_full_visit  = ve.is_full;
+                ap.int8_qk        = cfg_.enable_int8_qk_prefill && ve.is_full;
+                ap.rel_on_the_fly = true;
+                kernels_.encode_attn_prefill_nax(stream_, ap);
+            } else {
+                const uint64_t split_bytes = (static_cast<uint64_t>(rcnt) * split_per_row) & ~(kDynamoTensorAlign - 1ULL);
+                const uint64_t split_off   = (static_cast<uint64_t>(split_row_cursor) * split_per_row) & ~(kDynamoTensorAlign - 1ULL);
+                split_row_cursor += rcnt;
+                AttnDecodeFusedDispatch ad{};
+                ad.q_raw            = scratch_q_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+                ad.r_raw            = scratch_r_.slice(static_cast<uint64_t>(roff) * kRDim * 2ULL, static_cast<uint64_t>(rcnt) * kRDim * 2ULL);
+                ad.gate             = scratch_gate_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+                ad.sink             = scratch_sink_.slice(static_cast<uint64_t>(roff) * kNumQHeads * 2ULL, static_cast<uint64_t>(rcnt) * kNumQHeads * 2ULL);
+                ad.k_raw            = scratch_k_.slice(static_cast<uint64_t>(roff) * kKVDim * 2ULL, static_cast<uint64_t>(rcnt) * kKVDim * 2ULL);
+                ad.v_raw            = scratch_v_.slice(static_cast<uint64_t>(roff) * kKVDim * 2ULL, static_cast<uint64_t>(rcnt) * kKVDim * 2ULL);
+                ad.k_taps           = scratch_k_taps_.slice(static_cast<uint64_t>(roff) * kDynTapDim * 2ULL, static_cast<uint64_t>(rcnt) * kDynTapDim * 2ULL);
+                ad.v_taps           = scratch_v_taps_.slice(static_cast<uint64_t>(roff) * kDynTapDim * 2ULL, static_cast<uint64_t>(rcnt) * kDynTapDim * 2ULL);
+                ad.q_l2_scale       = lw.q_l2_clip;
+                ad.rel_l2_scale     = lw.rel_l2_clip;
+                ad.rel_proj_t       = lw.rel_proj_t;
+                ad.k_sconv_w        = lw.k_sconv;
+                ad.v_sconv_w        = lw.v_sconv;
+                ad.conv_ring_k      = kv.conv_ring_k;
+                ad.conv_ring_v      = kv.conv_ring_v;
+                ad.kv_cache_k       = kv.kv_cache_k;
+                ad.kv_cache_v       = kv.kv_cache_v;
+                ad.kv_scales_k      = kv.kv_scales_k;
+                ad.kv_scales_v      = kv.kv_scales_v;
+                ad.kv_hot_bf16      = kv.kv_hot_bf16;
+                ad.page_table       = kv.page_table;
+                ad.out_gated        = scratch_attn_gated_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+                ad.scratch_split_kv = scratch_split_kv_.slice(split_off, split_bytes);
+                ad.visit_idx        = ve.visit_idx;
+                ad.pos0             = positions[b];
+                ad.num_rows         = rcnt;
+                ad.ring_capacity    = kSlidingWindow + kRingMargin;
+                ad.page_tokens      = cfg_.kv_page_tokens;
+                ad.kv_dtype         = slots[b]->kv_dtype;
+                ad.is_full_visit    = ve.is_full;
+                ad.open_verify      = false;
+                ad.exact_rows       = (rcnt <= 8u);
+                kernels_.encode_attn_decode_fused(stream_, ad);
+            }
+        }
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        // Step 3: Shared wo_ud across all packed rows
+        {
+            WoProjDispatch wo{};
+            wo.attn_out   = scratch_attn_gated_;
+            wo.w_o        = lw.wo_ud;
+            wo.out_proj   = scratch_attn_proj_;
+            wo.num_rows   = total_rows;
+            wo.fuse_gate  = false;
+            wo.exact_rows = false;
+            kernels_.encode_wo_proj(stream_, wo);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+
+        // Step 4: Per-stream MixRouteFused
+        for (uint32_t b = 0u; b < num_streams; ++b) {
+            const uint32_t roff = row_offsets[b];
+            const uint32_t rcnt = chunk_lens[b];
+            const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
+            const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+            const BufferView b_msg_mlp = ve.is_looped
+                ? pass_msgs_buf_.slice(roff * seq_msgs_bytes + (static_cast<uint64_t>(core_off) * 4ULL + 3ULL) * rcnt * D * sizeof(float),
+                                       rcnt * D * sizeof(float))
+                : BufferView{};
+            MixRouteFusedDispatch mr{};
+            mr.attn_proj      = scratch_attn_proj_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            mr.attn_sconv_w   = lw.attn_sconv;
+            mr.attn_conv_ring = kv.conv_ring_attn;
+            mr.blocks         = b_blocks;
+            mr.partial        = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            mr.mlp_query      = gw.mlp_queries[ve.layer_idx];
+            mr.msg_mlp        = b_msg_mlp;
+            if (ve.is_looped) {
+                mr.ctrl_down   = lw.ctrl[3].down;
+                mr.ctrl_gain   = lw.ctrl[3].gain;
+                mr.ctrl_forget = lw.ctrl[3].forget;
+            }
+            mr.mlp_norm_w     = lw.mlp_norm;
+            mr.router_w       = lw.router_w;
+            mr.router_bias    = lw.router_bias;
+            mr.out_attn_conv  = scratch_attn_conv_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            mr.out_mlp_in     = scratch_mlp_in_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            mr.out_expert_ids = scratch_expert_ids_.slice(roff * kTopKExperts * sizeof(int32_t), rcnt * kTopKExperts * sizeof(int32_t));
+            mr.out_expert_wts = scratch_expert_wts_.slice(roff * kTopKExperts * sizeof(float), rcnt * kTopKExperts * sizeof(float));
+            mr.num_blocks     = ve.num_blocks_entering;
+            mr.num_rows       = rcnt;
+            mr.pos0           = positions[b];
+            mr.is_block_first = ve.is_block_first;
+            mr.looped_pass    = ve.is_looped;
+            mr.exact_rows     = (rcnt <= 8u);
+            kernels_.encode_mix_route_fused(stream_, mr);
+        }
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        // Step 5: Shared NAX Direct-DMA MoE across all packed rows (halves 48x128 weight DRAM reads!)
+        {
+            MoeExpertDispatch moe{};
+            moe.mlp_in         = scratch_mlp_in_;
+            moe.expert_ids     = scratch_expert_ids_;
+            moe.expert_wts     = scratch_expert_wts_;
+            moe.w13            = lw.w13;
+            moe.w2             = lw.w2;
+            moe.scratch_union  = scratch_union_table_;
+            moe.scratch_mid    = scratch_moe_mid_;
+            moe.scratch_half_x = scratch_half_x_;
+            moe.out_moe        = scratch_moe_out_;
+            moe.num_rows       = total_rows;
+            moe.exact_rows     = false;
+            kernels_.encode_moe(stream_, moe);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+
+        // Step 6: Per-stream ConvNextMixFused
+        const bool is_final = (vi + 1u == num_visits);
+        const bool next_is_restart = !is_final && mcfg.visits[vi + 1u].is_loop_restart;
+        for (uint32_t b = 0u; b < num_streams; ++b) {
+            const uint32_t roff = row_offsets[b];
+            const uint32_t rcnt = chunk_lens[b];
+            const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
+            const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+            ConvNextMixFusedDispatch cm{};
+            cm.moe_out        = scratch_moe_out_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            cm.mlp_sconv_w    = lw.mlp_sconv;
+            cm.mlp_conv_ring  = kv.conv_ring_mlp;
+            cm.attn_out       = scratch_attn_conv_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            cm.blocks         = b_blocks;
+            cm.partial        = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            cm.num_blocks     = ve.num_blocks_entering;
+            cm.num_rows       = rcnt;
+            cm.pos0           = positions[b];
+            cm.is_block_first = ve.is_block_first;
+            cm.is_final_visit = is_final;
+            cm.exact_rows     = (rcnt <= 8u);
+            if (is_final) {
+                cm.next_attn_q    = gw.output_query;
+                cm.next_norm_w[0] = gw.norm;
+                cm.out_x_q        = h_final_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            } else if (!next_is_restart) {
+                const VisitScheduleEntry& nve = mcfg.visits[vi + 1u];
+                const LayerWeights& nlw = weights_.layers()[nve.layer_idx];
+                cm.next_attn_q    = gw.attn_queries[nve.layer_idx - 1u];
+                cm.next_is_full   = nlw.is_full_layer;
+                cm.next_is_looped = nve.is_looped;
+                if (nve.is_looped) {
+                    const uint32_t nc = nve.layer_idx - mcfg.dims.core_start;
+                    cm.next_msgs_qkv = pass_msgs_buf_.slice(
+                        roff * seq_msgs_bytes + static_cast<uint64_t>(nc) * 4ULL * rcnt * D * sizeof(float),
+                        3ULL * rcnt * D * sizeof(float));
+                    for (int c = 0; c < 3; ++c) {
+                        cm.ctrl_down[c]   = nlw.ctrl[c].down;
+                        cm.ctrl_gain[c]   = nlw.ctrl[c].gain;
+                        cm.ctrl_forget[c] = nlw.ctrl[c].forget;
+                    }
+                }
+                cm.next_norm_w[0] = nlw.is_full_layer ? nlw.q_norm : nlw.attn_norm;
+                cm.next_norm_w[1] = nlw.is_full_layer ? nlw.k_norm : nlw.attn_norm;
+                cm.next_norm_w[2] = nlw.is_full_layer ? nlw.v_norm : nlw.attn_norm;
+                cm.out_x_q        = scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                cm.out_x_k        = scratch_x_k_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                cm.out_x_v        = scratch_x_v_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+            }
+            kernels_.encode_conv_next_mix_fused(stream_, cm);
+        }
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        if (is_final && any_export_dspark) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(h_final_buf_, tap_bufs_[3], batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) {
+                ++out_trace->dspark_taps_exported;
+                out_trace->tap_visit_ids[3] = num_visits;
+            }
+        }
+    }
+
+    for (uint32_t b = 0u; b < num_streams; ++b) {
+        if (export_dspark_flags && export_dspark_flags[b] && has_drafter() &&
+            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade)) {
+            encode_commit_dspark_taps(*slots[b], positions[b], chunk_lens[b], row_offsets[b]);
+        }
+    }
+
+    std::array<uint32_t, 16> fin_bs{};
+    uint32_t n_fin = 0u;
+    for (uint32_t b = 0u; b < num_streams; ++b) {
+        if (is_last[b]) fin_bs[n_fin++] = b;
+    }
+
+    bool used_single_hs = false;
+    bool used_batched_greedy = false;
+    BufferView batched_sampled_view{};
+    std::array<uint32_t, 16> fb_cursors{};
+
+    if (n_fin == 1u) {
+        const uint32_t b = fin_bs[0];
+        const uint32_t last_row = row_offsets[b] + chunk_lens[b] - 1u;
+        const uint32_t gen_b = generated_counts ? generated_counts[b] : 0u;
+        const BufferView h_last = h_final_buf_.slice(static_cast<uint64_t>(last_row) * D * 2ULL, static_cast<uint64_t>(D) * 2ULL);
+        used_single_hs = can_use_head_screen(*samplings[b], BufferView{}, gen_b);
+        fb_cursors[0] = feedback_cursor_;
+        encode_head_and_sample(h_last, 1u, total_lens[b] - 1u, *samplings[b], BufferView{},
+                               gen_b, /*is_verify_step=*/false, BufferView{}, BufferView{}, out_trace);
+        if (!used_single_hs) ++feedback_cursor_;
+    } else if (n_fin >= 2u) {
+        auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+        bool all_fin_greedy = (comp != nullptr) && (n_fin <= comp->sampler().max_verify_rows());
+        uint32_t row_ignore_eos_mask = 0u;
+        for (uint32_t k = 0u; k < n_fin && all_fin_greedy; ++k) {
+            const uint32_t b = fin_bs[k];
+            const SamplingParams& sp = *samplings[b];
+            const uint32_t gen_b = generated_counts ? generated_counts[b] : 0u;
+            if (sp.temperature > 0.0f || !sp.logit_bias.empty()) {
+                all_fin_greedy = false;
+                break;
+            }
+            if (sp.ignore_eos || (gen_b < sp.min_tokens)) {
+                row_ignore_eos_mask |= (1u << k);
+            }
+        }
+        if (all_fin_greedy) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            for (uint32_t k = 0u; k < n_fin; ++k) {
+                const uint32_t b = fin_bs[k];
+                const uint32_t last_row = row_offsets[b] + chunk_lens[b] - 1u;
+                stream_.copy_buffer(
+                    h_final_buf_.slice(static_cast<uint64_t>(last_row) * D * 2ULL, static_cast<uint64_t>(D) * 2ULL),
+                    scratch_mlp_in_.slice(static_cast<uint64_t>(k) * D * 2ULL, static_cast<uint64_t>(D) * 2ULL),
+                    static_cast<uint64_t>(D) * 2ULL);
+            }
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+
+            LmHeadFullDispatch lm{};
+            lm.hidden     = scratch_mlp_in_.slice(0u, static_cast<uint64_t>(n_fin) * D * 2ULL);
+            lm.unembed    = gw.unembed;
+            lm.out_logits = logits_buf_;
+            lm.num_rows   = n_fin;
+            lm.exact_rows = false;
+            kernels_.encode_lm_head_full(stream_, lm);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            if (out_trace) ++out_trace->full_lm_head_calls;
+
+            comp->sampler().encode_batched_greedy(
+                stream_, logits_buf_, n_fin,
+                mcfg.dims.final_logit_softcap, row_ignore_eos_mask,
+                &batched_sampled_view);
+            used_batched_greedy = true;
+        } else {
+            LmHeadFullDispatch lm{};
+            lm.hidden     = scratch_mlp_in_.slice(0u, static_cast<uint64_t>(n_fin) * D * 2ULL);
+            lm.unembed    = gw.unembed;
+            lm.out_logits = logits_buf_;
+            lm.num_rows   = n_fin;
+            lm.exact_rows = false;
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            for (uint32_t k = 0u; k < n_fin; ++k) {
+                const uint32_t b = fin_bs[k];
+                const uint32_t last_row = row_offsets[b] + chunk_lens[b] - 1u;
+                stream_.copy_buffer(
+                    h_final_buf_.slice(static_cast<uint64_t>(last_row) * D * 2ULL, static_cast<uint64_t>(D) * 2ULL),
+                    scratch_mlp_in_.slice(static_cast<uint64_t>(k) * D * 2ULL, static_cast<uint64_t>(D) * 2ULL),
+                    static_cast<uint64_t>(D) * 2ULL);
+            }
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            kernels_.encode_lm_head_full(stream_, lm);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            if (out_trace) ++out_trace->full_lm_head_calls;
+
+            auto* comp_fb = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+            const uint32_t V = mcfg.dims.vocab_size_real;
+            const uint32_t bias_slots = std::max<uint32_t>(cfg_.max_num_seqs, 32u);
+            for (uint32_t k = 0u; k < n_fin; ++k) {
+                const uint32_t b = fin_bs[k];
+                const SamplingParams& sp = *samplings[b];
+                const uint32_t gen_b = generated_counts ? generated_counts[b] : 0u;
+                BufferView b_ids_view{};
+                BufferView b_vals_view{};
+                const uint32_t bias_cnt = upload_logit_bias_slot(
+                    k, bias_slots, sp, bias_ids_buf_, bias_vals_buf_, &b_ids_view, &b_vals_view);
+                fb_cursors[k] = feedback_cursor_++;
+                SamplerDispatch sd{};
+                sd.logits            = logits_buf_.slice(static_cast<uint64_t>(k) * V * sizeof(float),
+                                                         static_cast<uint64_t>(V) * sizeof(float));
+                sd.logit_bias_ids    = b_ids_view;
+                sd.logit_bias_vals   = b_vals_view;
+                sd.out_feedback_slot = feedback_ring_.slice(
+                    static_cast<uint64_t>(fb_cursors[k] % 64u) * sizeof(TokenFeedbackSlot),
+                    sizeof(TokenFeedbackSlot));
+                sd.num_rows          = 1u;
+                sd.bias_count        = bias_cnt;
+                sd.pos0              = total_lens[b] - 1u;
+                sd.temperature       = sp.temperature;
+                sd.top_p             = sp.top_p;
+                sd.top_k             = sp.top_k;
+                sd.min_p             = sp.min_p;
+                sd.softcap           = mcfg.dims.final_logit_softcap;
+                sd.philox_seed       = sp.has_seed ? sp.seed : 0ULL;
+                sd.ignore_eos        = sp.ignore_eos || (gen_b < sp.min_tokens);
+                sd.is_verify_step    = false;
+                if (comp_fb != nullptr) {
+                    comp_fb->sampler().encode_sample_or_verify(stream_, sd);
+                } else {
+                    kernels_.encode_sample_or_verify(stream_, sd);
+                }
+                if (k + 1u < n_fin) {
+                    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            }
+        }
+    }
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    for (uint32_t b = 0u; b < num_streams; ++b) {
+        slots[b]->seq_len = positions[b] + chunk_lens[b];
+    }
+
+    for (uint32_t k = 0u; k < n_fin; ++k) {
+        const uint32_t b = fin_bs[k];
+        const uint32_t gen_b = generated_counts ? generated_counts[b] : 0u;
+        int32_t tok = 0;
+        if (n_fin == 1u && used_single_hs) {
+            if (head_screen_out_id_.host_ptr) {
+                std::memcpy(&tok, head_screen_out_id_.host_ptr, sizeof(int32_t));
+            }
+        } else if (used_batched_greedy && batched_sampled_view.host_ptr != nullptr) {
+            tok = static_cast<const int32_t*>(batched_sampled_view.host_ptr)[k];
+        } else {
+            const auto* fb = reinterpret_cast<const TokenFeedbackSlot*>(
+                static_cast<const uint8_t*>(feedback_ring_.host_ptr) +
+                static_cast<uint64_t>(fb_cursors[k] % 64u) * sizeof(TokenFeedbackSlot));
+            if (fb) tok = fb->token_ids[0];
+        }
+        if (out_first_tokens) out_first_tokens[b] = tok;
+        if (out_eos_flags) out_eos_flags[b] = is_stop_token(tok, *samplings[b], gen_b + 1u);
+    }
+    return Status::Ok();
+}
+
+Status InklingGraph::run_chunked_prefill(SequenceKVState& slot,
+                                         const int32_t* all_tokens,
+                                         uint32_t total_len,
+                                         uint32_t start_pos,
+                                         const SamplingParams& sampling,
+                                         const BufferView& grammar_mask,
+                                         uint32_t generated_so_far,
+                                         int32_t* out_first_token,
+                                         bool* out_eos,
+                                         ForwardTraceStats* out_trace) {
+    if (!all_tokens || total_len == 0 || start_pos >= total_len) {
+        return Status::Err(ErrorCode::InvalidArgument, "Invalid chunked prefill bounds");
+    }
+
+    Status st = kv_mgr_.ensure_capacity(slot, total_len);
+    if (!st.ok()) return st;
+
+    const uint32_t chunk_cap = std::max<uint32_t>(1u, std::min(cfg_.prefill_chunk, max_chunk_rows_));
+    const bool use_dspark = has_drafter() &&
+                            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+
+    uint32_t pos = start_pos;
+    while (pos < total_len) {
+        const uint32_t chunk = std::min(chunk_cap, total_len - pos);
+        st = run_prefill_step(slot, all_tokens, total_len, pos, chunk,
+                              sampling, grammar_mask, generated_so_far,
+                              use_dspark, out_first_token, out_eos, out_trace);
+        if (!st.ok()) return st;
+        pos += chunk;
+    }
+    return Status::Ok();
+}
+
+Status InklingGraph::run_decode_step(SequenceKVState& slot,
+                                     int32_t input_token,
+                                     uint32_t pos,
+                                     const SamplingParams& sampling,
+                                     const BufferView& grammar_mask,
+                                     uint32_t generated_so_far,
+                                     int32_t* out_next_token,
+                                     bool* out_eos,
+                                     ForwardTraceStats* out_trace,
+                                     bool capture_dspark_taps) {
+    Status st = kv_mgr_.ensure_capacity(slot, pos + 1u);
+    if (!st.ok()) return st;
+
+    st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(&slot);
+
+    const bool use_dspark = capture_dspark_taps && has_drafter() &&
+                            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+
+    st = encode_forward_48_visits(slot, &input_token, 1u, pos,
+                                  /*open_verify=*/false,
+                                  /*export_dspark_taps=*/use_dspark,
+                                  out_trace);
+    if (!st.ok()) return st;
+
+    if (use_dspark) {
+        encode_commit_dspark_taps(slot, pos, 1u);
+    }
+
+    const bool used_head_screen = can_use_head_screen(sampling, grammar_mask, generated_so_far);
+    encode_head_and_sample(h_final_buf_, 1u, pos, sampling, grammar_mask,
+                           generated_so_far, /*is_verify_step=*/false,
+                           BufferView{}, BufferView{}, out_trace);
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    {
+        static const bool kProfStep = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_step_n = 0;
+        if (kProfStep) {
+            ++s_step_n;
+            if (s_step_n >= 3u && s_step_n <= 6u) {
+                std::fprintf(stderr, "[DYNAMO_STEP_GPU decode step=%u head_screen=%d] last_gpu_ms=%.3f dispatches=%u\n",
+                             s_step_n, head_screen_enabled_ ? 1 : 0,
+                             stream_.last_gpu_duration_us() * 1e-3,
+                             stream_.dispatches_in_current_frame());
+            }
+        }
+    }
+
+    slot.seq_len = pos + 1u;
+
+    int32_t tok = 0;
+    if (used_head_screen) {
+        if (head_screen_out_id_.host_ptr) {
+            std::memcpy(&tok, head_screen_out_id_.host_ptr, sizeof(int32_t));
+        }
+    } else {
+        const auto* fb = reinterpret_cast<const TokenFeedbackSlot*>(
+            static_cast<const uint8_t*>(feedback_ring_.host_ptr) +
+            static_cast<uint64_t>(feedback_cursor_ % 64u) * sizeof(TokenFeedbackSlot));
+        if (fb) tok = fb->token_ids[0];
+        ++feedback_cursor_;
+    }
+
+    if (out_next_token) *out_next_token = tok;
+    if (out_eos) *out_eos = is_stop_token(tok, sampling, generated_so_far + 1u);
+    return Status::Ok();
+}
+
+Status InklingGraph::run_spec_verify_step(SequenceKVState& slot,
+                                          int32_t anchor_token,
+                                          uint32_t pos0,
+                                          const int32_t* draft_ids,
+                                          const float* draft_probs,
+                                          uint32_t draft_k,
+                                          const SamplingParams& sampling,
+                                          const BufferView& grammar_mask,
+                                          uint32_t generated_so_far,
+                                          SpecStepOutcome* out_outcome,
+                                          ForwardTraceStats* out_trace,
+                                          bool defer_dspark_ingest,
+                                          bool capture_dspark_taps) {
+    if (!out_outcome) {
+        return Status::Err(ErrorCode::InvalidArgument, "run_spec_verify_step: null out_outcome");
+    }
+    if (draft_k == 0 || !draft_ids) {
+        int32_t tok = 0;
+        bool eos = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        Status st = run_decode_step(slot, anchor_token, pos0, sampling, grammar_mask,
+                                    generated_so_far, &tok, &eos, out_trace,
+                                    capture_dspark_taps);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!st.ok()) return st;
+        out_outcome->emitted_tokens = {tok};
+        out_outcome->draft_proposed = 0;
+        out_outcome->draft_accepted = 0;
+        out_outcome->eos_hit        = eos;
+        out_outcome->step_ms        = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return Status::Ok();
+    }
+
+    // Cap draft_k to 7 (DSpark) or 15 (DFlash2) matching TokenFeedbackSlot / ext verify scratch!
+    const uint32_t max_verify_k = use_dflash_ ? 15u : kDsparkMaxDraft;
+    const uint32_t k = std::min<uint32_t>(draft_k, max_verify_k);
+    const uint32_t R = k + 1u;
+    std::array<int32_t, 16> verify_tokens{};
+    verify_tokens[0] = anchor_token;
+    for (uint32_t i = 0; i < k; ++i) {
+        verify_tokens[i + 1u] = draft_ids[i];
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    Status st = kv_mgr_.ensure_capacity(slot, pos0 + R);
+    if (!st.ok()) return st;
+
+    // Open-Verify zero-rollback cursor: reserves [pos0 .. pos0+R) within kRingMargin=16
+    // WITHOUT mutating committed cursors!
+    const bool use_open = cfg_.spec.use_open_verify;
+    if (use_open) {
+        st = kv_mgr_.open_verify(slot, R);
+        if (!st.ok()) return st;
+    }
+
+    if (draft_ids_buf_.host_ptr) {
+        std::memcpy(draft_ids_buf_.host_ptr, draft_ids, k * sizeof(int32_t));
+    }
+    BufferView probs_view{};
+    if (draft_probs != nullptr && sampling.temperature > 0.0f && draft_probs_buf_.host_ptr) {
+        std::memcpy(draft_probs_buf_.host_ptr, draft_probs, k * sizeof(float));
+        probs_view = draft_probs_buf_;
+    }
+
+    st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(&slot);
+
+    const bool use_dspark = capture_dspark_taps &&
+                            has_drafter() &&
+                            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+
+    st = encode_forward_48_visits(slot, verify_tokens.data(), R, pos0,
+                                  /*open_verify=*/use_open,
+                                  /*export_dspark_taps=*/use_dspark,
+                                  out_trace,
+                                  /*force_exact_rows=*/true);
+    if (!st.ok()) return st;
+
+    static const bool kNoMultiRowHs = (std::getenv("DYNAMO_NO_MULTIROW_HS") != nullptr);
+    const bool verify_used_hs = !kNoMultiRowHs && !is_nvfp4_kind(weights_.globals().unembed.quant_kind) &&
+                                (R >= 2u && R <= 8u) &&
+                                can_use_head_screen(sampling, grammar_mask, generated_so_far);
+    encode_head_and_sample(h_final_buf_, R, pos0, sampling, grammar_mask,
+                           generated_so_far, /*is_verify_step=*/true,
+                           draft_ids_buf_, probs_view, out_trace);
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    {
+        static const bool kProfStep = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_step_n = 0;
+        if (kProfStep) {
+            ++s_step_n;
+            if (s_step_n >= 3u && s_step_n <= 6u) {
+                std::fprintf(stderr, "[DYNAMO_STEP_GPU verify R=%u step=%u] last_gpu_ms=%.3f dispatches=%u\n",
+                             R, s_step_n,
+                             stream_.last_gpu_duration_us() * 1e-3,
+                             stream_.dispatches_in_current_frame());
+            }
+        }
+    }
+
+    uint32_t emitted = 1u;
+    out_outcome->emitted_tokens.clear();
+    bool eos_hit = false;
+    if (verify_used_hs && head_screen_out_id_.host_ptr) {
+        const auto* hs_toks = static_cast<const int32_t*>(head_screen_out_id_.host_ptr);
+        out_outcome->emitted_tokens.reserve(R);
+        for (uint32_t i = 0; i < R; ++i) {
+            const int32_t tok = hs_toks[i];
+            out_outcome->emitted_tokens.push_back(tok);
+            emitted = i + 1u;
+            if (is_stop_token(tok, sampling, generated_so_far + i + 1u)) {
+                eos_hit = true;
+                break;
+            }
+            if (i < k && tok != draft_ids[i]) {
+                break;
+            }
+        }
+    } else {
+        const auto* fb = reinterpret_cast<const TokenFeedbackSlot*>(
+            static_cast<const uint8_t*>(feedback_ring_.host_ptr) +
+            static_cast<uint64_t>(feedback_cursor_ % 64u) * sizeof(TokenFeedbackSlot));
+        ++feedback_cursor_;
+
+        const int32_t* ext_toks = nullptr;
+        if (R > 8u) {
+            if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+                if (comp->sampler().has_verify_ext()) {
+                    ext_toks = static_cast<const int32_t*>(comp->sampler().verify_ext_tokens().host_ptr);
+                }
+            }
+        }
+
+        emitted = (fb && fb->num_emitted >= 1u) ? std::min<uint32_t>(fb->num_emitted, R) : 1u;
+        out_outcome->emitted_tokens.reserve(emitted);
+        for (uint32_t i = 0; i < emitted; ++i) {
+            const int32_t tok = ext_toks ? ext_toks[i] : (fb ? fb->token_ids[i] : 0);
+            out_outcome->emitted_tokens.push_back(tok);
+            if (is_stop_token(tok, sampling, generated_so_far + i + 1u)) {
+                eos_hit = true;
+                emitted = i + 1u;
+                break;
+            }
+        }
+    }
+
+    const uint32_t accepted = (emitted > 0u) ? (emitted - 1u) : 0u;
+
+    // Commit ONLY the `accepted + 1` surviving slots (0.00 ms rollback cost on 0 accepts!).
+    if (use_open) {
+        kv_mgr_.commit_open(slot, emitted);
+    } else {
+        kv_mgr_.truncate(slot, pos0 + emitted);
+    }
+
+    // Ingest ONLY the committed rows `0..accepted` into DSpark ctx_kv & f_rnn!
+    // When `defer_dspark_ingest` is set, defer into the next CB (single-CB pipelining!).
+    if (use_dspark && !eos_hit) {
+        if (defer_dspark_ingest) {
+            pending_taps_.clear();
+            pending_taps_.push_back({&slot, pos0, emitted, 0u});
+        } else {
+            st = stream_.begin_frame();
+            if (!st.ok()) return st;
+            encode_commit_dspark_taps(slot, pos0, emitted);
+            uint64_t ev2 = 0;
+            st = stream_.commit(&ev2);
+            if (!st.ok()) return st;
+            st = stream_.wait_event(ev2);
+            if (!st.ok()) return st;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out_outcome->draft_proposed = k;
+    out_outcome->draft_accepted = accepted;
+    out_outcome->eos_hit        = eos_hit;
+    out_outcome->step_ms        = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return Status::Ok();
+}
+
+Status InklingGraph::run_tree_verify_step(SequenceKVState& slot,
+                                          const DFlashTreePlan& plan,
+                                          uint32_t pos0,
+                                          const SamplingParams& sampling,
+                                          const BufferView& grammar_mask,
+                                          uint32_t generated_so_far,
+                                          SpecStepOutcome* out_outcome,
+                                          ForwardTraceStats* out_trace,
+                                          bool defer_dspark_ingest,
+                                          bool capture_dspark_taps) {
+    if (!out_outcome) {
+        return Status::Err(ErrorCode::InvalidArgument, "run_tree_verify_step: null out_outcome");
+    }
+    const uint32_t R = std::clamp<uint32_t>(plan.R, 1u, 16u);
+    if (R <= 1u) {
+        int32_t tok = 0;
+        bool eos = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        Status st = run_decode_step(slot, plan.token_ids[0], pos0, sampling, grammar_mask,
+                                    generated_so_far, &tok, &eos, out_trace,
+                                    capture_dspark_taps);
+        const auto t1 = std::chrono::steady_clock::now();
+        if (!st.ok()) return st;
+        out_outcome->emitted_tokens = {tok};
+        out_outcome->draft_proposed = 0u;
+        out_outcome->draft_accepted = 0u;
+        out_outcome->eos_hit        = eos;
+        out_outcome->step_ms        = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return Status::Ok();
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    Status st = kv_mgr_.ensure_capacity(slot, pos0 + R);
+    if (!st.ok()) return st;
+
+    const bool use_open = cfg_.spec.use_open_verify;
+    if (use_open) {
+        st = kv_mgr_.open_verify(slot, R);
+        if (!st.ok()) return st;
+    }
+
+    st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(&slot);
+
+    const bool use_dspark = capture_dspark_taps &&
+                            has_drafter() &&
+                            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+
+    st = encode_forward_48_visits(slot, plan.token_ids, R, pos0,
+                                  /*open_verify=*/use_open,
+                                  /*export_dspark_taps=*/use_dspark,
+                                  out_trace,
+                                  /*force_exact_rows=*/true,
+                                  /*tree_plan=*/&plan);
+    if (!st.ok()) return st;
+
+    const GlobalWeights& gw = weights_.globals();
+    static const bool kNoMultiRowHs = (std::getenv("DYNAMO_NO_MULTIROW_HS") != nullptr);
+    static const uint32_t kHsTreeMax = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_HS_TREE_MAX")) {
+            return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 0u, 16u);
+        }
+        return 16u;
+    }();
+    const bool verify_used_hs = !kNoMultiRowHs && !is_nvfp4_kind(gw.unembed.quant_kind) &&
+                                (R >= 2u && R <= kHsTreeMax) &&
+                                can_use_head_screen(sampling, grammar_mask, generated_so_far);
+
+    auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+    if (verify_used_hs) {
+        const uint64_t row_bytes   = static_cast<uint64_t>(weights_.config().dims.hidden_size) * 2ULL;
+        const uint64_t tot_h_bytes = static_cast<uint64_t>(R) * row_bytes;
+        HeadScreenDispatch hs{};
+        hs.hidden         = h_final_buf_.slice(0u, tot_h_bytes);
+        hs.screen_fp8     = gw.screen_fp8;
+        hs.screen_scale   = gw.screen_scale;
+        hs.screen_err_l2  = gw.screen_err_l2;
+        hs.unembed_exact  = gw.unembed;
+        hs.scratch_cands  = head_screen_cands_;
+        hs.out_token_id   = head_screen_out_id_.slice(0u, static_cast<uint64_t>(R) * sizeof(int32_t));
+        hs.out_max_logit  = head_screen_out_max_.slice(0u, static_cast<uint64_t>(R) * sizeof(float));
+        hs.max_candidates = 64u;
+        kernels_.encode_head_screen_greedy(stream_, hs);
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (out_trace) ++out_trace->head_screen_calls;
+    } else {
+        if (!comp || !comp->sampler().has_verify_tree()) {
+            return Status::Err(ErrorCode::Unsupported, "run_tree_verify_step: tree sampler pipeline unavailable");
+        }
+        LmHeadFullDispatch lm{};
+        lm.hidden     = h_final_buf_;
+        lm.unembed    = gw.unembed;
+        lm.out_logits = logits_buf_;
+        lm.num_rows   = R;
+        lm.exact_rows = (R <= 16u);
+        kernels_.encode_lm_head_full(stream_, lm);
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (out_trace) ++out_trace->full_lm_head_calls;
+
+        BufferView bias_ids_view{};
+        BufferView bias_vals_view{};
+        const uint32_t bias_cnt = upload_logit_bias_slot(
+            0u, std::max<uint32_t>(cfg_.max_num_seqs, 32u), sampling,
+            bias_ids_buf_, bias_vals_buf_, &bias_ids_view, &bias_vals_view);
+
+        uint32_t row_eos_mask = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            if (sampling.ignore_eos || (generated_so_far + plan.depth[r]) < sampling.min_tokens) {
+                row_eos_mask |= (1u << r);
+            }
+        }
+
+        SamplerDispatch sd{};
+        sd.logits          = logits_buf_;
+        sd.logit_bias_ids  = bias_ids_view;
+        sd.logit_bias_vals = bias_vals_view;
+        sd.grammar_mask    = grammar_mask;
+        sd.num_rows        = R;
+        sd.bias_count      = bias_cnt;
+        sd.pos0            = pos0;
+        sd.temperature     = sampling.temperature;
+        sd.top_p           = sampling.top_p;
+        sd.top_k           = sampling.top_k;
+        sd.min_p           = sampling.min_p;
+        sd.softcap         = weights_.config().dims.final_logit_softcap;
+        sd.philox_seed     = sampling.has_seed ? sampling.seed : 0ULL;
+        sd.ignore_eos      = sampling.ignore_eos;
+        sd.is_verify_step  = true;
+
+        TreeVerifyMeta meta{};
+        for (uint32_t r = 0u; r < R; ++r) {
+            meta.token_ids[r]   = plan.token_ids[r];
+            meta.depth[r]       = plan.depth[r];
+            meta.node_probs[r]  = plan.node_probs[r];
+            meta.child_count[r] = plan.child_count[r];
+        }
+        std::memcpy(meta.children, plan.children, sizeof(meta.children));
+
+        const BufferView cids_v = (sampling.temperature > 0.0f && use_dflash_)
+                                    ? comp->dflash().tree_cand_ids_view() : BufferView{};
+        const BufferView cprb_v = (sampling.temperature > 0.0f && use_dflash_)
+                                    ? comp->dflash().tree_cand_probs_view() : BufferView{};
+        const uint32_t cstride = (sampling.temperature > 0.0f && use_dflash_)
+                                    ? comp->dflash().cand_stride() : 0u;
+        comp->sampler().encode_verify_tree(stream_, sd, row_eos_mask, meta, cids_v, cprb_v, cstride);
+    }
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    {
+        static const bool kProfStep = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_step_n = 0;
+        if (kProfStep) {
+            ++s_step_n;
+            if (s_step_n >= 3u && s_step_n <= 6u) {
+                std::fprintf(stderr, "[DYNAMO_STEP_GPU tree_verify R=%u step=%u] last_gpu_ms=%.3f dispatches=%u\n",
+                             R, s_step_n,
+                             stream_.last_gpu_duration_us() * 1e-3,
+                             stream_.dispatches_in_current_frame());
+            }
+        }
+    }
+
+    std::array<uint32_t, 16> win_lanes{};
+    win_lanes[0] = 0u;
+    uint32_t win_len  = 1u;
+    uint32_t accepted = 0u;
+    bool     eos_hit  = false;
+    out_outcome->emitted_tokens.clear();
+
+    if (verify_used_hs && head_screen_out_id_.host_ptr) {
+        const auto* hs_toks = static_cast<const int32_t*>(head_screen_out_id_.host_ptr);
+        out_outcome->emitted_tokens.reserve(R);
+        uint32_t u = 0u;
+        while (accepted < 16u) {
+            const int32_t t_star = hs_toks[u];
+            out_outcome->emitted_tokens.push_back(t_star);
+            if (is_stop_token(t_star, sampling, generated_so_far + accepted + 1u)) {
+                eos_hit = true;
+                break;
+            }
+            if (accepted >= 15u) break;
+            int32_t hit_v = -1;
+            const uint32_t cc = std::min<uint32_t>(plan.child_count[u], 15u);
+            for (uint32_t j = 0u; j < cc; ++j) {
+                const int32_t v = plan.children[u * 16u + j];
+                if (v > 0 && static_cast<uint32_t>(v) < R && plan.token_ids[v] == t_star) {
+                    hit_v = v;
+                    break;
+                }
+            }
+            if (hit_v < 0) break;
+            win_lanes[accepted + 1u] = static_cast<uint32_t>(hit_v);
+            ++accepted;
+            u = static_cast<uint32_t>(hit_v);
+        }
+        const uint32_t emitted = static_cast<uint32_t>(out_outcome->emitted_tokens.size());
+        win_len = std::max<uint32_t>(1u, emitted);
+    } else if (comp) {
+        const TreeVerifyOutput tv = comp->sampler().read_tree_verify_output();
+        uint32_t emitted = std::clamp<uint32_t>(tv.num_emitted, 1u, R);
+        out_outcome->emitted_tokens.reserve(emitted);
+        for (uint32_t i = 0u; i < emitted; ++i) {
+            const int32_t tok = tv.emitted_tokens[i];
+            out_outcome->emitted_tokens.push_back(tok);
+            win_lanes[i] = tv.win_lanes[i];
+            if (is_stop_token(tok, sampling, generated_so_far + i + 1u)) {
+                eos_hit = true;
+                emitted = i + 1u;
+                break;
+            }
+        }
+        if (tv.eos_hit != 0u) eos_hit = true;
+        win_len  = std::max<uint32_t>(1u, emitted);
+        accepted = win_len - 1u;
+    }
+
+    bool non_contiguous = false;
+    for (uint32_t i = 0u; i < win_len; ++i) {
+        if (win_lanes[i] != i) {
+            non_contiguous = true;
+            break;
+        }
+    }
+
+    if (non_contiguous && comp) {
+        st = stream_.begin_frame();
+        if (!st.ok()) return st;
+        comp->encode_tree_commit_compact(stream_, slot, kv_mgr_, pos0, cfg_.kv_page_tokens,
+                                         win_lanes.data(), win_len, R);
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (use_dspark && use_dflash_ && !eos_hit) {
+            comp->dflash().encode_compact_taps(stream_, tap_bufs_, win_lanes.data(), win_len);
+        }
+        if (use_dspark && !eos_hit && !defer_dspark_ingest) {
+            encode_commit_dspark_taps(slot, pos0, win_len, 0u);
+        }
+        uint64_t ev2 = 0;
+        st = stream_.commit(&ev2);
+        if (!st.ok()) return st;
+        st = stream_.wait_event(ev2);
+        if (!st.ok()) return st;
+    }
+
+    if (use_open) {
+        kv_mgr_.commit_open(slot, win_len);
+    } else {
+        kv_mgr_.truncate(slot, pos0 + win_len);
+    }
+
+    if (use_dspark && !eos_hit) {
+        if (defer_dspark_ingest) {
+            pending_taps_.clear();
+            pending_taps_.push_back({&slot, pos0, win_len, 0u});
+        } else if (!non_contiguous) {
+            st = stream_.begin_frame();
+            if (!st.ok()) return st;
+            encode_commit_dspark_taps(slot, pos0, win_len, 0u);
+            uint64_t ev2 = 0;
+            st = stream_.commit(&ev2);
+            if (!st.ok()) return st;
+            st = stream_.wait_event(ev2);
+            if (!st.ok()) return st;
+        }
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out_outcome->draft_proposed = R - 1u;
+    out_outcome->draft_accepted = accepted;
+    out_outcome->eos_hit        = eos_hit;
+    out_outcome->step_ms        = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return Status::Ok();
+}
+
+Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
+                                           const int32_t* flat_input_tokens,
+                                           const uint32_t* positions,
+                                           const uint32_t* row_counts,
+                                           uint32_t total_rows,
+                                           uint32_t num_streams,
+                                           bool is_verify,
+                                           const int32_t* flat_draft_ids,
+                                           const SamplingParams* const* samplings,
+                                           const uint32_t* generated_counts,
+                                           int32_t* out_next_tokens,
+                                           bool* out_eos_flags,
+                                           SpecStepOutcome* out_spec_outcomes,
+                                           ForwardTraceStats* out_trace,
+                                           bool defer_dspark_ingest,
+                                           uint32_t capture_dspark_mask,
+                                           std::function<void()> on_gpu_in_flight) {
+    if (num_streams == 0u || total_rows == 0u || num_streams > cfg_.max_num_seqs ||
+        total_rows > max_plp_rows_ || !slots || !flat_input_tokens || !positions || !row_counts) {
+        return Status::Err(ErrorCode::InvalidArgument, "Invalid continuous batch arguments");
+    }
+
+    static const bool kEnvBatchExact = (std::getenv("DYNAMO_BATCH_EXACT") != nullptr);
+    const bool batch_exact = cfg_.strict_rows_exact || kEnvBatchExact;
+    const bool use_open_verify = is_verify && cfg_.spec.use_open_verify;
+    const bool do_capture_taps = (capture_dspark_mask != 0u) && has_drafter();
+
+    std::array<uint32_t, 64> row_offsets{};
+    std::array<uint32_t, 64> flat_pos{};
+    uint32_t spec_stream_bits[2] = {0u, 0u};
+    uint32_t spec_local_bits[2]  = {0u, 0u};
+    {
+        uint32_t cur = 0u;
+        for (uint32_t b = 0u; b < num_streams; ++b) {
+            row_offsets[b] = cur;
+            const uint32_t rc = row_counts[b];
+            for (uint32_t l = 0u; l < rc; ++l) {
+                const uint32_t t = cur + l;
+                flat_pos[t] = positions[b] + l;
+                if (is_verify && t < 16u) {
+                    spec_stream_bits[t >> 3] |= ((b & 0xFu) << ((t & 7u) * 4u));
+                    spec_local_bits[t >> 3]  |= ((l & 0xFu) << ((t & 7u) * 4u));
+                }
+            }
+            cur += rc;
+        }
+        if (cur != total_rows) {
+            return Status::Err(ErrorCode::InvalidArgument, "Mismatched total_rows in batched step");
+        }
+    }
+
+    // Ensure KV capacity (and Open-Verify reservation when verifying) for every stream.
+    uint32_t opened_verify_cnt = 0u;
+    auto rollback_open_verify = [&]() {
+        if (use_open_verify) {
+            for (uint32_t j = 0u; j < opened_verify_cnt; ++j) {
+                (void)kv_mgr_.commit_open(*slots[j], 0u);
+            }
+            opened_verify_cnt = 0u;
+        }
+    };
+    for (uint32_t b = 0u; b < num_streams; ++b) {
+        Status st = kv_mgr_.ensure_capacity(*slots[b], positions[b] + row_counts[b]);
+        if (!st.ok()) {
+            rollback_open_verify();
+            return st;
+        }
+        if (use_open_verify) {
+            st = kv_mgr_.open_verify(*slots[b], row_counts[b]);
+            if (!st.ok()) {
+                rollback_open_verify();
+                return st;
+            }
+            ++opened_verify_cnt;
+        }
+    }
+
+    const ModelConfig& mcfg = weights_.config();
+    const GlobalWeights& gw = weights_.globals();
+    const uint32_t D = mcfg.dims.hidden_size;
+    const uint64_t batch_bf16_bytes = static_cast<uint64_t>(total_rows) * D * 2ULL;
+    const uint64_t batch_f32_bytes  = static_cast<uint64_t>(total_rows) * D * sizeof(float);
+    const uint32_t core_layers      = (mcfg.dims.core_end > mcfg.dims.core_start)
+                                          ? (mcfg.dims.core_end - mcfg.dims.core_start)
+                                          : 12u;
+    const bool use_fast_batch = has_batch_pipelines_ && batch_weights_supported_ && (total_rows <= 16u) &&
+                                (D <= 2304u) && ((D & 7u) == 0u) &&
+                                (mcfg.dims.gate_rank == 64u) && (mcfg.dims.num_experts <= 128u) &&
+                                (blocks_buf_.size >= 4ULL * batch_bf16_bytes) &&
+                                (pass_msgs_buf_.size >= static_cast<uint64_t>(core_layers) * 4ULL * batch_f32_bytes);
+
+    auto qk_u32 = [](QuantKind q) -> uint32_t { return static_cast<uint32_t>(q); };
+    auto safe_bv = [&](const BufferView& v) -> BufferView {
+        return v.valid() ? v : batch_dummy_.view();
+    };
+
+    struct alignas(4) DsbMsgPreParams {
+        uint32_t B;
+        uint32_t D;
+        float    src_eps;
+        uint32_t pad;
+    };
+    struct alignas(4) DsbVisitPrepParams {
+        uint32_t B;
+        uint32_t D;
+        uint32_t N_blocks;
+        uint32_t Q;
+        float    src_eps;
+        uint32_t pad[3];
+    };
+    struct alignas(4) DsbLoopParams {
+        uint32_t B;
+        uint32_t D;
+        uint32_t S;
+        uint32_t Sd;
+        uint32_t G;
+        uint32_t q_down;
+        uint32_t q_gain;
+        uint32_t q_forget;
+        float    eps;
+        float    src_eps;
+        uint32_t pad[2];
+    };
+    struct alignas(4) DsbRouteParams {
+        uint32_t B;
+        uint32_t D;
+        uint32_t E;
+        uint32_t K_top;
+        uint32_t grid_y_w13;
+        uint32_t grid_y_w2;
+        float    route_scale;
+        uint32_t pad;
+    };
+    struct alignas(4) DsbBatchVisitParams {
+        uint32_t pos[16];
+        uint32_t B;
+        uint32_t D;
+        uint32_t N_blocks;
+        uint32_t Rr;
+        uint32_t flags;
+        uint32_t Q;
+        uint32_t next_nb;
+        float    cscale;
+        float    eps;
+        float    src_eps;
+        uint32_t spec_stream_bits[2];
+        uint32_t spec_local_bits[2];
+    };
+
+    auto encode_batch_loop_blend = [&](uint32_t S, uint32_t Sd,
+                                       const BufferView& dest_f32, const BufferView& msgs,
+                                       const QuantWeightView* down, const QuantWeightView* gain,
+                                       const QuantWeightView* forget, const BufferView* norm_w,
+                                       const BufferView* out_x) {
+        auto qd = [&](uint32_t st_i) -> const QuantWeightView& { return down[std::min(st_i, S - 1u)]; };
+        auto qg = [&](uint32_t st_i) -> const QuantWeightView& { return gain[std::min(st_i, S - 1u)]; };
+        auto qf = [&](uint32_t st_i) -> const QuantWeightView& { return forget[std::min(st_i, S - 1u)]; };
+        auto nw = [&](uint32_t st_i) -> BufferView { return safe_bv(norm_w[std::min(st_i, S - 1u)]); };
+        auto ox = [&](uint32_t st_i) -> BufferView { return safe_bv(out_x[std::min(st_i, S - 1u)]); };
+
+        DsbLoopParams lp{};
+        lp.B        = total_rows;
+        lp.D        = D;
+        lp.S        = S;
+        lp.Sd       = Sd;
+        lp.G        = mcfg.dims.gate_rank;
+        lp.q_down   = qk_u32(down[0].quant_kind);
+        lp.q_gain   = qk_u32(gain[0].quant_kind);
+        lp.q_forget = qk_u32(forget[0].quant_kind);
+        lp.eps      = mcfg.dims.rms_norm_eps;
+        lp.src_eps  = kSrcEps;
+
+        const BufferView db[8] = {
+            batch_pair_buf_.view(),
+            safe_bv(qd(0).data), safe_bv(qd(0).scales),
+            safe_bv(qd(1).data), safe_bv(qd(1).scales),
+            safe_bv(qd(2).data), safe_bv(qd(2).scales),
+            batch_h_buf_.view(),
+        };
+        stream_.dispatch_threadgroups(pl_batch_loop_down_, lp.G, S, 1u, 32u, 1u, 1u, db, 8u, &lp, sizeof(lp));
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const uint32_t ntx = (D + 31u) / 32u;
+        if (has_batch_loop_fused_norm_) {
+            const BufferView gnb[24] = {
+                safe_bv(dest_f32), safe_bv(msgs), batch_h_buf_.view(),
+                safe_bv(qg(0).data), safe_bv(qg(0).scales), safe_bv(qf(0).data), safe_bv(qf(0).scales),
+                safe_bv(qg(1).data), safe_bv(qg(1).scales), safe_bv(qf(1).data), safe_bv(qf(1).scales),
+                safe_bv(qg(2).data), safe_bv(qg(2).scales), safe_bv(qf(2).data), safe_bv(qf(2).scales),
+                batch_y_ws_.view(), batch_ss_ws_.view(), batch_ctr_.view(),
+                nw(0), nw(1), nw(2),
+                ox(0), ox(1), ox(2),
+            };
+            stream_.dispatch_threadgroups(pl_batch_loop_gf_y_norm_, ntx, S, 1u, 256u, 1u, 1u, gnb, 24u, &lp, sizeof(lp));
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        } else {
+            const BufferView gb[17] = {
+                safe_bv(dest_f32), safe_bv(msgs), batch_h_buf_.view(),
+                safe_bv(qg(0).data), safe_bv(qg(0).scales), safe_bv(qf(0).data), safe_bv(qf(0).scales),
+                safe_bv(qg(1).data), safe_bv(qg(1).scales), safe_bv(qf(1).data), safe_bv(qf(1).scales),
+                safe_bv(qg(2).data), safe_bv(qg(2).scales), safe_bv(qf(2).data), safe_bv(qf(2).scales),
+                batch_y_ws_.view(), batch_ss_ws_.view(),
+            };
+            stream_.dispatch_threadgroups(pl_batch_loop_gf_y_, ntx, S, 1u, 256u, 1u, 1u, gb, 17u, &lp, sizeof(lp));
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const BufferView nb[8] = {
+                batch_y_ws_.view(), batch_ss_ws_.view(),
+                nw(0), nw(1), nw(2),
+                ox(0), ox(1), ox(2),
+            };
+            stream_.dispatch_threadgroups(pl_batch_loop_norm_, total_rows, S, 1u, 256u, 1u, 1u, nb, 8u, &lp, sizeof(lp));
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+    };
+
+    if (token_ids_in_.host_ptr) {
+        std::memcpy(token_ids_in_.host_ptr, flat_input_tokens, total_rows * sizeof(int32_t));
+    }
+
+    Status st = stream_.begin_frame();
+    if (!st.ok()) return st;
+    flush_pending_dspark_taps_in_frame(nullptr);
+
+    // 0. Batched embedding + embed_norm across all total_rows in ONE launch!
+    encode_embed_norm(token_ids_in_, total_rows, partial_buf_);
+
+    static const bool kProfBatch = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+    static uint32_t s_prof_b_calls[33] = {};
+    double bp_us[8] = {};
+    uint32_t bp_disp[8] = {};
+    const uint32_t b_key = std::min<uint32_t>(num_streams, 32u);
+    ++s_prof_b_calls[b_key];
+    const bool bp_this = kProfBatch && (s_prof_b_calls[b_key] == 2u);
+    auto bp_flush = [&](int bucket) {
+        if (!bp_this) return;
+        bp_disp[bucket] += stream_.dispatches_in_current_frame();
+        uint64_t pev = 0;
+        if (stream_.commit(&pev).ok() && stream_.wait_event(pev).ok()) {
+            bp_us[bucket] += stream_.last_gpu_duration_us();
+        }
+        (void)stream_.begin_frame();
+    };
+    if (bp_this) bp_flush(0);
+
+    // 48-visit batched pass:
+    //   use_fast_batch==true  -> [4, total_rows, D] blocks & [12, 4, total_rows, D] pass_msgs
+    //   use_fast_batch==false -> per-stream [4, rcnt, D] blocks fallback (CPU mock / >16 rows)
+    const uint64_t seq_blocks_bytes = 4ULL * D * 2ULL;
+    const uint64_t seq_msgs_bytes   = static_cast<uint64_t>(core_layers) * 4ULL * D * sizeof(float);
+    const uint32_t num_visits = static_cast<uint32_t>(mcfg.visits.size());
+    constexpr float kConvScaleStatic = 0.4472135955f; // 1 / sqrt(5)
+    for (uint32_t vi = 0; vi < num_visits; ++vi) {
+        const VisitScheduleEntry& ve = mcfg.visits[vi];
+        const LayerWeights& lw = weights_.layers()[ve.layer_idx];
+
+        if (out_trace) {
+            ++out_trace->visits_executed;
+            if (ve.is_full) ++out_trace->full_visits_executed;
+            else            ++out_trace->local_visits_executed;
+        }
+
+        if (ve.is_prelude_save) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(partial_buf_, prelude_partial_buf_, batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) ++out_trace->prelude_saves;
+        }
+        if (ve.is_loop_restart) {
+            if (use_fast_batch) {
+                DsbMsgPreParams mp_p{total_rows, D, kSrcEps, 0u};
+                const BufferView mp_b[4] = {
+                    blocks_buf_.slice(2ULL * batch_bf16_bytes, batch_bf16_bytes),
+                    partial_buf_,
+                    gw.all_loop_msg_queries,
+                    pass_msgs_buf_,
+                };
+                stream_.dispatch_threadgroups(pl_batch_loop_msg_pre_, 12u, (total_rows + 7u) / 8u, 1u,
+                                              256u, 1u, 1u, mp_b, 4u, &mp_p, sizeof(mp_p));
+            } else {
+                for (uint32_t b = 0; b < num_streams; ++b) {
+                    const uint32_t roff = row_offsets[b];
+                    const uint32_t rcnt = row_counts[b];
+                    const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+                    LoopMsgPreDispatch mp{};
+                    mp.bank0      = b_blocks.slice(2ULL * rcnt * D * 2ULL, rcnt * D * 2ULL);
+                    mp.bank1      = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    mp.loop_msg_q = gw.all_loop_msg_queries;
+                    mp.out_msgs   = pass_msgs_buf_.slice(roff * seq_msgs_bytes, rcnt * seq_msgs_bytes);
+                    mp.num_rows   = rcnt;
+                    kernels_.encode_loop_msg_pre(stream_, mp);
+                }
+            }
+            stream_.stage_barrier(StageBarrier::AllToAll);
+
+            stream_.copy_buffer(prelude_partial_buf_, partial_buf_, batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) ++out_trace->loop_restarts;
+        }
+
+        // Capture DSpark taps entering visits {5, 23, 41} across all active verify/batch rows!
+        if (do_capture_taps && ve.dspark_tap_slot >= 0) {
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(partial_buf_, tap_bufs_[ve.dspark_tap_slot], batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) {
+                ++out_trace->dspark_taps_exported;
+                out_trace->tap_visit_ids[static_cast<size_t>(ve.dspark_tap_slot)] = ve.visit_idx;
+            }
+        }
+
+        const uint32_t core_off = ve.is_looped ? (ve.layer_idx - mcfg.dims.core_start) : 0u;
+
+        // Step 1: Prep attention inputs (v00, v18, v30) + Batched in_proj across all rows!
+        if (ve.layer_idx == 0u || ve.is_loop_restart) {
+            if (ve.layer_idx == 0u && has_embed_pipeline_) {
+                RmsNormParamsLocal np{total_rows, D, mcfg.dims.rms_norm_eps, 0};
+                const BufferView nbufs[3] = {partial_buf_, lw.attn_norm, scratch_x_q_};
+                stream_.dispatch_threadgroups(pl_rmsnorm_, total_rows, 1, 1, 256, 1, 1,
+                                              nbufs, 3, &np, sizeof(np));
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                InProjDispatch ip{};
+                ip.x_q             = scratch_x_q_;
+                ip.x_k             = scratch_x_q_;
+                ip.x_v             = scratch_x_q_;
+                ip.w_unified       = lw.in_proj;
+                ip.w_main          = lw.in_proj_main;
+                ip.w_r             = lw.wr_du;
+                ip.w_sink          = lw.sink_proj;
+                ip.w_kv_taps       = lw.kv_taps;
+                ip.out_q           = scratch_q_;
+                ip.out_r           = scratch_r_;
+                ip.out_gate        = scratch_gate_;
+                ip.out_sink        = scratch_sink_;
+                ip.out_k           = scratch_k_;
+                ip.out_v           = scratch_v_;
+                ip.out_k_taps      = scratch_k_taps_;
+                ip.out_v_taps      = scratch_v_taps_;
+                ip.num_rows        = total_rows;
+                ip.is_full_layer   = lw.is_full_layer;
+                ip.split_sensitive = lw.split_sensitive;
+                ip.exact_rows      = batch_exact;
+                kernels_.encode_in_proj(stream_, ip);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            } else if (use_fast_batch && ve.is_loop_restart) {
+                const uint32_t q_cnt = lw.is_full_layer ? 3u : 1u;
+                const BufferView msgs_qkv = pass_msgs_buf_.slice(
+                    static_cast<uint64_t>(core_off) * 4ULL * batch_f32_bytes, 3ULL * batch_f32_bytes);
+                DsbVisitPrepParams vp_p{total_rows, D, ve.num_blocks_entering, q_cnt, kSrcEps, {0u, 0u, 0u}};
+                const BufferView vp_b[6] = {
+                    blocks_buf_,
+                    partial_buf_,
+                    safe_bv((ve.layer_idx > 0u) ? gw.attn_queries[ve.layer_idx - 1u] : BufferView{}),
+                    msgs_qkv,
+                    batch_dest_buf_.view(),
+                    batch_pair_buf_.view(),
+                };
+                stream_.dispatch_threadgroups(pl_batch_visit_prep_, total_rows, 1u, 1u, 256u, 1u, 1u,
+                                              vp_b, 6u, &vp_p, sizeof(vp_p));
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                QuantWeightView down[3]   = {lw.ctrl[0].down, lw.ctrl[1].down, lw.ctrl[2].down};
+                QuantWeightView gain[3]   = {lw.ctrl[0].gain, lw.ctrl[1].gain, lw.ctrl[2].gain};
+                QuantWeightView forget[3] = {lw.ctrl[0].forget, lw.ctrl[1].forget, lw.ctrl[2].forget};
+                BufferView norm_w[3] = {
+                    lw.is_full_layer ? lw.q_norm : lw.attn_norm,
+                    lw.is_full_layer ? lw.k_norm : lw.attn_norm,
+                    lw.is_full_layer ? lw.v_norm : lw.attn_norm,
+                };
+                BufferView out_x[3] = {scratch_x_q_, scratch_x_k_, scratch_x_v_};
+                encode_batch_loop_blend(3u, q_cnt, batch_dest_buf_.view(), msgs_qkv,
+                                        down, gain, forget, norm_w, out_x);
+
+                InProjDispatch ip{};
+                ip.x_q             = scratch_x_q_;
+                ip.x_k             = scratch_x_k_;
+                ip.x_v             = scratch_x_v_;
+                ip.w_unified       = lw.in_proj;
+                ip.w_main          = lw.in_proj_main;
+                ip.w_r             = lw.wr_du;
+                ip.w_sink          = lw.sink_proj;
+                ip.w_kv_taps       = lw.kv_taps;
+                ip.out_q           = scratch_q_;
+                ip.out_r           = scratch_r_;
+                ip.out_gate        = scratch_gate_;
+                ip.out_sink        = scratch_sink_;
+                ip.out_k           = scratch_k_;
+                ip.out_v           = scratch_v_;
+                ip.out_k_taps      = scratch_k_taps_;
+                ip.out_v_taps      = scratch_v_taps_;
+                ip.num_rows        = total_rows;
+                ip.is_full_layer   = lw.is_full_layer;
+                ip.split_sensitive = lw.split_sensitive;
+                ip.exact_rows      = batch_exact;
+                kernels_.encode_in_proj(stream_, ip);
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            } else {
+                for (uint32_t b = 0; b < num_streams; ++b) {
+                    const uint32_t roff = row_offsets[b];
+                    const uint32_t rcnt = row_counts[b];
+                    const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+                    const BufferView b_msgs_qkv = ve.is_looped
+                        ? pass_msgs_buf_.slice(roff * seq_msgs_bytes + static_cast<uint64_t>(core_off) * 4ULL * rcnt * D * sizeof(float),
+                                               3ULL * rcnt * D * sizeof(float))
+                        : BufferView{};
+                    VisitPrepInProjDispatch vp{};
+                    vp.blocks   = b_blocks;
+                    vp.partial  = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.attn_q   = (ve.layer_idx > 0u) ? gw.attn_queries[ve.layer_idx - 1u] : BufferView{};
+                    vp.msgs_qkv = b_msgs_qkv;
+                    if (ve.is_looped) {
+                        for (int c = 0; c < 3; ++c) {
+                            vp.ctrl_down[c]   = lw.ctrl[c].down;
+                            vp.ctrl_gain[c]   = lw.ctrl[c].gain;
+                            vp.ctrl_forget[c] = lw.ctrl[c].forget;
+                        }
+                    }
+                    vp.norm_w[0]               = lw.is_full_layer ? lw.q_norm : lw.attn_norm;
+                    vp.norm_w[1]               = lw.is_full_layer ? lw.k_norm : lw.attn_norm;
+                    vp.norm_w[2]               = lw.is_full_layer ? lw.v_norm : lw.attn_norm;
+                    vp.in_proj.x_q             = scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.in_proj.x_k             = (lw.is_full_layer || ve.is_looped) ? scratch_x_k_.slice(roff * D * 2ULL, rcnt * D * 2ULL) : scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.in_proj.x_v             = (lw.is_full_layer || ve.is_looped) ? scratch_x_v_.slice(roff * D * 2ULL, rcnt * D * 2ULL) : scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    vp.in_proj.w_unified       = lw.in_proj;
+                    vp.in_proj.w_main          = lw.in_proj_main;
+                    vp.in_proj.w_r             = lw.wr_du;
+                    vp.in_proj.w_sink          = lw.sink_proj;
+                    vp.in_proj.w_kv_taps       = lw.kv_taps;
+                    vp.in_proj.out_q           = scratch_q_.slice(roff * kQDim * 2ULL, rcnt * kQDim * 2ULL);
+                    vp.in_proj.out_r           = scratch_r_.slice(roff * kRDim * 2ULL, rcnt * kRDim * 2ULL);
+                    vp.in_proj.out_gate        = scratch_gate_.slice(roff * kQDim * 2ULL, rcnt * kQDim * 2ULL);
+                    vp.in_proj.out_sink        = scratch_sink_.slice(roff * kNumQHeads * 2ULL, rcnt * kNumQHeads * 2ULL);
+                    vp.in_proj.out_k           = scratch_k_.slice(roff * kKVDim * 2ULL, rcnt * kKVDim * 2ULL);
+                    vp.in_proj.out_v           = scratch_v_.slice(roff * kKVDim * 2ULL, rcnt * kKVDim * 2ULL);
+                    vp.in_proj.out_k_taps      = scratch_k_taps_.slice(roff * kDynTapDim * 2ULL, rcnt * kDynTapDim * 2ULL);
+                    vp.in_proj.out_v_taps      = scratch_v_taps_.slice(roff * kDynTapDim * 2ULL, rcnt * kDynTapDim * 2ULL);
+                    vp.in_proj.num_rows        = rcnt;
+                    vp.in_proj.is_full_layer   = lw.is_full_layer;
+                    vp.in_proj.split_sensitive = lw.split_sensitive;
+                    vp.in_proj.exact_rows      = true;
+                    vp.visit_idx               = ve.visit_idx;
+                    vp.num_blocks              = ve.num_blocks_entering;
+                    vp.is_layer0               = (ve.layer_idx == 0u);
+                    vp.looped_pass             = ve.is_looped;
+                    kernels_.encode_visit_prep_inproj(stream_, vp);
+                }
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+        } else {
+            // Prior visit's ConvNextMixFused already populated contiguous [total_rows, D] in scratch_x_q/k/v!
+            InProjDispatch ip{};
+            ip.x_q             = scratch_x_q_;
+            ip.x_k             = (lw.is_full_layer || ve.is_looped) ? scratch_x_k_ : scratch_x_q_;
+            ip.x_v             = (lw.is_full_layer || ve.is_looped) ? scratch_x_v_ : scratch_x_q_;
+            ip.w_unified       = lw.in_proj;
+            ip.w_main          = lw.in_proj_main;
+            ip.w_r             = lw.wr_du;
+            ip.w_sink          = lw.sink_proj;
+            ip.w_kv_taps       = lw.kv_taps;
+            ip.out_q           = scratch_q_;
+            ip.out_r           = scratch_r_;
+            ip.out_gate        = scratch_gate_;
+            ip.out_sink        = scratch_sink_;
+            ip.out_k           = scratch_k_;
+            ip.out_v           = scratch_v_;
+            ip.out_k_taps      = scratch_k_taps_;
+            ip.out_v_taps      = scratch_v_taps_;
+            ip.num_rows        = total_rows;
+            ip.is_full_layer   = lw.is_full_layer;
+            ip.split_sensitive = lw.split_sensitive;
+            ip.exact_rows      = batch_exact;
+            kernels_.encode_in_proj(stream_, ip);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        bp_flush(1);
+
+        // Per-sequence attention (independent across b = 0..num_streams-1)
+        const uint64_t split_per_row = is_verify ? (scratch_split_kv_.size / std::max<uint32_t>(total_rows, 1u)) : split_kv_per_seq_;
+        for (uint32_t b = 0; b < num_streams; ++b) {
+            const uint32_t roff = row_offsets[b];
+            const uint32_t rcnt = row_counts[b];
+            const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
+            const uint64_t split_bytes = is_verify
+                ? ((static_cast<uint64_t>(rcnt) * split_per_row) & ~(kDynamoTensorAlign - 1ULL))
+                : split_kv_per_seq_;
+            const uint64_t split_off = is_verify
+                ? ((static_cast<uint64_t>(roff) * split_per_row) & ~(kDynamoTensorAlign - 1ULL))
+                : (static_cast<uint64_t>(b) * split_kv_per_seq_);
+            AttnDecodeFusedDispatch ad{};
+            ad.q_raw            = scratch_q_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+            ad.r_raw            = scratch_r_.slice(static_cast<uint64_t>(roff) * kRDim * 2ULL, static_cast<uint64_t>(rcnt) * kRDim * 2ULL);
+            ad.gate             = scratch_gate_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+            ad.sink             = scratch_sink_.slice(static_cast<uint64_t>(roff) * kNumQHeads * 2ULL, static_cast<uint64_t>(rcnt) * kNumQHeads * 2ULL);
+            ad.k_raw            = scratch_k_.slice(static_cast<uint64_t>(roff) * kKVDim * 2ULL, static_cast<uint64_t>(rcnt) * kKVDim * 2ULL);
+            ad.v_raw            = scratch_v_.slice(static_cast<uint64_t>(roff) * kKVDim * 2ULL, static_cast<uint64_t>(rcnt) * kKVDim * 2ULL);
+            ad.k_taps           = scratch_k_taps_.slice(static_cast<uint64_t>(roff) * kDynTapDim * 2ULL, static_cast<uint64_t>(rcnt) * kDynTapDim * 2ULL);
+            ad.v_taps           = scratch_v_taps_.slice(static_cast<uint64_t>(roff) * kDynTapDim * 2ULL, static_cast<uint64_t>(rcnt) * kDynTapDim * 2ULL);
+            ad.q_l2_scale       = lw.q_l2_clip;
+            ad.rel_l2_scale     = lw.rel_l2_clip;
+            ad.rel_proj_t       = lw.rel_proj_t;
+            ad.k_sconv_w        = lw.k_sconv;
+            ad.v_sconv_w        = lw.v_sconv;
+            ad.conv_ring_k      = kv.conv_ring_k;
+            ad.conv_ring_v      = kv.conv_ring_v;
+            ad.kv_cache_k       = kv.kv_cache_k;
+            ad.kv_cache_v       = kv.kv_cache_v;
+            ad.kv_scales_k      = kv.kv_scales_k;
+            ad.kv_scales_v      = kv.kv_scales_v;
+            ad.kv_hot_bf16      = kv.kv_hot_bf16;
+            ad.page_table       = kv.page_table;
+            ad.out_gated        = scratch_attn_gated_.slice(static_cast<uint64_t>(roff) * kQDim * 2ULL, static_cast<uint64_t>(rcnt) * kQDim * 2ULL);
+            ad.scratch_split_kv = scratch_split_kv_.slice(split_off, split_bytes);
+            ad.visit_idx        = ve.visit_idx;
+            ad.pos0             = positions[b];
+            ad.num_rows         = rcnt;
+            ad.ring_capacity    = kSlidingWindow + kRingMargin;
+            ad.page_tokens      = cfg_.kv_page_tokens;
+            ad.kv_dtype         = slots[b]->kv_dtype;
+            ad.is_full_visit    = ve.is_full;
+            ad.open_verify      = use_open_verify;
+            ad.exact_rows       = is_verify ? true : batch_exact;
+            kernels_.encode_attn_decode_fused(stream_, ad);
+            if (is_verify && rcnt > 1u && positions[b] > 8192u && (b + 1u < num_streams)) {
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+        }
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        bp_flush(2);
+
+        // Batched wo_ud across all rows
+        {
+            WoProjDispatch wo{};
+            wo.attn_out   = scratch_attn_gated_;
+            wo.w_o        = lw.wo_ud;
+            wo.out_proj   = scratch_attn_proj_;
+            wo.num_rows   = total_rows;
+            wo.fuse_gate  = false;
+            wo.exact_rows = batch_exact;
+            kernels_.encode_wo_proj(stream_, wo);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        bp_flush(3);
+
+        // Batched attn_sconv + MLP AttnRes + (LoopBlend if looped) + Batched Router + UnionTable!
+        if (use_fast_batch) {
+            const BufferView msg_mlp = ve.is_looped
+                ? pass_msgs_buf_.slice((static_cast<uint64_t>(core_off) * 4ULL + 3ULL) * batch_f32_bytes, batch_f32_bytes)
+                : BufferView{};
+            DsbBatchVisitParams vp{};
+            for (uint32_t b = 0; b < 16u; ++b) vp.pos[b] = (b < total_rows) ? flat_pos[b] : 0u;
+            vp.B        = total_rows;
+            vp.D        = D;
+            vp.N_blocks = ve.num_blocks_entering;
+            vp.Rr       = kSConvHistory + 16u;
+            vp.flags    = 1u | (ve.is_block_first ? 2u : 0u) | (ve.is_looped ? 4u : 0u) | (is_verify ? 256u : 0u);
+            vp.Q        = 1u;
+            vp.next_nb  = 0u;
+            vp.cscale   = kConvScaleStatic;
+            vp.eps      = mcfg.dims.rms_norm_eps;
+            vp.src_eps  = kSrcEps;
+            vp.spec_stream_bits[0] = spec_stream_bits[0];
+            vp.spec_stream_bits[1] = spec_stream_bits[1];
+            vp.spec_local_bits[0]  = spec_local_bits[0];
+            vp.spec_local_bits[1]  = spec_local_bits[1];
+
+            BufferView mrb[27];
+            mrb[0]  = scratch_attn_proj_;
+            mrb[1]  = lw.attn_sconv;
+            mrb[2]  = blocks_buf_;
+            mrb[3]  = partial_buf_;
+            mrb[4]  = gw.mlp_queries[ve.layer_idx];
+            mrb[5]  = lw.mlp_norm;
+            mrb[6]  = safe_bv(msg_mlp);
+            mrb[7]  = scratch_attn_conv_;
+            mrb[8]  = scratch_mlp_in_;
+            mrb[9]  = batch_dest_buf_.view();
+            mrb[10] = batch_pair_buf_.view();
+            for (uint32_t b = 0; b < 16u; ++b) {
+                mrb[11u + b] = (b < num_streams)
+                    ? resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx).conv_ring_attn
+                    : batch_dummy_.view();
+            }
+            stream_.dispatch_threadgroups(pl_batch_mix_route_part_, total_rows, 1u, 1u, 256u, 1u, 1u,
+                                          mrb, 27u, &vp, sizeof(vp));
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            if (ve.is_looped) {
+                encode_batch_loop_blend(1u, 1u, batch_dest_buf_.view(), msg_mlp,
+                                        &lw.ctrl[3].down, &lw.ctrl[3].gain, &lw.ctrl[3].forget,
+                                        &lw.mlp_norm, &scratch_mlp_in_);
+            }
+
+            DsbRouteParams rp{};
+            rp.B           = total_rows;
+            rp.D           = D;
+            rp.E           = mcfg.dims.num_experts;
+            rp.K_top       = mcfg.dims.top_k_experts;
+            rp.grid_y_w13  = (kW13Rows + 31u) / 32u;
+            rp.grid_y_w2   = (D + 15u) / 16u;
+            rp.route_scale = mcfg.dims.route_scale;
+            const BufferView rb[9] = {
+                scratch_mlp_in_, lw.router_w, lw.router_bias,
+                scratch_expert_ids_, scratch_expert_wts_,
+                scratch_union_table_, scratch_indirect_grid_,
+                batch_route_logits_.view(), batch_ctr_.view(64ULL, 4ULL),
+            };
+            stream_.dispatch_threadgroups(pl_batch_route_union_, (rp.E + 7u) / 8u, 1u, 1u, 256u, 1u, 1u,
+                                          rb, 9u, &rp, sizeof(rp));
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        } else {
+            for (uint32_t b = 0; b < num_streams; ++b) {
+                const uint32_t roff = row_offsets[b];
+                const uint32_t rcnt = row_counts[b];
+                const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
+                const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+                const BufferView b_msg_mlp = ve.is_looped
+                    ? pass_msgs_buf_.slice(roff * seq_msgs_bytes + (static_cast<uint64_t>(core_off) * 4ULL + 3ULL) * rcnt * D * sizeof(float),
+                                           rcnt * D * sizeof(float))
+                    : BufferView{};
+                MixRouteFusedDispatch mr{};
+                mr.attn_proj      = scratch_attn_proj_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                mr.attn_sconv_w   = lw.attn_sconv;
+                mr.attn_conv_ring = kv.conv_ring_attn;
+                mr.blocks         = b_blocks;
+                mr.partial        = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                mr.mlp_query      = gw.mlp_queries[ve.layer_idx];
+                mr.msg_mlp        = b_msg_mlp;
+                if (ve.is_looped) {
+                    mr.ctrl_down   = lw.ctrl[3].down;
+                    mr.ctrl_gain   = lw.ctrl[3].gain;
+                    mr.ctrl_forget = lw.ctrl[3].forget;
+                }
+                mr.mlp_norm_w     = lw.mlp_norm;
+                mr.router_w       = lw.router_w;
+                mr.router_bias    = lw.router_bias;
+                mr.out_attn_conv  = scratch_attn_conv_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                mr.out_mlp_in     = scratch_mlp_in_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                mr.out_expert_ids = scratch_expert_ids_.slice(roff * kTopKExperts * sizeof(int32_t), rcnt * kTopKExperts * sizeof(int32_t));
+                mr.out_expert_wts = scratch_expert_wts_.slice(roff * kTopKExperts * sizeof(float), rcnt * kTopKExperts * sizeof(float));
+                mr.num_blocks     = ve.num_blocks_entering;
+                mr.num_rows       = rcnt;
+                mr.pos0           = positions[b];
+                mr.is_block_first = ve.is_block_first;
+                mr.looped_pass    = ve.is_looped;
+                mr.exact_rows     = true;
+                kernels_.encode_mix_route_fused(stream_, mr);
+            }
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+
+        // Batched MoE across all rows (expert union / NAX GEMM amortizes expert weights!)
+        bp_flush(4);
+        {
+            MoeExpertDispatch moe{};
+            moe.mlp_in         = scratch_mlp_in_;
+            moe.expert_ids     = scratch_expert_ids_;
+            moe.expert_wts     = scratch_expert_wts_;
+            moe.w13            = lw.w13;
+            moe.w2             = lw.w2;
+            moe.scratch_union  = scratch_union_table_;
+            moe.scratch_mid    = scratch_moe_mid_;
+            moe.scratch_half_x = scratch_half_x_;
+            moe.out_moe        = scratch_moe_out_;
+            moe.num_rows       = total_rows;
+            moe.exact_rows     = batch_exact;
+            kernels_.encode_moe(stream_, moe);
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        bp_flush(5);
+
+        // Batched mlp_sconv + block residual update + next-visit AttnRes/norm (+ LoopBlend on looped next)
+        const bool is_last = (vi + 1u == num_visits);
+        const bool next_is_restart = !is_last && mcfg.visits[vi + 1u].is_loop_restart;
+        if (use_fast_batch) {
+            const bool next_is_looped = !is_last && !next_is_restart && mcfg.visits[vi + 1u].is_looped;
+            const uint32_t next_q = is_last ? 1u
+                : (next_is_restart ? 0u : (weights_.layers()[mcfg.visits[vi + 1u].layer_idx].is_full_layer ? 3u : 1u));
+            DsbBatchVisitParams cp{};
+            for (uint32_t b = 0; b < 16u; ++b) cp.pos[b] = (b < total_rows) ? flat_pos[b] : 0u;
+            cp.B        = total_rows;
+            cp.D        = D;
+            cp.N_blocks = ve.num_blocks_entering;
+            cp.Rr       = kSConvHistory + 16u;
+            cp.flags    = 1u | (ve.is_block_first ? 4u : 0u) | (next_is_looped ? 128u : 0u) | (is_verify ? 256u : 0u);
+            cp.Q        = next_q;
+            cp.next_nb  = ve.num_blocks_entering + (ve.is_block_first ? 1u : 0u);
+            cp.cscale   = kConvScaleStatic;
+            cp.eps      = mcfg.dims.rms_norm_eps;
+            cp.src_eps  = kSrcEps;
+            cp.spec_stream_bits[0] = spec_stream_bits[0];
+            cp.spec_stream_bits[1] = spec_stream_bits[1];
+            cp.spec_local_bits[0]  = spec_local_bits[0];
+            cp.spec_local_bits[1]  = spec_local_bits[1];
+
+            BufferView cmb[28];
+            cmb[0] = scratch_moe_out_;
+            cmb[1] = lw.mlp_sconv;
+            cmb[2] = scratch_attn_conv_;
+            cmb[3] = blocks_buf_;
+            cmb[4] = partial_buf_;
+            if (is_last) {
+                cmb[5]  = gw.output_query;
+                cmb[6]  = gw.norm;
+                cmb[7]  = batch_dummy_.view();
+                cmb[8]  = batch_dummy_.view();
+                cmb[9]  = h_final_buf_;
+                cmb[10] = batch_dummy_.view();
+                cmb[11] = batch_dummy_.view();
+            } else if (next_is_restart) {
+                cmb[5] = batch_dummy_.view();
+                for (int k = 6; k <= 11; ++k) cmb[k] = batch_dummy_.view();
+            } else if (next_is_looped) {
+                const VisitScheduleEntry& nve = mcfg.visits[vi + 1u];
+                const uint32_t nc = nve.layer_idx - mcfg.dims.core_start;
+                cmb[5]  = gw.attn_queries[nve.layer_idx - 1u];
+                cmb[6]  = pass_msgs_buf_.slice(static_cast<uint64_t>(nc) * 4ULL * batch_f32_bytes, 3ULL * batch_f32_bytes);
+                cmb[7]  = batch_dest_buf_.view();
+                cmb[8]  = batch_pair_buf_.view();
+                cmb[9]  = batch_dummy_.view();
+                cmb[10] = batch_dummy_.view();
+                cmb[11] = batch_dummy_.view();
+            } else {
+                const VisitScheduleEntry& nve = mcfg.visits[vi + 1u];
+                const LayerWeights& nlw = weights_.layers()[nve.layer_idx];
+                cmb[5]  = gw.attn_queries[nve.layer_idx - 1u];
+                cmb[6]  = nlw.is_full_layer ? nlw.q_norm : nlw.attn_norm;
+                cmb[7]  = nlw.is_full_layer ? nlw.k_norm : nlw.attn_norm;
+                cmb[8]  = nlw.is_full_layer ? nlw.v_norm : nlw.attn_norm;
+                cmb[9]  = scratch_x_q_;
+                cmb[10] = scratch_x_k_;
+                cmb[11] = scratch_x_v_;
+            }
+            for (uint32_t b = 0; b < 16u; ++b) {
+                cmb[12u + b] = (b < num_streams)
+                    ? resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx).conv_ring_mlp
+                    : batch_dummy_.view();
+            }
+            stream_.dispatch_threadgroups(pl_batch_conv_next_mix_, total_rows, 1u, 1u, 256u, 1u, 1u,
+                                          cmb, 28u, &cp, sizeof(cp));
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            if (next_is_looped) {
+                const VisitScheduleEntry& nve = mcfg.visits[vi + 1u];
+                const LayerWeights& nlw = weights_.layers()[nve.layer_idx];
+                const uint32_t nc = nve.layer_idx - mcfg.dims.core_start;
+                const BufferView next_msgs_qkv = pass_msgs_buf_.slice(
+                    static_cast<uint64_t>(nc) * 4ULL * batch_f32_bytes, 3ULL * batch_f32_bytes);
+                QuantWeightView down[3]   = {nlw.ctrl[0].down, nlw.ctrl[1].down, nlw.ctrl[2].down};
+                QuantWeightView gain[3]   = {nlw.ctrl[0].gain, nlw.ctrl[1].gain, nlw.ctrl[2].gain};
+                QuantWeightView forget[3] = {nlw.ctrl[0].forget, nlw.ctrl[1].forget, nlw.ctrl[2].forget};
+                BufferView norm_w[3] = {
+                    nlw.is_full_layer ? nlw.q_norm : nlw.attn_norm,
+                    nlw.is_full_layer ? nlw.k_norm : nlw.attn_norm,
+                    nlw.is_full_layer ? nlw.v_norm : nlw.attn_norm,
+                };
+                BufferView out_x[3] = {scratch_x_q_, scratch_x_k_, scratch_x_v_};
+                encode_batch_loop_blend(3u, next_q, batch_dest_buf_.view(), next_msgs_qkv,
+                                        down, gain, forget, norm_w, out_x);
+            }
+        } else {
+            for (uint32_t b = 0; b < num_streams; ++b) {
+                const uint32_t roff = row_offsets[b];
+                const uint32_t rcnt = row_counts[b];
+                const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
+                const BufferView b_blocks = blocks_buf_.slice(roff * seq_blocks_bytes, rcnt * seq_blocks_bytes);
+                ConvNextMixFusedDispatch cm{};
+                cm.moe_out        = scratch_moe_out_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                cm.mlp_sconv_w    = lw.mlp_sconv;
+                cm.mlp_conv_ring  = kv.conv_ring_mlp;
+                cm.attn_out       = scratch_attn_conv_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                cm.blocks         = b_blocks;
+                cm.partial        = partial_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                cm.num_blocks     = ve.num_blocks_entering;
+                cm.num_rows       = rcnt;
+                cm.pos0           = positions[b];
+                cm.is_block_first = ve.is_block_first;
+                cm.is_final_visit = is_last;
+                cm.exact_rows     = true;
+                if (is_last) {
+                    cm.next_attn_q    = gw.output_query;
+                    cm.next_norm_w[0] = gw.norm;
+                    cm.out_x_q        = h_final_buf_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                } else if (!next_is_restart) {
+                    const VisitScheduleEntry& nve = mcfg.visits[vi + 1u];
+                    const LayerWeights& nlw = weights_.layers()[nve.layer_idx];
+                    cm.next_attn_q    = gw.attn_queries[nve.layer_idx - 1u];
+                    cm.next_is_full   = nlw.is_full_layer;
+                    cm.next_is_looped = nve.is_looped;
+                    if (nve.is_looped) {
+                        const uint32_t nc = nve.layer_idx - mcfg.dims.core_start;
+                        cm.next_msgs_qkv = pass_msgs_buf_.slice(
+                            roff * seq_msgs_bytes + static_cast<uint64_t>(nc) * 4ULL * rcnt * D * sizeof(float),
+                            3ULL * rcnt * D * sizeof(float));
+                        for (int c = 0; c < 3; ++c) {
+                            cm.ctrl_down[c]   = nlw.ctrl[c].down;
+                            cm.ctrl_gain[c]   = nlw.ctrl[c].gain;
+                            cm.ctrl_forget[c] = nlw.ctrl[c].forget;
+                        }
+                    }
+                    cm.next_norm_w[0] = nlw.is_full_layer ? nlw.q_norm : nlw.attn_norm;
+                    cm.next_norm_w[1] = nlw.is_full_layer ? nlw.k_norm : nlw.attn_norm;
+                    cm.next_norm_w[2] = nlw.is_full_layer ? nlw.v_norm : nlw.attn_norm;
+                    cm.out_x_q        = scratch_x_q_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    cm.out_x_k        = scratch_x_k_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                    cm.out_x_v        = scratch_x_v_.slice(roff * D * 2ULL, rcnt * D * 2ULL);
+                }
+                kernels_.encode_conv_next_mix_fused(stream_, cm);
+            }
+            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+
+        if (is_last && do_capture_taps) {
+            // Tap 3 (visit 48) is post-final-norm hidden (`h_final_buf_`) per attnres_blend.metal#L3308.
+            stream_.stage_barrier(StageBarrier::DispatchToBlit);
+            stream_.copy_buffer(h_final_buf_, tap_bufs_[3], batch_bf16_bytes);
+            stream_.stage_barrier(StageBarrier::BlitToDispatch);
+            if (out_trace) {
+                ++out_trace->dspark_taps_exported;
+                out_trace->tap_visit_ids[3] = num_visits;
+            }
+        }
+        bp_flush(6);
+    }
+
+    const uint32_t V = mcfg.dims.vocab_size_real;
+    bool all_greedy_simple = is_verify ? (total_rows <= 32u && num_streams <= 16u) : (num_streams <= 32u);
+    uint32_t row_ignore_eos_mask = 0u;
+    uint32_t stream_ignore_eos_mask = 0u;
+    for (uint32_t b = 0; b < num_streams && all_greedy_simple; ++b) {
+        const SamplingParams& sp = *samplings[b];
+        if (sp.temperature > 0.0f || !sp.logit_bias.empty()) {
+            all_greedy_simple = false;
+            break;
+        }
+        const uint32_t gen_b = generated_counts ? generated_counts[b] : 0u;
+        if (is_verify) {
+            if (sp.ignore_eos || (gen_b + row_counts[b] <= sp.min_tokens)) {
+                stream_ignore_eos_mask |= (1u << b);
+            }
+            for (uint32_t l = 0u; l < row_counts[b]; ++l) {
+                const uint32_t r = row_offsets[b] + l;
+                if (sp.ignore_eos || (gen_b + l < sp.min_tokens)) {
+                    row_ignore_eos_mask |= (1u << r);
+                }
+            }
+        } else if (sp.ignore_eos || (gen_b < sp.min_tokens)) {
+            row_ignore_eos_mask |= (1u << b);
+        }
+    }
+
+    static const bool kNoMultiRowHs = (std::getenv("DYNAMO_NO_MULTIROW_HS") != nullptr);
+    const bool batch_hs_rows_ok = (total_rows == 1u) ||
+                                  (!kNoMultiRowHs && !is_nvfp4_kind(gw.unembed.quant_kind) &&
+                                   total_rows >= 2u && total_rows <= 8u);
+    const bool batch_used_hs = all_greedy_simple && batch_hs_rows_ok &&
+                               (row_ignore_eos_mask == 0u) && (stream_ignore_eos_mask == 0u) &&
+                               head_screen_enabled_ && gw.has_head_screen && gw.screen_fp8.valid();
+
+    // Batched LM head across all total_rows in ONE launch (1-pass Multi-Row HeadScreen when exact & greedy)!
+    if (batch_used_hs) {
+        const uint64_t row_bytes = static_cast<uint64_t>(mcfg.dims.hidden_size) * 2ULL;
+        HeadScreenDispatch hs{};
+        hs.hidden         = h_final_buf_.slice(0u, static_cast<uint64_t>(total_rows) * row_bytes);
+        hs.screen_fp8     = gw.screen_fp8;
+        hs.screen_scale   = gw.screen_scale;
+        hs.screen_err_l2  = gw.screen_err_l2;
+        hs.unembed_exact  = gw.unembed;
+        hs.scratch_cands  = head_screen_cands_;
+        hs.out_token_id   = head_screen_out_id_.slice(0u, static_cast<uint64_t>(total_rows) * sizeof(int32_t));
+        hs.out_max_logit  = head_screen_out_max_.slice(0u, static_cast<uint64_t>(total_rows) * sizeof(float));
+        hs.max_candidates = 64u;
+        kernels_.encode_head_screen_greedy(stream_, hs);
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (out_trace) ++out_trace->head_screen_calls;
+    } else {
+        LmHeadFullDispatch lm{};
+        lm.hidden     = h_final_buf_;
+        lm.unembed    = gw.unembed;
+        lm.out_logits = logits_buf_;
+        lm.num_rows   = total_rows;
+        lm.exact_rows = batch_exact;
+        kernels_.encode_lm_head_full(stream_, lm);
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+        if (out_trace) ++out_trace->full_lm_head_calls;
+    }
+    bp_flush(7);
+    if (bp_this) {
+        const double btot = bp_us[0]+bp_us[1]+bp_us[2]+bp_us[3]+bp_us[4]+bp_us[5]+bp_us[6]+bp_us[7];
+        const uint32_t dtot = bp_disp[0]+bp_disp[1]+bp_disp[2]+bp_disp[3]+bp_disp[4]+bp_disp[5]+bp_disp[6]+bp_disp[7];
+        std::fprintf(stderr,
+            "[DYNAMO_PROFILE_BATCH B=%u R=%u disp=%u] embed_pre=%.3f(%u) inproj=%.3f(%u) attn=%.3f(%u) "
+            "wo=%.3f(%u) route=%.3f(%u) moe=%.3f(%u) tail=%.3f(%u) lm_head=%.3f(%u) TOTAL=%.3f ms\n",
+            num_streams, total_rows, dtot,
+            bp_us[0]*1e-3, bp_disp[0], bp_us[1]*1e-3, bp_disp[1], bp_us[2]*1e-3, bp_disp[2],
+            bp_us[3]*1e-3, bp_disp[3], bp_us[4]*1e-3, bp_disp[4], bp_us[5]*1e-3, bp_disp[5],
+            bp_us[6]*1e-3, bp_disp[6], bp_us[7]*1e-3, bp_disp[7], btot*1e-3);
+    }
+
+    if (is_verify && flat_draft_ids && draft_ids_buf_.host_ptr) {
+        std::memcpy(draft_ids_buf_.host_ptr, flat_draft_ids, total_rows * sizeof(int32_t));
+    }
+
+    uint32_t fb_base = feedback_cursor_;
+    bool used_batched_greedy = false;
+    bool used_batched_verify = false;
+    BufferView batched_sampled_view{};
+
+    if (!batch_used_hs && all_greedy_simple) {
+        if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+            if (is_verify) {
+                if (comp->sampler().has_verify_batch() && total_rows <= comp->sampler().max_verify_rows()) {
+                    if ((feedback_cursor_ % 64u) + num_streams > 64u) {
+                        feedback_cursor_ += 64u - (feedback_cursor_ % 64u);
+                    }
+                    fb_base = feedback_cursor_;
+                    const BufferView fb_slots_view = feedback_ring_.slice(
+                        static_cast<uint64_t>(fb_base % 64u) * sizeof(TokenFeedbackSlot),
+                        static_cast<uint64_t>(num_streams) * sizeof(TokenFeedbackSlot));
+                    comp->sampler().encode_batched_greedy_verify(
+                        stream_, logits_buf_, total_rows, num_streams,
+                        row_offsets.data(), row_counts, positions,
+                        mcfg.dims.final_logit_softcap,
+                        row_ignore_eos_mask, stream_ignore_eos_mask,
+                        draft_ids_buf_, fb_slots_view);
+                    feedback_cursor_ += num_streams;
+                    used_batched_verify = true;
+                }
+            } else if (total_rows <= comp->sampler().max_verify_rows()) {
+                comp->sampler().encode_batched_greedy(
+                    stream_, logits_buf_, total_rows,
+                    mcfg.dims.final_logit_softcap, row_ignore_eos_mask,
+                    &batched_sampled_view);
+                used_batched_greedy = true;
+            }
+        }
+    }
+
+    if (!batch_used_hs && !used_batched_greedy && !used_batched_verify) {
+        fb_base = feedback_cursor_;
+        auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+        const uint32_t bias_slots = std::max<uint32_t>(cfg_.max_num_seqs, 32u);
+        for (uint32_t b = 0; b < num_streams; ++b) {
+            const uint32_t roff = row_offsets[b];
+            const uint32_t rcnt = row_counts[b];
+            const SamplingParams& sp = *samplings[b];
+
+            BufferView b_ids_view{};
+            BufferView b_vals_view{};
+            const uint32_t bias_cnt = upload_logit_bias_slot(
+                b, bias_slots, sp, bias_ids_buf_, bias_vals_buf_, &b_ids_view, &b_vals_view);
+
+            const uint32_t gen_b = generated_counts ? generated_counts[b] : 0u;
+            const bool straddles_min = is_verify && !sp.ignore_eos && (gen_b < sp.min_tokens) && ((gen_b + rcnt) > sp.min_tokens);
+            uint32_t row_eos_mask = 0u;
+            if (straddles_min) {
+                const uint32_t rem_min = std::min<uint32_t>(sp.min_tokens - gen_b, 31u);
+                row_eos_mask = (1u << rem_min) - 1u;
+            }
+
+            SamplerDispatch sd{};
+            sd.logits            = logits_buf_.slice(static_cast<uint64_t>(roff) * V * sizeof(float),
+                                                     static_cast<uint64_t>(rcnt) * V * sizeof(float));
+            sd.logit_bias_ids    = b_ids_view;
+            sd.logit_bias_vals   = b_vals_view;
+            sd.draft_ids         = is_verify ? draft_ids_buf_.slice(static_cast<uint64_t>(roff) * sizeof(int32_t),
+                                                                    static_cast<uint64_t>(rcnt) * sizeof(int32_t))
+                                             : BufferView{};
+            sd.out_feedback_slot = feedback_ring_.slice(
+                static_cast<uint64_t>((fb_base + b) % 64u) * sizeof(TokenFeedbackSlot),
+                sizeof(TokenFeedbackSlot));
+            sd.num_rows          = rcnt;
+            sd.bias_count        = bias_cnt;
+            sd.pos0              = positions[b];
+            sd.temperature       = sp.temperature;
+            sd.top_p             = sp.top_p;
+            sd.top_k             = sp.top_k;
+            sd.min_p             = sp.min_p;
+            sd.softcap           = mcfg.dims.final_logit_softcap;
+            sd.philox_seed       = sp.has_seed ? sp.seed : 0ULL;
+            sd.ignore_eos        = sp.ignore_eos || (is_verify ? ((gen_b + rcnt) <= sp.min_tokens) : (gen_b < sp.min_tokens));
+            sd.is_verify_step    = is_verify;
+            if (straddles_min && comp != nullptr) {
+                comp->sampler().encode_sample_or_verify_masked(stream_, sd, row_eos_mask);
+            } else {
+                kernels_.encode_sample_or_verify(stream_, sd);
+            }
+            if (b + 1u < num_streams) {
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch); // GpuSampler reuses scratch_work_logits_
+            }
+        }
+        feedback_cursor_ += num_streams;
+    }
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) {
+        rollback_open_verify();
+        return st;
+    }
+
+    // Overlap CPU token emission / metrics from previous step while GPU runs this command buffer!
+    if (on_gpu_in_flight) {
+        on_gpu_in_flight();
+    }
+
+    st = stream_.wait_event(ev);
+    if (!st.ok()) {
+        rollback_open_verify();
+        return st;
+    }
+
+    {
+        static const bool kProfStep = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_step_n = 0;
+        if (kProfStep) {
+            ++s_step_n;
+            if (s_step_n >= 3u && s_step_n <= 6u) {
+                std::fprintf(stderr, "[DYNAMO_STEP_GPU %s B=%u R=%u step=%u] last_gpu_ms=%.3f dispatches=%u\n",
+                             is_verify ? "batch_verify" : "batch_decode",
+                             num_streams, total_rows, s_step_n,
+                             stream_.last_gpu_duration_us() * 1e-3,
+                             stream_.dispatches_in_current_frame());
+            }
+        }
+    }
+
+    if (do_capture_taps) {
+        pending_taps_.clear();
+    }
+
+    if (is_verify) {
+        const auto* hs_toks = (batch_used_hs && head_screen_out_id_.host_ptr)
+            ? static_cast<const int32_t*>(head_screen_out_id_.host_ptr) : nullptr;
+        for (uint32_t b = 0; b < num_streams; ++b) {
+            const uint32_t R_b = row_counts[b];
+            SpecStepOutcome& outcome = out_spec_outcomes[b];
+            outcome.emitted_tokens.clear();
+            uint32_t emitted = 1u;
+            bool eos_hit = false;
+            const uint32_t gen_b = generated_counts ? generated_counts[b] : 0u;
+            if (hs_toks != nullptr) {
+                const uint32_t roff = row_offsets[b];
+                const uint32_t k_b  = (R_b > 0u) ? (R_b - 1u) : 0u;
+                outcome.emitted_tokens.reserve(R_b);
+                for (uint32_t i = 0; i < R_b; ++i) {
+                    const int32_t tok = hs_toks[roff + i];
+                    outcome.emitted_tokens.push_back(tok);
+                    emitted = i + 1u;
+                    if (is_stop_token(tok, *samplings[b], gen_b + i + 1u)) {
+                        eos_hit = true;
+                        break;
+                    }
+                    if (i < k_b && flat_draft_ids != nullptr && tok != flat_draft_ids[roff + i]) {
+                        break;
+                    }
+                }
+            } else {
+                const auto* fb = reinterpret_cast<const TokenFeedbackSlot*>(
+                    static_cast<const uint8_t*>(feedback_ring_.host_ptr) +
+                    static_cast<uint64_t>((fb_base + b) % 64u) * sizeof(TokenFeedbackSlot));
+                emitted = (fb && fb->num_emitted >= 1u) ? std::min<uint32_t>(fb->num_emitted, R_b) : 1u;
+                outcome.emitted_tokens.reserve(emitted);
+                for (uint32_t i = 0; i < emitted; ++i) {
+                    const int32_t tok = fb ? fb->token_ids[i] : 0;
+                    outcome.emitted_tokens.push_back(tok);
+                    if (is_stop_token(tok, *samplings[b], gen_b + i + 1u)) {
+                        eos_hit = true;
+                        emitted = i + 1u;
+                        break;
+                    }
+                }
+            }
+            const uint32_t accepted = (emitted > 0u) ? (emitted - 1u) : 0u;
+            if (use_open_verify) {
+                kv_mgr_.commit_open(*slots[b], emitted);
+            } else {
+                kv_mgr_.truncate(*slots[b], positions[b] + emitted);
+            }
+            if (do_capture_taps && !eos_hit && ((capture_dspark_mask >> b) & 1u) != 0u && defer_dspark_ingest) {
+                pending_taps_.push_back({slots[b], positions[b], emitted, row_offsets[b]});
+            }
+            outcome.draft_proposed = (R_b > 0u) ? (R_b - 1u) : 0u;
+            outcome.draft_accepted = accepted;
+            outcome.eos_hit        = eos_hit;
+        }
+        if (do_capture_taps && !defer_dspark_ingest) {
+            st = stream_.begin_frame();
+            if (!st.ok()) return st;
+            for (uint32_t b = 0; b < num_streams; ++b) {
+                if (!out_spec_outcomes[b].eos_hit && ((capture_dspark_mask >> b) & 1u) != 0u) {
+                    const uint32_t emitted = static_cast<uint32_t>(out_spec_outcomes[b].emitted_tokens.size());
+                    encode_commit_dspark_taps(*slots[b], positions[b], emitted, row_offsets[b]);
+                }
+            }
+            uint64_t ev2 = 0;
+            st = stream_.commit(&ev2);
+            if (!st.ok()) return st;
+            st = stream_.wait_event(ev2);
+            if (!st.ok()) return st;
+        }
+        return Status::Ok();
+    }
+
+    const auto* hs_dec_toks = (batch_used_hs && head_screen_out_id_.host_ptr)
+        ? static_cast<const int32_t*>(head_screen_out_id_.host_ptr) : nullptr;
+    for (uint32_t b = 0; b < num_streams; ++b) {
+        slots[b]->seq_len = positions[b] + 1u;
+        int32_t tok = 0;
+        if (hs_dec_toks != nullptr) {
+            tok = hs_dec_toks[b];
+        } else if (used_batched_greedy && batched_sampled_view.host_ptr != nullptr) {
+            const auto* sp = static_cast<const int32_t*>(batched_sampled_view.host_ptr);
+            tok = sp[b];
+        } else {
+            const auto* fb = reinterpret_cast<const TokenFeedbackSlot*>(
+                static_cast<const uint8_t*>(feedback_ring_.host_ptr) +
+                static_cast<uint64_t>((fb_base + b) % 64u) * sizeof(TokenFeedbackSlot));
+            tok = fb ? fb->token_ids[0] : 0;
+        }
+        out_next_tokens[b] = tok;
+        const bool eos_hit = is_stop_token(tok, *samplings[b], (generated_counts ? generated_counts[b] : 0u) + 1u);
+        out_eos_flags[b]   = eos_hit;
+        if (do_capture_taps && !eos_hit && ((capture_dspark_mask >> b) & 1u) != 0u && defer_dspark_ingest) {
+            pending_taps_.push_back({slots[b], positions[b], 1u, b});
+        }
+    }
+    if (do_capture_taps && !defer_dspark_ingest) {
+        st = stream_.begin_frame();
+        if (!st.ok()) return st;
+        for (uint32_t b = 0; b < num_streams; ++b) {
+            if (!out_eos_flags[b] && ((capture_dspark_mask >> b) & 1u) != 0u) {
+                encode_commit_dspark_taps(*slots[b], positions[b], 1u, b);
+            }
+        }
+        uint64_t ev2 = 0;
+        st = stream_.commit(&ev2);
+        if (!st.ok()) return st;
+        st = stream_.wait_event(ev2);
+        if (!st.ok()) return st;
+    }
+    return Status::Ok();
+}
+
+Status InklingGraph::run_batched_decode_step(SequenceKVState* const* slots,
+                                             const int32_t* input_tokens,
+                                             const uint32_t* positions,
+                                             const SamplingParams* const* samplings,
+                                             const uint32_t* generated_counts,
+                                             uint32_t batch_size,
+                                             int32_t* out_next_tokens,
+                                             bool* out_eos_flags,
+                                             ForwardTraceStats* out_trace,
+                                             std::function<void()> on_gpu_in_flight,
+                                             uint32_t capture_dspark_mask) {
+    if (batch_size == 0u || !slots || !input_tokens || !positions || !samplings || !generated_counts) {
+        return Status::Err(ErrorCode::InvalidArgument, "Invalid continuous batch arguments");
+    }
+    if (batch_size == 1u) {
+        Status st = run_decode_step(*slots[0], input_tokens[0], positions[0], *samplings[0],
+                                    BufferView{}, generated_counts[0],
+                                    &out_next_tokens[0], &out_eos_flags[0], out_trace,
+                                    (capture_dspark_mask & 1u) != 0u);
+        if (on_gpu_in_flight) on_gpu_in_flight();
+        return st;
+    }
+    std::array<uint32_t, 64> counts{};
+    const uint32_t B = std::min<uint32_t>(batch_size, 64u);
+    for (uint32_t b = 0u; b < B; ++b) counts[b] = 1u;
+    return run_batched_step_impl(slots, input_tokens, positions, counts.data(), batch_size, batch_size,
+                                 /*is_verify=*/false, nullptr, samplings, generated_counts,
+                                 out_next_tokens, out_eos_flags, nullptr, out_trace,
+                                 /*defer_dspark_ingest=*/true, capture_dspark_mask,
+                                 std::move(on_gpu_in_flight));
+}
+
+Status InklingGraph::run_batched_spec_verify_step(SequenceKVState* const* slots,
+                                                  const int32_t* anchor_tokens,
+                                                  const uint32_t* positions,
+                                                  const int32_t* flat_draft_ids,
+                                                  const uint32_t* draft_ks,
+                                                  const SamplingParams* const* samplings,
+                                                  const uint32_t* generated_counts,
+                                                  uint32_t batch_size,
+                                                  SpecStepOutcome* out_outcomes,
+                                                  ForwardTraceStats* out_trace,
+                                                  bool defer_dspark_ingest,
+                                                  uint32_t capture_dspark_mask,
+                                                  std::function<void()> on_gpu_in_flight) {
+    if (batch_size == 0u || batch_size > 16u || !slots || !anchor_tokens || !positions ||
+        !draft_ks || !samplings || !generated_counts || !out_outcomes) {
+        return Status::Err(ErrorCode::InvalidArgument, "run_batched_spec_verify_step: invalid arguments");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::array<uint32_t, 16> row_counts{};
+    std::array<int32_t, 32>  flat_inputs{};
+    std::array<int32_t, 32>  aligned_drafts{};
+    uint32_t total_rows = 0u;
+    uint32_t in_draft_off = 0u;
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const uint32_t k_b = std::min<uint32_t>(draft_ks[b], kDsparkMaxDraft);
+        const uint32_t r_b = k_b + 1u;
+        if (total_rows + r_b > 32u) {
+            return Status::Err(ErrorCode::InvalidArgument, "run_batched_spec_verify_step: total_rows > 32");
+        }
+        row_counts[b] = r_b;
+        flat_inputs[total_rows] = anchor_tokens[b];
+        for (uint32_t j = 0u; j < k_b; ++j) {
+            const int32_t d = flat_draft_ids ? flat_draft_ids[in_draft_off + j] : 0;
+            flat_inputs[total_rows + 1u + j] = d;
+            aligned_drafts[total_rows + j]    = d;
+        }
+        in_draft_off += draft_ks[b];
+        total_rows += r_b;
+    }
+
+    Status st = run_batched_step_impl(slots, flat_inputs.data(), positions, row_counts.data(),
+                                      total_rows, batch_size, /*is_verify=*/true, aligned_drafts.data(),
+                                      samplings, generated_counts, nullptr, nullptr, out_outcomes,
+                                      out_trace, defer_dspark_ingest, capture_dspark_mask,
+                                      std::move(on_gpu_in_flight));
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        out_outcomes[b].step_ms = ms;
+    }
+    return st;
+}
+
+Status InklingGraph::run_batched_dspark_draft(SequenceKVState* const* slots,
+                                              const int32_t* anchor_tokens,
+                                              const uint32_t* anchor_positions,
+                                              const uint32_t* max_ks,
+                                              uint32_t batch_size,
+                                              float cum_cut,
+                                              float step_tau,
+                                              float temperature,
+                                              uint64_t rng_seed,
+                                              uint32_t out_stride,
+                                              int32_t* out_draft_ids,
+                                              float* out_draft_probs,
+                                              uint32_t* out_draft_ks,
+                                              std::function<void()> on_gpu_in_flight) {
+    if (!weights_.dspark().loaded || batch_size == 0u || out_stride == 0u) {
+        if (out_draft_ks) {
+            for (uint32_t b = 0u; b < batch_size; ++b) out_draft_ks[b] = 0u;
+        }
+        if (on_gpu_in_flight) on_gpu_in_flight();
+        return Status::Ok();
+    }
+    auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+    if (!comp || !comp->dspark().has_batched_dspark() || batch_size > 4u) {
+        return Status::Err(ErrorCode::InvalidArgument, "run_batched_dspark_draft: unsupported batch/pipeline");
+    }
+    const uint32_t D = weights_.config().dims.hidden_size;
+    const uint32_t stride_k = std::min<uint32_t>(out_stride, kDsparkMaxDraft);
+    if (batch_size * (stride_k + 1u) > 16u) {
+        return Status::Err(ErrorCode::InvalidArgument, "run_batched_dspark_draft: B * (stride_k + 1) > 16");
+    }
+
+    if (token_ids_in_.host_ptr) {
+        std::memcpy(token_ids_in_.host_ptr, anchor_tokens, batch_size * sizeof(int32_t));
+    }
+
+    Status st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(nullptr);
+
+    // 1. Batched anchor embed_norm [B, 2304] BF16
+    encode_embed_norm(token_ids_in_, batch_size, anchor_embed_buf_);
+
+    // 2. Single-CB batched DSpark rollout across B streams!
+    const DSparkWeights& dw = weights_.dspark();
+    DSparkBatchedDraftDispatch dd{};
+    dd.B            = batch_size;
+    dd.max_k_stride = stride_k;
+    dd.mask_embed   = dw.mask_embed;
+    dd.draft_unembed = dw.draft_unembed;
+    dd.markov_w1    = dw.markov_w1;
+    dd.rnn_proj_w   = dw.markov_rnn_proj_w;
+    dd.rnn_proj_b   = dw.markov_rnn_proj_b;
+    dd.fold_w       = dw.markov_fold_w;
+    dd.fold_b       = dw.markov_fold_b;
+    dd.out_draft_ids   = draft_ids_buf_;
+    dd.out_draft_probs = draft_probs_buf_;
+    dd.out_draft_k     = draft_k_buf_;
+    dd.cum_cut     = cum_cut;
+    dd.step_tau    = step_tau;
+    dd.temperature = temperature;
+    dd.rng_seed    = rng_seed;
+
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const DSparkKVViews dkv = resolve_dspark_kv_views(*slots[b]);
+        dd.anchor_embeds[b] = anchor_embed_buf_.slice(static_cast<uint64_t>(b) * D * 2ULL, D * 2ULL);
+        for (int i = 0; i < 3; ++i) {
+            dd.draft_kv_k[b][i] = dkv.kv_k[i];
+            dd.draft_kv_v[b][i] = dkv.kv_v[i];
+        }
+        dd.f_rnn_ring[b]    = dkv.f_rnn_ring;
+        dd.anchor_tokens[b] = anchor_tokens[b];
+        dd.anchor_pos[b]    = anchor_positions[b];
+        dd.max_k[b]         = std::min<uint32_t>(max_ks[b], stride_k);
+    }
+
+    comp->dspark().encode_dspark_draft_batched(stream_, dd);
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+
+    if (on_gpu_in_flight) {
+        on_gpu_in_flight();
+    }
+
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    {
+        static const bool kProfStep = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_step_n = 0;
+        if (kProfStep) {
+            ++s_step_n;
+            if (s_step_n >= 3u && s_step_n <= 6u) {
+                std::fprintf(stderr, "[DYNAMO_STEP_GPU dspark_batch B=%u K=%u step=%u] last_gpu_ms=%.3f dispatches=%u\n",
+                             batch_size, stride_k, s_step_n,
+                             stream_.last_gpu_duration_us() * 1e-3,
+                             stream_.dispatches_in_current_frame());
+            }
+        }
+    }
+
+    const auto* ks_ptr = static_cast<const uint32_t*>(draft_k_buf_.host_ptr);
+    const auto* ids_ptr = static_cast<const int32_t*>(draft_ids_buf_.host_ptr);
+    const auto* probs_ptr = static_cast<const float*>(draft_probs_buf_.host_ptr);
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const uint32_t k_b = ks_ptr ? std::min<uint32_t>(ks_ptr[b], dd.max_k[b]) : 0u;
+        if (out_draft_ks) out_draft_ks[b] = k_b;
+        if (k_b > 0u) {
+            if (out_draft_ids && ids_ptr) {
+                std::memcpy(out_draft_ids + static_cast<size_t>(b) * out_stride,
+                            ids_ptr + static_cast<size_t>(b) * stride_k, k_b * sizeof(int32_t));
+            }
+            if (out_draft_probs && probs_ptr) {
+                std::memcpy(out_draft_probs + static_cast<size_t>(b) * out_stride,
+                            probs_ptr + static_cast<size_t>(b) * stride_k, k_b * sizeof(float));
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Status InklingGraph::run_dspark_draft(SequenceKVState& slot,
+                                      int32_t anchor_token,
+                                      uint32_t anchor_pos,
+                                      uint32_t max_k,
+                                      float cum_cut,
+                                      float step_tau,
+                                      float temperature,
+                                      uint64_t rng_seed,
+                                      int32_t* out_draft_ids,
+                                      float* out_draft_probs,
+                                      uint32_t* out_draft_k) {
+    if (!weights_.dspark().loaded || max_k == 0) {
+        if (out_draft_k) *out_draft_k = 0;
+        return Status::Ok();
+    }
+
+    const DSparkWeights& dw = weights_.dspark();
+    const DSparkKVViews dkv = resolve_dspark_kv_views(slot);
+
+    if (token_ids_in_.host_ptr) {
+        std::memcpy(token_ids_in_.host_ptr, &anchor_token, sizeof(int32_t));
+    }
+    if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+        comp->dspark().set_anchor_token_id(anchor_token);
+    }
+
+    Status st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(&slot);
+
+    // 1. Compute anchor_embed = bf(rms(embed[anchor_token], embed_norm, 1e-6)) on GPU
+    encode_embed_norm(token_ids_in_, 1u, anchor_embed_buf_);
+
+    // 2. Run 3-layer DSpark block + Full-Vocab Q8 Folded Markov head
+    DSparkBlockAndMarkovDispatch dd{};
+    dd.anchor_embed    = anchor_embed_buf_;
+    dd.mask_embed      = dw.mask_embed;
+    for (int i = 0; i < 3; ++i) {
+        dd.draft_kv_k[i] = dkv.kv_k[i];
+        dd.draft_kv_v[i] = dkv.kv_v[i];
+    }
+    dd.f_rnn_ring      = dkv.f_rnn_ring;
+    dd.draft_unembed   = dw.draft_unembed;
+    dd.markov_w1       = dw.markov_w1;
+    dd.rnn_proj_w      = dw.markov_rnn_proj_w;
+    dd.rnn_proj_b      = dw.markov_rnn_proj_b;
+    dd.fold_w          = dw.markov_fold_w;
+    dd.fold_b          = dw.markov_fold_b;
+    dd.out_draft_ids   = draft_ids_buf_;
+    dd.out_draft_probs = draft_probs_buf_;
+    dd.out_draft_k     = draft_k_buf_;
+    dd.anchor_pos      = anchor_pos;
+    dd.max_k           = std::min(max_k, kDsparkMaxDraft);
+    dd.cum_cut         = cum_cut;
+    dd.step_tau        = step_tau;
+    dd.temperature     = temperature;
+    dd.rng_seed        = rng_seed;
+
+    kernels_.encode_dspark_draft(stream_, dd);
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    {
+        static const bool kProfStep = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_step_n = 0;
+        if (kProfStep) {
+            ++s_step_n;
+            if (s_step_n >= 3u && s_step_n <= 6u) {
+                std::fprintf(stderr, "[DYNAMO_STEP_GPU dspark step=%u] last_gpu_ms=%.3f dispatches=%u\n",
+                             s_step_n,
+                             stream_.last_gpu_duration_us() * 1e-3,
+                             stream_.dispatches_in_current_frame());
+            }
+        }
+    }
+
+    uint32_t k = 0;
+    if (draft_k_buf_.host_ptr) {
+        std::memcpy(&k, draft_k_buf_.host_ptr, sizeof(uint32_t));
+    }
+    k = std::min(k, dd.max_k);
+    if (k > 0) {
+        if (out_draft_ids && draft_ids_buf_.host_ptr) {
+            std::memcpy(out_draft_ids, draft_ids_buf_.host_ptr, k * sizeof(int32_t));
+        }
+        if (out_draft_probs && draft_probs_buf_.host_ptr) {
+            std::memcpy(out_draft_probs, draft_probs_buf_.host_ptr, k * sizeof(float));
+        }
+    }
+    if (out_draft_k) *out_draft_k = k;
+    return Status::Ok();
+}
+
+Status InklingGraph::run_batched_dflash_draft(SequenceKVState* const* slots,
+                                              const int32_t* anchor_tokens,
+                                              const uint32_t* anchor_positions,
+                                              uint32_t max_k,
+                                              uint32_t batch_size,
+                                              float temperature,
+                                              uint64_t rng_seed,
+                                              uint32_t ignore_eos_mask,
+                                              uint32_t out_stride,
+                                              int32_t* out_draft_ids,
+                                              float* out_draft_probs,
+                                              uint32_t* out_draft_ks,
+                                              std::function<void()> on_gpu_in_flight) {
+    if (!use_dflash_ || batch_size == 0u || max_k == 0u || out_stride == 0u) {
+        if (out_draft_ks) {
+            for (uint32_t b = 0u; b < batch_size; ++b) out_draft_ks[b] = 0u;
+        }
+        if (on_gpu_in_flight) on_gpu_in_flight();
+        return Status::Ok();
+    }
+    auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+    if (!comp || !comp->dflash().is_ready() || batch_size > 16u) {
+        return Status::Err(ErrorCode::InvalidArgument, "run_batched_dflash_draft: DFlash2 not initialized or B > 16");
+    }
+    const uint32_t cap_k = (DFlash2Drafter::kMaxBlockRows / batch_size) - 1u;
+    const uint32_t k_eff = std::min({max_k, cap_k, out_stride});
+    if (k_eff == 0u) {
+        if (out_draft_ks) {
+            for (uint32_t b = 0u; b < batch_size; ++b) out_draft_ks[b] = 0u;
+        }
+        if (on_gpu_in_flight) on_gpu_in_flight();
+        return Status::Ok();
+    }
+
+    if (token_ids_in_.host_ptr) {
+        std::memcpy(token_ids_in_.host_ptr, anchor_tokens, batch_size * sizeof(int32_t));
+    }
+
+    Status st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(nullptr);
+
+    if (comp->dflash().use_embed_norm() && has_embed_pipeline_) {
+        encode_embed_norm(token_ids_in_, batch_size, anchor_embed_buf_);
+    } else {
+        comp->dflash().encode_lookup_embed(
+            stream_, token_ids_in_, batch_size, weights_.globals().embed, anchor_embed_buf_);
+    }
+    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    DFlashBatchedDraftDispatch dd{};
+    dd.anchor_embeds   = anchor_embed_buf_;
+    dd.mask_embed      = dflash_mask_embed_buf_;
+    dd.out_draft_ids   = draft_ids_buf_;
+    dd.out_draft_probs = draft_probs_buf_;
+    dd.out_draft_k     = draft_k_buf_;
+    dd.B               = batch_size;
+    dd.max_k           = k_eff;
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        dd.slot_idxs[b]  = slots[b]->seq_id;
+        dd.anchor_pos[b] = anchor_positions[b];
+        dd.anchor_tok[b] = anchor_tokens[b];
+    }
+    dd.temperature     = temperature;
+    dd.rng_seed        = rng_seed;
+    dd.ignore_eos_mask = ignore_eos_mask;
+
+    comp->dflash().encode_draft_batched(stream_, dd);
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+
+    if (on_gpu_in_flight) {
+        on_gpu_in_flight();
+    }
+
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    {
+        static const bool kProfStep = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        static uint32_t s_step_n = 0;
+        if (kProfStep) {
+            ++s_step_n;
+            if (s_step_n >= 3u && s_step_n <= 6u) {
+                std::fprintf(stderr, "[DYNAMO_STEP_GPU dflash B=%u K=%u step=%u] last_gpu_ms=%.3f dispatches=%u\n",
+                             batch_size, k_eff, s_step_n,
+                             stream_.last_gpu_duration_us() * 1e-3,
+                             stream_.dispatches_in_current_frame());
+            }
+        }
+    }
+
+    const auto* ks_ptr    = static_cast<const uint32_t*>(draft_k_buf_.host_ptr);
+    const auto* ids_ptr   = static_cast<const int32_t*>(draft_ids_buf_.host_ptr);
+    const auto* probs_ptr = static_cast<const float*>(draft_probs_buf_.host_ptr);
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        const uint32_t kb = ks_ptr ? std::min(ks_ptr[b], k_eff) : 0u;
+        if (out_draft_ks) out_draft_ks[b] = kb;
+        if (kb > 0u) {
+            if (out_draft_ids && ids_ptr) {
+                std::memcpy(out_draft_ids + static_cast<size_t>(b) * out_stride,
+                            ids_ptr + static_cast<size_t>(b) * k_eff, kb * sizeof(int32_t));
+            }
+            if (out_draft_probs && probs_ptr) {
+                std::memcpy(out_draft_probs + static_cast<size_t>(b) * out_stride,
+                            probs_ptr + static_cast<size_t>(b) * k_eff, kb * sizeof(float));
+            }
+        }
+    }
+    return Status::Ok();
+}
+
+Status InklingGraph::run_dflash_draft(SequenceKVState& slot,
+                                      int32_t anchor_token,
+                                      uint32_t anchor_pos,
+                                      uint32_t max_k,
+                                      float temperature,
+                                      uint64_t rng_seed,
+                                      bool ignore_eos,
+                                      int32_t* out_draft_ids,
+                                      float* out_draft_probs,
+                                      uint32_t* out_draft_k) {
+    SequenceKVState* slot_ptr = &slot;
+    return run_batched_dflash_draft(
+        &slot_ptr, &anchor_token, &anchor_pos, max_k, 1u,
+        temperature, rng_seed, ignore_eos ? 1u : 0u, std::max(max_k, 1u),
+        out_draft_ids, out_draft_probs, out_draft_k, nullptr);
+}
+
+Status InklingGraph::run_dflash_draft_tree(SequenceKVState& slot,
+                                           int32_t anchor_token,
+                                           uint32_t anchor_pos,
+                                           uint32_t max_k,
+                                           const DFlashTreeConfig& tree_cfg,
+                                           float temperature,
+                                           uint64_t rng_seed,
+                                           bool ignore_eos,
+                                           DFlashTreePlan* out_plan,
+                                           int32_t* out_trunk_ids,
+                                           float* out_trunk_probs,
+                                           uint32_t* out_trunk_k) {
+    if (!use_dflash_ || max_k == 0u || !out_plan) {
+        if (out_trunk_k) *out_trunk_k = 0u;
+        if (out_plan) {
+            *out_plan = DFlashTreePlan{};
+            out_plan->token_ids[0] = anchor_token;
+            out_plan->pos_lane[0]  = anchor_pos;
+            out_plan->ancestor_mask[0] = 1u;
+            out_plan->R = 1u;
+        }
+        return Status::Ok();
+    }
+    auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_);
+    if (!comp || !comp->dflash().is_ready()) {
+        return Status::Err(ErrorCode::InvalidArgument, "run_dflash_draft_tree: DFlash2 not initialized");
+    }
+    const uint32_t k_eff = std::min<uint32_t>(max_k, DFlash2Drafter::kMaxBlockRows - 1u);
+
+    if (token_ids_in_.host_ptr) {
+        std::memcpy(token_ids_in_.host_ptr, &anchor_token, sizeof(int32_t));
+    }
+
+    Status st = stream_.begin_frame();
+    if (!st.ok()) return st;
+
+    flush_pending_dspark_taps_in_frame(nullptr);
+
+    if (comp->dflash().use_embed_norm() && has_embed_pipeline_) {
+        encode_embed_norm(token_ids_in_, 1u, anchor_embed_buf_);
+    } else {
+        comp->dflash().encode_lookup_embed(
+            stream_, token_ids_in_, 1u, weights_.globals().embed, anchor_embed_buf_);
+    }
+    stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    DFlashDraftDispatch dd{};
+    dd.anchor_embed    = anchor_embed_buf_;
+    dd.mask_embed      = dflash_mask_embed_buf_;
+    dd.out_draft_ids   = draft_ids_buf_;
+    dd.out_draft_probs = draft_probs_buf_;
+    dd.out_draft_k     = draft_k_buf_;
+    dd.slot_idx        = slot.seq_id;
+    dd.anchor_pos      = anchor_pos;
+    dd.anchor_tok      = anchor_token;
+    dd.max_k           = k_eff;
+    dd.temperature     = temperature;
+    dd.rng_seed        = rng_seed;
+    dd.ignore_eos      = ignore_eos;
+
+    comp->dflash().encode_draft_tree(stream_, dd, tree_cfg);
+
+    uint64_t ev = 0;
+    st = stream_.commit(&ev);
+    if (!st.ok()) return st;
+    st = stream_.wait_event(ev);
+    if (!st.ok()) return st;
+
+    const auto* ks_ptr    = static_cast<const uint32_t*>(draft_k_buf_.host_ptr);
+    const auto* ids_ptr   = static_cast<const int32_t*>(draft_ids_buf_.host_ptr);
+    const auto* probs_ptr = static_cast<const float*>(draft_probs_buf_.host_ptr);
+    const uint32_t kb = ks_ptr ? std::min(ks_ptr[0], k_eff) : 0u;
+    if (out_trunk_k) *out_trunk_k = kb;
+    if (kb > 0u) {
+        if (out_trunk_ids && ids_ptr) {
+            std::memcpy(out_trunk_ids, ids_ptr, kb * sizeof(int32_t));
+        }
+        if (out_trunk_probs && probs_ptr) {
+            std::memcpy(out_trunk_probs, probs_ptr, kb * sizeof(float));
+        }
+    }
+    *out_plan = comp->dflash().read_tree_plan(anchor_pos, kb);
+    return Status::Ok();
+}
+
+void InklingGraph::reset_dflash_slot(uint32_t slot_idx, uint32_t valid_pos_lo) noexcept {
+    if (!use_dflash_) return;
+    if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(&kernels_)) {
+        comp->dflash().reset_slot(slot_idx, valid_pos_lo);
+    }
+}
+
+Status InklingGraph::eval_prompt_logprobs(SequenceKVState& slot,
+                                          const std::vector<int32_t>& prompt_tokens,
+                                          uint32_t top_k,
+                                          PromptLogprobsResult* out) {
+    if (!out || prompt_tokens.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "eval_prompt_logprobs: empty prompt or null out");
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const uint32_t N = static_cast<uint32_t>(prompt_tokens.size());
+    const uint32_t K = std::min<uint32_t>(top_k, 64u);
+    const uint32_t D = weights_.config().dims.hidden_size;
+
+    Status st = kv_mgr_.ensure_capacity(slot, N);
+    if (!st.ok()) return st;
+
+    out->prompt_token_ids = prompt_tokens;
+    out->rows.clear();
+    out->rows.resize(N); // rows[0] remains empty -> serialized as JSON `null` per engine.hpp!
+
+    if (N == 1u) {
+        const auto t1 = std::chrono::steady_clock::now();
+        out->eval_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        return Status::Ok();
+    }
+
+    // Teacher-forced chunked evaluation: positions [0 .. N-2] predict targets prompt_tokens[1 .. N-1].
+    const uint32_t total_eval = N - 1u;
+    const uint32_t chunk_cap  = std::min<uint32_t>({cfg_.prefill_chunk, max_chunk_rows_, max_plp_rows_});
+    uint32_t pos = 0;
+
+    while (pos < total_eval) {
+        const uint32_t chunk = std::min(chunk_cap, total_eval - pos);
+
+        st = stream_.begin_frame();
+        if (!st.ok()) return st;
+        flush_pending_dspark_taps_in_frame(nullptr);
+
+        st = encode_forward_48_visits(slot, prompt_tokens.data() + pos, chunk, pos,
+                                      /*open_verify=*/false, /*export_dspark_taps=*/false, nullptr);
+        if (!st.ok()) return st;
+
+        // Compute pre-softcap logits for all `chunk` rows in this slice
+        LmHeadFullDispatch lm{};
+        lm.hidden     = h_final_buf_.slice(0, static_cast<uint64_t>(chunk) * D * 2ULL);
+        lm.unembed    = weights_.globals().unembed;
+        lm.out_logits = logits_buf_;
+        lm.num_rows   = chunk;
+        lm.exact_rows = (chunk <= 8u);
+        kernels_.encode_lm_head_full(stream_, lm);
+        stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        // Target token IDs for positions [pos .. pos+chunk-1] are prompt_tokens[pos+1 .. pos+chunk]
+        if (plp_prompt_ids_.host_ptr) {
+            std::memcpy(plp_prompt_ids_.host_ptr, prompt_tokens.data() + pos + 1u, chunk * sizeof(int32_t));
+        }
+
+        PromptLogprobsTopKDispatch pd{};
+        pd.logits            = logits_buf_;
+        pd.prompt_ids        = plp_prompt_ids_;
+        pd.out_topk_ids      = plp_out_ids_;
+        pd.out_topk_logprobs = plp_out_logprobs_;
+        pd.out_topk_ranks    = plp_out_ranks_;
+        pd.num_tokens        = chunk;
+        pd.top_k             = K;
+        kernels_.encode_prompt_logprobs(stream_, pd);
+
+        uint64_t ev = 0;
+        st = stream_.commit(&ev);
+        if (!st.ok()) return st;
+        st = stream_.wait_event(ev);
+        if (!st.ok()) return st;
+
+        slot.seq_len = pos + chunk;
+
+        const auto* o_ids = static_cast<const int32_t*>(plp_out_ids_.host_ptr);
+        const auto* o_lps = static_cast<const float*>(plp_out_logprobs_.host_ptr);
+        const auto* o_rks = static_cast<const int32_t*>(plp_out_ranks_.host_ptr);
+        if (o_ids && o_lps && o_rks) {
+            const uint32_t stride = K + 1u;
+            for (uint32_t r = 0; r < chunk; ++r) {
+                auto& row_vec = out->rows[pos + r + 1u];
+                row_vec.clear();
+                row_vec.reserve(stride);
+                const int32_t actual_tok = prompt_tokens[pos + r + 1u];
+                bool seen_actual = false;
+                for (uint32_t j = 0; j < K; ++j) {
+                    LogprobEntry e{};
+                    e.token_id = o_ids[r * stride + j];
+                    e.logprob  = o_lps[r * stride + j];
+                    e.rank     = o_rks[r * stride + j];
+                    if (e.token_id == actual_tok) seen_actual = true;
+                    row_vec.push_back(e);
+                }
+                if (!seen_actual) {
+                    LogprobEntry act{};
+                    act.token_id = o_ids[r * stride + K];
+                    act.logprob  = o_lps[r * stride + K];
+                    act.rank     = o_rks[r * stride + K];
+                    row_vec.push_back(act);
+                }
+            }
+        }
+        pos += chunk;
+    }
+
+    const auto t1 = std::chrono::steady_clock::now();
+    out->eval_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    return Status::Ok();
+}
+
+// ============================================================================
+// InklingEngine — Top-Level Async Inference Engine & Speculative Cascade Facade
+// ============================================================================
+InklingEngine::InklingEngine(EngineConfig cfg, OwnedDeps deps)
+    : cfg_(std::move(cfg)), deps_(std::move(deps)) {
+    ab_spec_enabled_.store(cfg_.spec.mode != SpecMode::Off, std::memory_order_relaxed);
+    ab_head_screen_enabled_.store(cfg_.spec.enable_head_screen, std::memory_order_relaxed);
+    slots_.resize(std::min<uint32_t>(std::max<uint32_t>(1u, cfg_.max_num_seqs), 64u));
+    for (uint32_t i = 0; i < slots_.size(); ++i) {
+        slots_[i].id = i;
+    }
+    metrics_.spec_enabled = (cfg_.spec.mode != SpecMode::Off);
+}
+
+InklingEngine::~InklingEngine() {
+    stop();
+}
+
+Status InklingEngine::init() {
+    if (!deps_.weights || !deps_.device || !deps_.stream || !deps_.kernels || !deps_.kv_mgr || !deps_.arena) {
+        return Status::Err(ErrorCode::InvalidArgument, "InklingEngine::init: missing dependency");
+    }
+
+    if (auto* comp = dynamic_cast<CompositeKernelRegistry*>(deps_.kernels.get())) {
+        if (deps_.weights->dspark().loaded) {
+            comp->dspark().bind_weights(&deps_.weights->dspark());
+        }
+        const auto& gw = deps_.weights->globals();
+        if (gw.has_head_screen && gw.screen_fp8.valid()) {
+            QuantWeightView fp8v{};
+            fp8v.data       = gw.screen_fp8;
+            fp8v.scales     = gw.screen_scale;
+            fp8v.rows       = deps_.weights->config().dims.vocab_size_real;
+            fp8v.cols       = deps_.weights->config().dims.hidden_size;
+            fp8v.quant_kind = QuantKind::FP8_HeadScreen;
+            comp->dspark().bind_target_fp8_unembed(fp8v);
+        } else if (gw.unembed.quant_kind == QuantKind::FP8_PerRow && gw.unembed.data.valid()) {
+            comp->dspark().bind_target_fp8_unembed(gw.unembed);
+        }
+    }
+
+    graph_ = std::make_unique<InklingGraph>(
+        cfg_, *deps_.weights, *deps_.device, *deps_.stream,
+        *deps_.kernels, *deps_.kv_mgr, *deps_.arena);
+    Status st = graph_->init();
+    if (!st.ok()) return st;
+
+    ready_.store(true, std::memory_order_release);
+    return Status::Ok();
+}
+
+Status InklingEngine::start() {
+    if (!ready_.load(std::memory_order_acquire)) {
+        Status st = init();
+        if (!st.ok()) return st;
+    }
+    bool expected = false;
+    if (!running_.compare_exchange_strong(expected, true)) {
+        return Status::Ok();
+    }
+    stop_requested_.store(false, std::memory_order_release);
+    worker_thread_ = std::thread(&InklingEngine::worker_loop, this);
+    return Status::Ok();
+}
+
+void InklingEngine::stop() {
+    if (!running_.exchange(false)) return;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        stop_requested_.store(true, std::memory_order_release);
+    }
+    queue_cv_.notify_all();
+    if (worker_thread_.joinable()) {
+        worker_thread_.join();
+    }
+}
+
+Status InklingEngine::submit(GenerationRequest req, TokenCallback on_event) {
+    if (!ready_.load(std::memory_order_acquire)) {
+        return Status::Err(ErrorCode::Busy, "Engine not ready");
+    }
+    if (req.prompt_tokens.empty()) {
+        return Status::Err(ErrorCode::InvalidArgument, "Empty prompt_tokens");
+    }
+    if (req.prompt_tokens.size() >= cfg_.max_model_len) {
+        return Status::Err(ErrorCode::ContextOverflow, "Prompt length exceeds max_model_len");
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        pending_.push_back(QueuedRequest{std::move(req), std::move(on_event)});
+        std::lock_guard<std::mutex> slk(state_mu_);
+        metrics_.requests_waiting = pending_.size();
+    }
+    queue_cv_.notify_one();
+    return Status::Ok();
+}
+
+Status InklingEngine::eval_prompt_logprobs(const std::vector<int32_t>& prompt_tokens,
+                                           uint32_t top_k,
+                                           PromptLogprobsResult* out) {
+    if (!ready_.load(std::memory_order_acquire)) {
+        return Status::Err(ErrorCode::Busy, "Engine not ready");
+    }
+    std::lock_guard<std::mutex> exec_lk(exec_mu_);
+    uint32_t free_slot_id = 0u;
+    bool found_free = false;
+    {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        for (uint32_t i = 0; i < slots_.size(); ++i) {
+            if (!slots_[i].is_processing) {
+                free_slot_id = i;
+                found_free = true;
+                slots_[i].is_processing = true;
+                break;
+            }
+        }
+    }
+    if (!found_free) {
+        return Status::Err(ErrorCode::Busy, "All KV slots busy during eval_prompt_logprobs");
+    }
+    SequenceKVState* slot = nullptr;
+    Status st = deps_.kv_mgr->acquire_slot(free_slot_id, &slot);
+    if (st.ok()) {
+        st = graph_->eval_prompt_logprobs(*slot, prompt_tokens, top_k, out);
+        deps_.kv_mgr->release_slot(free_slot_id);
+    }
+    {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        slots_[free_slot_id].is_processing = false;
+    }
+    return st;
+}
+
+Status InklingEngine::set_runtime_ab_flags(bool spec_enabled,
+                                           bool head_screen_enabled,
+                                           float cut_override) {
+    ab_spec_enabled_.store(spec_enabled, std::memory_order_relaxed);
+    ab_head_screen_enabled_.store(head_screen_enabled, std::memory_order_relaxed);
+    ab_cut_override_.store(cut_override, std::memory_order_relaxed);
+    if (graph_) {
+        graph_->set_head_screen_enabled(head_screen_enabled);
+    }
+    std::lock_guard<std::mutex> lk(state_mu_);
+    metrics_.spec_enabled = spec_enabled && (cfg_.spec.mode != SpecMode::Off);
+    return Status::Ok();
+}
+
+PrometheusSnapshot InklingEngine::metrics_snapshot() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    PrometheusSnapshot snap = metrics_;
+    if (deps_.kv_mgr) {
+        snap.kv_pages_used            = deps_.kv_mgr->pages_used();
+        snap.kv_pages_total           = deps_.kv_mgr->pages_total();
+        snap.ssd_cache_hits_total     = deps_.kv_mgr->ssd_hits_total();
+        snap.ssd_cache_read_bytes_tot = deps_.kv_mgr->ssd_read_bytes_total();
+        snap.ssd_cache_read_secs_tot  = deps_.kv_mgr->ssd_read_seconds_total();
+    }
+    return snap;
+}
+
+std::vector<SlotStatus> InklingEngine::slots_status() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return slots_;
+}
+
+ServerInfo InklingEngine::server_info() const {
+    ServerInfo info{};
+    info.model_id           = cfg_.served_model_name;
+    info.model_root         = cfg_.model_path;
+    info.git_sha            = "dev";
+    info.weight_tier        = weight_tier_name(deps_.weights->config().weight_tier);
+    info.draft_tier         = draft_tier_name(deps_.weights->config().draft_tier);
+    info.kv_dtype           = kv_dtype_name(cfg_.kv_dtype);
+    if (graph_ && graph_->has_dflash()) {
+        if (graph_->dflash_tree_enabled()) {
+            info.spec_mode = graph_->dflash_only() ? "dflash-tree"
+                               : ((cfg_.spec.mode == SpecMode::Cascade) ? "dflash-tree-cascade" : "dflash-tree");
+        } else {
+            info.spec_mode = "dflash-chain";
+        }
+        info.spec_max_k = graph_->dflash_k();
+    } else {
+        info.spec_mode  = spec_mode_name(cfg_.spec.mode);
+        info.spec_max_k = cfg_.spec.max_draft_k;
+    }
+    info.system_fingerprint = build_system_fingerprint(deps_.weights->config(), cfg_, info.git_sha);
+    info.max_model_len      = cfg_.max_model_len;
+    info.max_num_seqs       = cfg_.max_num_seqs;
+    info.prefill_chunk      = cfg_.prefill_chunk;
+    info.busy_chunk         = cfg_.busy_chunk;
+    info.ssd_cache_on       = !cfg_.ssd_cache_dir.empty();
+    return info;
+}
+
+uint32_t next_adaptive_draft_k(float* k_ema,
+                               uint32_t k_used,
+                               uint32_t proposed,
+                               uint32_t accepted,
+                               uint32_t k_min,
+                               uint32_t k_max) noexcept {
+    if (k_min > k_max) std::swap(k_min, k_max);
+    if (!k_ema) return std::clamp(k_used, k_min, k_max);
+    float target = *k_ema;
+    if (proposed == 0u) {
+        target = static_cast<float>(k_min);
+    } else if (accepted >= proposed && proposed >= k_used) {
+        target = std::min(static_cast<float>(k_max), static_cast<float>(k_used) + 3.0f);
+    } else if (accepted >= proposed) {
+        target = std::clamp(static_cast<float>(accepted) + 2.0f,
+                            static_cast<float>(k_min), static_cast<float>(k_max));
+    } else if (k_used > 1u && accepted + 1u >= k_used && k_used < k_max) {
+        target = std::min(static_cast<float>(k_max), static_cast<float>(k_used) + 1.5f);
+    } else {
+        target = std::clamp(static_cast<float>(accepted) + 1.5f,
+                            static_cast<float>(k_min), static_cast<float>(k_max));
+    }
+    *k_ema = std::clamp(0.65f * (*k_ema) + 0.35f * target,
+                        static_cast<float>(k_min), static_cast<float>(k_max));
+    return std::clamp(static_cast<uint32_t>(std::lround(*k_ema)), k_min, k_max);
+}
+
+struct InklingEngine::ActiveSequence {
+    enum class Phase { Prefilling, Decoding };
+
+    QueuedRequest                         item;
+    uint32_t                              slot_idx        = 0;
+    SequenceKVState*                      kv_slot         = nullptr;
+    Phase                                 phase           = Phase::Prefilling;
+    uint32_t                              prompt_len      = 0;
+    uint32_t                              prefill_pos     = 0;
+    uint32_t                              cur_pos         = 0;
+    int32_t                               cur_tok         = 0;
+    bool                                  dspark_prefill_ok = true;
+    bool                                  dspark_synced   = false;
+    bool                                  prefill_started = false;
+    RequestMetrics                        rm{};
+    std::chrono::steady_clock::time_point t_prefill0{};
+    std::chrono::steady_clock::time_point t_dec0{};
+    std::unique_ptr<SuffixAutomaton>      sam;
+    AdaptiveSpecState                     spec_state{};
+    float                                 batch_acc_ema   = 0.65f;
+    uint32_t                              batch_dspark_skip = 0u;
+    float                                 dflash_k_ema    = 7.0f;
+    float                                 dspark_k_ema    = 6.0f;
+    uint8_t                               dflash_full_streak = 0u;
+    uint8_t                               dflash_cold_streak = 0u;
+    uint8_t                               dflash_probe_cooldown = 0u;
+};
+
+void InklingEngine::admit_requests(std::vector<ActiveSequence>& active,
+                                   std::vector<bool>& slot_used,
+                                   uint32_t max_batch) {
+    std::deque<QueuedRequest> popped;
+    {
+        std::lock_guard<std::mutex> lk(queue_mu_);
+        while (!pending_.empty() && active.size() + popped.size() < max_batch) {
+            popped.push_back(std::move(pending_.front()));
+            pending_.pop_front();
+        }
+        if (!popped.empty()) {
+            std::lock_guard<std::mutex> slk(state_mu_);
+            metrics_.requests_waiting = pending_.size();
+        }
+    }
+    if (popped.empty()) return;
+
+    while (!popped.empty()) {
+        QueuedRequest qr = std::move(popped.front());
+        popped.pop_front();
+
+        if (qr.req.cancel_flag && qr.req.cancel_flag->load(std::memory_order_acquire)) {
+            if (qr.cb) {
+                TokenStreamEvent ev{};
+                ev.finish_reason = FinishReason::Cancelled;
+                ev.metrics.prompt_tokens = static_cast<uint32_t>(qr.req.prompt_tokens.size());
+                qr.cb(ev);
+            }
+            continue;
+        }
+
+        uint32_t slot_idx = max_batch;
+        for (uint32_t i = 0; i < max_batch; ++i) {
+            if (!slot_used[i]) {
+                slot_idx = i;
+                break;
+            }
+        }
+        if (slot_idx >= max_batch) break;
+        slot_used[slot_idx] = true;
+
+        const uint32_t prompt_len = static_cast<uint32_t>(qr.req.prompt_tokens.size());
+        ActiveSequence seq{};
+        seq.item       = std::move(qr);
+        seq.slot_idx   = slot_idx;
+        seq.prompt_len = prompt_len;
+        seq.rm.prompt_tokens = prompt_len;
+        seq.spec_state = adaptive_spec_;
+        seq.spec_state.t1_ms_ema = 0.0; // Anchor per-request T1 to current prompt length & thermal state
+
+        Status st;
+        PrefixMatch pm{};
+        {
+            std::lock_guard<std::mutex> exec_lk(exec_mu_);
+            st = deps_.kv_mgr->acquire_slot(slot_idx, &seq.kv_slot);
+            if (st.ok() && cfg_.enable_prefix_cache) {
+                st = deps_.kv_mgr->lookup_and_restore(
+                    *seq.kv_slot, *deps_.stream,
+                    seq.item.req.prompt_tokens.data(), prompt_len, &pm);
+            }
+            if (!st.ok()) {
+                if (seq.kv_slot != nullptr) {
+                    deps_.kv_mgr->release_slot(slot_idx);
+                }
+            } else {
+                if (cfg_.enable_prefix_cache) {
+                    seq.prefill_pos       = (pm.matched_tokens < prompt_len) ? pm.matched_tokens : (prompt_len - 1u);
+                    seq.rm.cached_tokens  = seq.prefill_pos;
+                    seq.rm.ssd_load_ms    = pm.ssd_load_ms;
+                    seq.rm.ssd_read_bytes = pm.ssd_read_bytes;
+                }
+                if (seq.kv_slot != nullptr) {
+                    graph_->reset_dflash_slot(seq.kv_slot->seq_id, seq.prefill_pos);
+                }
+                active.push_back(std::move(seq));
+                std::lock_guard<std::mutex> slk(state_mu_);
+                if (cfg_.enable_prefix_cache) {
+                    metrics_.prefix_cache_queries_tot += 1;
+                    if (pm.matched_tokens > 0) metrics_.prefix_cache_hits_total += 1;
+                }
+                slots_[slot_idx].is_processing  = true;
+                slots_[slot_idx].n_ctx          = cfg_.max_model_len;
+                slots_[slot_idx].prompt_tokens  = prompt_len;
+                slots_[slot_idx].cached_tokens  = active.back().rm.cached_tokens;
+                slots_[slot_idx].decoded_tokens = 0;
+                metrics_.requests_running       = active.size();
+            }
+        }
+        if (!st.ok()) {
+            slot_used[slot_idx] = false;
+            if (seq.item.cb) {
+                TokenStreamEvent ev{};
+                ev.finish_reason = FinishReason::Error;
+                ev.metrics       = seq.rm;
+                ev.error_message = st.message;
+                seq.item.cb(ev);
+            }
+            continue;
+        }
+    }
+}
+
+void InklingEngine::finish_sequence(std::vector<ActiveSequence>& active,
+                                    size_t idx,
+                                    std::vector<bool>& slot_used,
+                                    FinishReason reason,
+                                    std::string err_msg,
+                                    std::vector<int32_t> final_tokens) {
+    ActiveSequence seq = std::move(active[idx]);
+    active.erase(active.begin() + static_cast<std::ptrdiff_t>(idx));
+
+    if (seq.spec_state.samples > adaptive_spec_.samples) {
+        adaptive_spec_.row_slope_r = seq.spec_state.row_slope_r;
+        adaptive_spec_.current_cut = seq.spec_state.current_cut;
+        adaptive_spec_.samples     = seq.spec_state.samples;
+    }
+
+    if (seq.prefill_started && seq.phase == ActiveSequence::Phase::Decoding && seq.rm.decode_ms <= 0.0) {
+        const auto now = std::chrono::steady_clock::now();
+        seq.rm.decode_ms = std::chrono::duration<double, std::milli>(now - seq.t_dec0).count();
+    }
+
+    flush_deferred_emits();
+    slot_used[seq.slot_idx] = false;
+    {
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        graph_->clear_pending_dspark_tap_for_slot(seq.kv_slot);
+        deps_.kv_mgr->release_slot(seq.slot_idx);
+
+        std::lock_guard<std::mutex> lk(state_mu_);
+        slots_[seq.slot_idx].is_processing  = false;
+        slots_[seq.slot_idx].decoded_tokens = seq.rm.completion_tokens;
+        metrics_.prompt_tokens_total       += seq.rm.prompt_tokens;
+        metrics_.generation_tokens_total   += seq.rm.completion_tokens;
+        metrics_.requests_running           = active.size();
+    }
+
+    if (seq.item.cb) {
+        TokenStreamEvent ev{};
+        ev.token_ids     = std::move(final_tokens);
+        ev.finish_reason = reason;
+        ev.metrics       = seq.rm;
+        ev.error_message = std::move(err_msg);
+        seq.item.cb(ev);
+    }
+}
+
+void InklingEngine::step_prefill_seq(std::vector<ActiveSequence>& active,
+                                     size_t idx,
+                                     std::vector<bool>& slot_used,
+                                     uint32_t chunk_cap,
+                                     bool allow_dspark) {
+    ActiveSequence& seq = active[idx];
+    const auto& req = seq.item.req;
+    if (!seq.prefill_started) {
+        seq.t_prefill0 = std::chrono::steady_clock::now();
+        seq.prefill_started = true;
+    }
+
+    const uint32_t chunk = std::min(chunk_cap, seq.prompt_len - seq.prefill_pos);
+    seq.dspark_prefill_ok = seq.dspark_prefill_ok && allow_dspark;
+    const bool chunk_dspark = seq.dspark_prefill_ok && graph_->has_drafter();
+    int32_t first_tok = 0;
+    bool eos = false;
+    Status st;
+    {
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        st = graph_->run_prefill_step(*seq.kv_slot, req.prompt_tokens.data(), seq.prompt_len,
+                                      seq.prefill_pos, chunk, req.sampling, BufferView{}, 0u,
+                                      chunk_dspark, &first_tok, &eos);
+    }
+    if (!st.ok()) {
+        finish_sequence(active, idx, slot_used, FinishReason::Error, st.message);
+        return;
+    }
+
+    seq.prefill_pos += chunk;
+    if (seq.prefill_pos < seq.prompt_len) {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    seq.rm.prompt_ms = std::chrono::duration<double, std::milli>(now - seq.t_prefill0).count();
+    seq.t_dec0 = now;
+    seq.dspark_synced = seq.dspark_prefill_ok && graph_->has_drafter();
+
+    if (cfg_.enable_ring_snapshots) {
+        const auto ts0 = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        (void)deps_.kv_mgr->capture_prompt_snapshot(*seq.kv_slot, *deps_.stream,
+                                                    req.prompt_tokens.data(), seq.prompt_len);
+        static const bool kProfSnap = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+        if (kProfSnap) {
+            const double snap_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+            std::fprintf(stderr, "[DYNAMO_SNAP slot=%u len=%u] %.2f ms\n", seq.slot_idx, seq.prompt_len, snap_ms);
+        }
+    }
+
+    seq.sam = SuffixAutomaton::create(cfg_.spec.suffix_min_ngram,
+                                      cfg_.spec.suffix_confident_match,
+                                      cfg_.spec.suffix_max_k,
+                                      cfg_.spec.suffix_cooldown_steps);
+    seq.sam->ingest(req.prompt_tokens.data(), req.prompt_tokens.size());
+    seq.sam->ingest(&first_tok, 1u);
+
+    seq.rm.completion_tokens = 1u;
+    seq.cur_pos = seq.prompt_len;
+    seq.cur_tok = first_tok;
+    seq.phase   = ActiveSequence::Phase::Decoding;
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        slots_[seq.slot_idx].decoded_tokens = seq.rm.completion_tokens;
+    }
+
+    if (eos || seq.rm.completion_tokens >= req.sampling.max_tokens || seq.cur_pos >= cfg_.max_model_len) {
+        const FinishReason r = eos ? FinishReason::Stop : FinishReason::Length;
+        finish_sequence(active, idx, slot_used, r, "", {first_tok});
+        return;
+    }
+
+    if (seq.item.cb) {
+        TokenStreamEvent ev{};
+        ev.token_ids = {first_tok};
+        seq.item.cb(ev);
+    }
+}
+
+void InklingEngine::step_prefill_packed(std::vector<ActiveSequence>& active,
+                                         const std::vector<size_t>& chosen_idxs,
+                                         const std::vector<uint32_t>& want_lens,
+                                         std::vector<bool>& slot_used,
+                                         const std::vector<bool>& allow_dspark_flags) {
+    const uint32_t n = static_cast<uint32_t>(chosen_idxs.size());
+    if (n == 0u) return;
+
+    std::array<SequenceKVState*, 16>      slots{};
+    std::array<const int32_t*, 16>        tok_ptrs{};
+    std::array<uint32_t, 16>              total_lens{};
+    std::array<uint32_t, 16>              positions{};
+    std::array<uint32_t, 16>              chunks{};
+    std::array<const SamplingParams*, 16> samplings{};
+    std::array<uint32_t, 16>              gen_cnts{};
+    std::array<bool, 16>                  export_ds{};
+    std::array<int32_t, 16>               first_toks{};
+    std::array<bool, 16>                  eos_flags{};
+
+    for (uint32_t k = 0u; k < n; ++k) {
+        ActiveSequence& seq = active[chosen_idxs[k]];
+        const auto& req = seq.item.req;
+        if (!seq.prefill_started) {
+            seq.t_prefill0 = std::chrono::steady_clock::now();
+            seq.prefill_started = true;
+        }
+        const uint32_t chunk = std::min(want_lens[k], seq.prompt_len - seq.prefill_pos);
+        seq.dspark_prefill_ok = seq.dspark_prefill_ok && allow_dspark_flags[k];
+        slots[k]      = seq.kv_slot;
+        tok_ptrs[k]   = req.prompt_tokens.data();
+        total_lens[k] = seq.prompt_len;
+        positions[k]  = seq.prefill_pos;
+        chunks[k]     = chunk;
+        samplings[k]  = &req.sampling;
+        gen_cnts[k]   = 0u;
+        export_ds[k]  = seq.dspark_prefill_ok && graph_->has_drafter();
+    }
+
+    Status st;
+    {
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        st = graph_->run_packed_prefill_step(slots.data(), tok_ptrs.data(), total_lens.data(),
+                                             positions.data(), chunks.data(), samplings.data(),
+                                             gen_cnts.data(), export_ds.data(),
+                                             n, first_toks.data(), eos_flags.data());
+    }
+    if (!st.ok()) {
+        std::vector<size_t> errs(chosen_idxs.begin(), chosen_idxs.end());
+        std::sort(errs.begin(), errs.end());
+        for (size_t i = errs.size(); i > 0; --i) {
+            finish_sequence(active, errs[i - 1u], slot_used, FinishReason::Error, st.message);
+        }
+        return;
+    }
+
+    struct FinishedPrefillItem {
+        size_t       idx;
+        FinishReason reason;
+        int32_t      first_tok;
+    };
+    std::vector<FinishedPrefillItem> to_finish;
+
+    for (uint32_t k = 0u; k < n; ++k) {
+        ActiveSequence& seq = active[chosen_idxs[k]];
+        const auto& req = seq.item.req;
+        seq.prefill_pos += chunks[k];
+        if (seq.prefill_pos < seq.prompt_len) continue;
+
+        const auto now = std::chrono::steady_clock::now();
+        seq.rm.prompt_ms = std::chrono::duration<double, std::milli>(now - seq.t_prefill0).count();
+        seq.t_dec0 = now;
+        seq.dspark_synced = seq.dspark_prefill_ok && graph_->has_drafter();
+
+        if (cfg_.enable_ring_snapshots) {
+            const auto ts0 = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> exec_lk(exec_mu_);
+            (void)deps_.kv_mgr->capture_prompt_snapshot(*seq.kv_slot, *deps_.stream,
+                                                        req.prompt_tokens.data(), seq.prompt_len);
+            static const bool kProfSnap = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
+            if (kProfSnap) {
+                const double snap_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - ts0).count();
+                std::fprintf(stderr, "[DYNAMO_SNAP slot=%u len=%u] %.2f ms\n", seq.slot_idx, seq.prompt_len, snap_ms);
+            }
+        }
+
+        const int32_t first_tok = first_toks[k];
+        const bool eos = eos_flags[k];
+        seq.sam = SuffixAutomaton::create(cfg_.spec.suffix_min_ngram,
+                                          cfg_.spec.suffix_confident_match,
+                                          cfg_.spec.suffix_max_k,
+                                          cfg_.spec.suffix_cooldown_steps);
+        seq.sam->ingest(req.prompt_tokens.data(), req.prompt_tokens.size());
+        seq.sam->ingest(&first_tok, 1u);
+
+        seq.rm.completion_tokens = 1u;
+        seq.cur_pos = seq.prompt_len;
+        seq.cur_tok = first_tok;
+        seq.phase   = ActiveSequence::Phase::Decoding;
+
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            slots_[seq.slot_idx].decoded_tokens = seq.rm.completion_tokens;
+        }
+
+        if (eos || seq.rm.completion_tokens >= req.sampling.max_tokens || seq.cur_pos >= cfg_.max_model_len) {
+            to_finish.push_back({chosen_idxs[k], eos ? FinishReason::Stop : FinishReason::Length, first_tok});
+        } else if (seq.item.cb) {
+            TokenStreamEvent ev{};
+            ev.token_ids = {first_tok};
+            seq.item.cb(ev);
+        }
+    }
+
+    std::sort(to_finish.begin(), to_finish.end(),
+              [](const FinishedPrefillItem& a, const FinishedPrefillItem& b) { return a.idx < b.idx; });
+    for (size_t i = to_finish.size(); i > 0; --i) {
+        const auto& fi = to_finish[i - 1u];
+        finish_sequence(active, fi.idx, slot_used, fi.reason, "", {fi.first_tok});
+    }
+}
+
+void InklingEngine::step_solo_decode(std::vector<ActiveSequence>& active,
+                                     size_t idx,
+                                     std::vector<bool>& slot_used,
+                                     bool allow_cascade) {
+    ActiveSequence& seq = active[idx];
+    const auto& req = seq.item.req;
+    if (seq.rm.completion_tokens >= req.sampling.max_tokens || seq.cur_pos >= cfg_.max_model_len) {
+        finish_sequence(active, idx, slot_used, FinishReason::Length, "");
+        return;
+    }
+
+    const bool sampled_spec_env = (std::getenv("DYNAMO_SAMPLED_SPEC") != nullptr &&
+                                   std::strcmp(std::getenv("DYNAMO_SAMPLED_SPEC"), "0") != 0);
+    const bool spec_active = allow_cascade &&
+                             ab_spec_enabled_.load(std::memory_order_relaxed) &&
+                             (cfg_.spec.mode != SpecMode::Off) &&
+                             (req.sampling.temperature == 0.0f || cfg_.spec.sampled_spec || sampled_spec_env);
+    const uint32_t rem_tokens = req.sampling.max_tokens - seq.rm.completion_tokens;
+    const uint32_t rem_ctx    = cfg_.max_model_len - seq.cur_pos;
+
+    std::array<int32_t, 16> draft_ids{};
+    std::array<float, 16>   draft_probs{};
+    DFlashTreePlan          tree_plan{};
+    bool                    has_tree_plan  = false;
+    uint32_t                draft_k        = 0;
+    uint32_t                draft_cap_used = 0;
+    bool                    from_suffix    = false;
+
+    static const bool  kEnvDfKSet = (std::getenv("DYNAMO_DFLASH_K") != nullptr);
+    static const char* kAdaptEnv  = std::getenv("DYNAMO_ADAPT_K");
+    const bool adapt_k_on = (kAdaptEnv == nullptr || std::strcmp(kAdaptEnv, "0") != 0) &&
+                            (cfg_.spec.max_draft_k >= 7u);
+
+    if (spec_active && rem_tokens > 1u && rem_ctx > 2u) {
+        const uint32_t spec_cap = graph_->has_dflash() ? 15u : kDsparkMaxDraft;
+        if (seq.sam && !graph_->dflash_only() &&
+            (cfg_.spec.mode == SpecMode::SuffixOnly || cfg_.spec.mode == SpecMode::Cascade)) {
+            const uint32_t max_copy = std::min({cfg_.spec.suffix_max_k, rem_tokens - 1u, rem_ctx - 2u, spec_cap});
+            draft_k = seq.sam->propose(draft_ids.data(), max_copy);
+            if (cfg_.spec.mode == SpecMode::Cascade && seq.dspark_synced && graph_->has_drafter() &&
+                draft_k > 0u && draft_k < std::min<uint32_t>(3u, max_copy)) {
+                draft_k = 0u;
+            }
+            if (draft_k > 0u) {
+                from_suffix = true;
+            }
+        }
+        if (draft_k == 0 && seq.dspark_synced && graph_->has_drafter() &&
+            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade)) {
+            Status dst;
+            if (graph_->has_dflash()) {
+                static const uint32_t kEnvAdaptMax = []() -> uint32_t {
+                    if (const char* s = std::getenv("DYNAMO_ADAPT_K_MAX")) {
+                        return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 4u, 15u);
+                    }
+                    return 7u;
+                }();
+                const uint32_t k_min_cur = (seq.dflash_cold_streak >= 5u) ? 4u : 7u;
+                const uint32_t k_max_cur = (seq.dflash_full_streak >= 2u && seq.dflash_probe_cooldown == 0u) ? kEnvAdaptMax : 7u;
+                const uint32_t k_target = (!kEnvDfKSet && adapt_k_on)
+                    ? std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(seq.dflash_k_ema)), k_min_cur, k_max_cur)
+                    : graph_->dflash_k();
+                const uint32_t mk = std::min({k_target, rem_tokens - 1u, rem_ctx - 2u, 15u});
+                draft_cap_used = mk;
+                const bool ignore_eos_d = req.sampling.ignore_eos ||
+                    ((seq.rm.completion_tokens + mk + 1u) <= req.sampling.min_tokens);
+                if (graph_->dflash_tree_enabled_for_temp(req.sampling.temperature) &&
+                    mk >= 2u && rem_tokens > 2u && rem_ctx > 3u) {
+                    static const auto env_f32 = [](const char* name, float defv) -> float {
+                        if (const char* s = std::getenv(name)) {
+                            return std::strtof(s, nullptr);
+                        }
+                        return defv;
+                    };
+                    static const auto env_u32 = [](const char* name, uint32_t defv) -> uint32_t {
+                        if (const char* s = std::getenv(name)) {
+                            return static_cast<uint32_t>(std::strtoul(s, nullptr, 10));
+                        }
+                        return defv;
+                    };
+                    const bool sampled_t = (req.sampling.temperature > 0.0f);
+                    const uint32_t def_max_r     = 8u;
+                    const float    def_tau       = sampled_t ? 0.64f : 0.56f;
+                    const float    def_alt       = sampled_t ? 0.32f : 0.26f;
+                    const float    def_alt3      = 0.99f;
+                    const float    def_bpath     = sampled_t ? 0.32f : 0.23f;
+                    const float    def_bpath3    = 0.99f;
+                    const float    def_ext_step  = sampled_t ? 0.55f : 0.45f;
+                    const float    def_ext_path  = sampled_t ? 0.16f : 0.12f;
+                    const uint32_t def_max_s     = sampled_t ? 0u    : 1u;
+                    const uint32_t def_max_depth = sampled_t ? 2u    : 3u;
+
+                    DFlashTreeConfig tcfg{};
+                    tcfg.max_tree_rows    = std::min({std::clamp<uint32_t>(env_u32("DYNAMO_DFLASH_TREE_MAX_R", def_max_r), 3u, 16u),
+                                                      rem_tokens, rem_ctx - 1u, 16u});
+                    tcfg.tree_enabled     = (seq.dflash_cold_streak < 5u);
+                    tcfg.tau_branch_top1  = env_f32("DYNAMO_DFLASH_TREE_TAU", def_tau);
+                    tcfg.tau_alt          = env_f32("DYNAMO_DFLASH_TREE_ALT", def_alt);
+                    tcfg.tau_alt3         = env_f32("DYNAMO_DFLASH_TREE_ALT3", def_alt3);
+                    tcfg.tau_branch_path  = env_f32("DYNAMO_DFLASH_TREE_BPATH", def_bpath);
+                    tcfg.tau_branch_path3 = env_f32("DYNAMO_DFLASH_TREE_BPATH3", def_bpath3);
+                    tcfg.tau_ext_step     = env_f32("DYNAMO_DFLASH_TREE_EXT_STEP", def_ext_step);
+                    tcfg.tau_ext_path     = env_f32("DYNAMO_DFLASH_TREE_EXT_PATH", def_ext_path);
+                    tcfg.max_branch_s     = env_u32("DYNAMO_DFLASH_TREE_MAX_S", def_max_s);
+                    tcfg.max_branch_depth = env_u32("DYNAMO_DFLASH_TREE_MAX_DEPTH", def_max_depth);
+
+                    std::lock_guard<std::mutex> exec_lk(exec_mu_);
+                    dst = graph_->run_dflash_draft_tree(*seq.kv_slot, seq.cur_tok, seq.cur_pos, mk, tcfg,
+                                                        req.sampling.temperature,
+                                                        req.sampling.has_seed ? req.sampling.seed : 0ULL,
+                                                        ignore_eos_d,
+                                                        &tree_plan, draft_ids.data(), draft_probs.data(), &draft_k);
+                    // Route T>0 linear-gate outputs (is_tree == false) through run_tree_verify_step too so
+                    // Mode B reads tree_cand_{ids,probs}_view() written by dflash_tree_build (zero tree overhead when !is_tree).
+                    has_tree_plan = dst.ok() &&
+                        ((tree_plan.is_tree && tree_plan.R >= 3u) || (sampled_t && tree_plan.R >= 2u));
+                } else {
+                    std::lock_guard<std::mutex> exec_lk(exec_mu_);
+                    dst = graph_->run_dflash_draft(*seq.kv_slot, seq.cur_tok, seq.cur_pos, mk,
+                                                   req.sampling.temperature,
+                                                   req.sampling.has_seed ? req.sampling.seed : 0ULL,
+                                                   ignore_eos_d,
+                                                   draft_ids.data(), draft_probs.data(), &draft_k);
+                }
+            } else {
+                const float cut_ov = ab_cut_override_.load(std::memory_order_relaxed);
+                const float cut = (cut_ov >= 0.0f) ? cut_ov : seq.spec_state.recommended_cut(cfg_.spec);
+                const uint32_t k_target = adapt_k_on
+                    ? std::clamp<uint32_t>(static_cast<uint32_t>(std::lround(seq.dspark_k_ema)), 3u, 7u)
+                    : cfg_.spec.max_draft_k;
+                const uint32_t mk = std::min({k_target, rem_tokens - 1u, rem_ctx - 2u, kDsparkMaxDraft});
+                draft_cap_used = mk;
+                std::lock_guard<std::mutex> exec_lk(exec_mu_);
+                dst = graph_->run_dspark_draft(*seq.kv_slot, seq.cur_tok, seq.cur_pos, mk, cut,
+                                               cfg_.spec.per_step_tau, req.sampling.temperature,
+                                               req.sampling.has_seed ? req.sampling.seed : 0ULL,
+                                               draft_ids.data(), draft_probs.data(), &draft_k);
+            }
+            if (!dst.ok()) {
+                finish_sequence(active, idx, slot_used, FinishReason::Error, dst.message);
+                return;
+            }
+        }
+    }
+
+    if (draft_k > 0u || has_tree_plan) {
+        SpecStepOutcome out{};
+        Status st;
+        if (has_tree_plan) {
+            std::lock_guard<std::mutex> exec_lk(exec_mu_);
+            st = graph_->run_tree_verify_step(*seq.kv_slot, tree_plan, seq.cur_pos,
+                                              req.sampling, BufferView{},
+                                              seq.rm.completion_tokens, &out, nullptr,
+                                              /*defer_dspark_ingest=*/seq.dspark_synced,
+                                              /*capture_dspark_taps=*/seq.dspark_synced);
+        } else {
+            // Mode B exact rejection sampling for DFlash2 T>0 (top-16 norm(max(0, p-q))); Mode A Gumbel-Max for DSpark/Suffix.
+            const float* verify_probs = (graph_->has_dflash() && req.sampling.temperature > 0.0f && !from_suffix)
+                ? draft_probs.data() : nullptr;
+            std::lock_guard<std::mutex> exec_lk(exec_mu_);
+            st = graph_->run_spec_verify_step(*seq.kv_slot, seq.cur_tok, seq.cur_pos,
+                                              draft_ids.data(), verify_probs,
+                                              draft_k, req.sampling, BufferView{},
+                                              seq.rm.completion_tokens, &out, nullptr,
+                                              /*defer_dspark_ingest=*/seq.dspark_synced,
+                                              /*capture_dspark_taps=*/seq.dspark_synced);
+        }
+        if (!st.ok()) {
+            finish_sequence(active, idx, slot_used, FinishReason::Error, st.message);
+            return;
+        }
+
+        const uint32_t verify_rows_used = has_tree_plan ? tree_plan.R : (draft_k + 1u);
+        const uint32_t trunk_proposed   = has_tree_plan ? tree_plan.trunk_k : out.draft_proposed;
+        seq.spec_state.update(verify_rows_used, out.step_ms);
+        if (!from_suffix && draft_cap_used > 0u && trunk_proposed > 0u) {
+            if (graph_->has_dflash()) {
+                if (seq.dflash_probe_cooldown > 0u) --seq.dflash_probe_cooldown;
+                const bool high_accept = (draft_cap_used > 7u)
+                    ? (out.draft_accepted >= 9u || out.draft_accepted >= draft_cap_used)
+                    : (draft_cap_used >= 7u && out.draft_accepted >= draft_cap_used);
+                if (high_accept) {
+                    if (seq.dflash_full_streak < 255u) ++seq.dflash_full_streak;
+                    seq.dflash_cold_streak = 0u;
+                } else {
+                    seq.dflash_full_streak = 0u;
+                    // Crossing R=8 -> R>=9 doubles LG=8 union MoE passes; cooldown 16 steps if >7 didn't pay off.
+                    if (draft_cap_used > 7u && out.draft_accepted < 9u) {
+                        seq.dflash_k_ema = 7.0f;
+                        seq.dflash_probe_cooldown = 16u;
+                    }
+                    if (trunk_proposed >= 5u && out.draft_accepted == 0u) {
+                        if (seq.dflash_cold_streak < 255u) ++seq.dflash_cold_streak;
+                    } else if (out.draft_accepted >= 2u) {
+                        seq.dflash_cold_streak = 0u;
+                    }
+                }
+                static const uint32_t kEnvAdaptMaxUpd = []() -> uint32_t {
+                    if (const char* s = std::getenv("DYNAMO_ADAPT_K_MAX")) {
+                        return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 4u, 15u);
+                    }
+                    return 7u;
+                }();
+                const uint32_t k_min_upd = (seq.dflash_cold_streak >= 5u) ? 4u : 7u;
+                const uint32_t k_max_upd = (seq.dflash_full_streak >= 2u && seq.dflash_probe_cooldown == 0u) ? kEnvAdaptMaxUpd : 7u;
+                (void)next_adaptive_draft_k(&seq.dflash_k_ema, draft_cap_used,
+                                            trunk_proposed, out.draft_accepted,
+                                            k_min_upd, k_max_upd);
+                if (seq.dflash_full_streak == 2u && k_max_upd > 7u && seq.dflash_k_ema < 10.0f) {
+                    // Jump directly over R=9..10 MoE deadzone to K=10 when probing >7!
+                    seq.dflash_k_ema = 10.0f;
+                }
+            } else {
+                (void)next_adaptive_draft_k(&seq.dspark_k_ema, draft_cap_used,
+                                            out.draft_proposed, out.draft_accepted, 3u, 7u);
+            }
+        }
+        if (seq.sam) {
+            if (from_suffix) {
+                seq.sam->record_outcome(out.draft_proposed, out.draft_accepted);
+            } else {
+                seq.sam->record_outcome(0, 0);
+            }
+            seq.sam->ingest(out.emitted_tokens.data(), out.emitted_tokens.size());
+        }
+
+        seq.rm.spec_proposed     += out.draft_proposed;
+        seq.rm.spec_accepted     += out.draft_accepted;
+        seq.rm.spec_steps        += 1u;
+        seq.rm.completion_tokens += static_cast<uint32_t>(out.emitted_tokens.size());
+        seq.cur_pos              += static_cast<uint32_t>(out.emitted_tokens.size());
+        if (!out.emitted_tokens.empty()) {
+            seq.cur_tok = out.emitted_tokens.back();
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            metrics_.spec_draft_tokens_total += out.draft_proposed;
+            metrics_.spec_accepted_total     += out.draft_accepted;
+            metrics_.spec_drafts_total       += 1u;
+            if (from_suffix) {
+                metrics_.suffix_draft_tokens_tot += out.draft_proposed;
+                metrics_.suffix_accepted_tot     += out.draft_accepted;
+            }
+            metrics_.gpu_step_seconds_sum += out.step_ms * 1e-3;
+            metrics_.gpu_step_count       += 1u;
+            slots_[seq.slot_idx].decoded_tokens = seq.rm.completion_tokens;
+        }
+
+        if (out.eos_hit || seq.rm.completion_tokens >= req.sampling.max_tokens || seq.cur_pos >= cfg_.max_model_len) {
+            const FinishReason r = out.eos_hit ? FinishReason::Stop : FinishReason::Length;
+            finish_sequence(active, idx, slot_used, r, "", std::move(out.emitted_tokens));
+            return;
+        }
+        if (seq.item.cb && !out.emitted_tokens.empty()) {
+            TokenStreamEvent ev{};
+            ev.token_ids = std::move(out.emitted_tokens);
+            seq.item.cb(ev);
+        }
+        return;
+    }
+
+    // Standard 1-token step (when cascade off / no draft / DSpark deferred during multi-req overlap)
+    int32_t next_tok = 0;
+    bool hit_eos = false;
+    Status st;
+    const auto ts0 = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        st = graph_->run_decode_step(*seq.kv_slot, seq.cur_tok, seq.cur_pos, req.sampling, BufferView{},
+                                     seq.rm.completion_tokens, &next_tok, &hit_eos,
+                                     nullptr, /*capture_dspark_taps=*/seq.dspark_synced);
+    }
+    const auto ts1 = std::chrono::steady_clock::now();
+    if (!st.ok()) {
+        finish_sequence(active, idx, slot_used, FinishReason::Error, st.message);
+        return;
+    }
+
+    const double step_ms = std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+    seq.spec_state.update(1u, step_ms);
+    if (seq.sam) {
+        seq.sam->record_outcome(0, 0);
+        seq.sam->ingest(&next_tok, 1u);
+    }
+    if (!allow_cascade) {
+        // Keep dspark_synced true if prefill had captured taps (run_decode_step commits taps too).
+    }
+
+    seq.rm.completion_tokens += 1u;
+    seq.cur_pos              += 1u;
+    seq.cur_tok               = next_tok;
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        metrics_.gpu_step_seconds_sum += step_ms * 1e-3;
+        metrics_.gpu_step_count       += 1u;
+        slots_[seq.slot_idx].decoded_tokens = seq.rm.completion_tokens;
+    }
+
+    if (hit_eos || seq.rm.completion_tokens >= req.sampling.max_tokens || seq.cur_pos >= cfg_.max_model_len) {
+        const FinishReason r = hit_eos ? FinishReason::Stop : FinishReason::Length;
+        finish_sequence(active, idx, slot_used, r, "", {next_tok});
+        return;
+    }
+    if (seq.item.cb) {
+        TokenStreamEvent ev{};
+        ev.token_ids = {next_tok};
+        seq.item.cb(ev);
+    }
+}
+
+void InklingEngine::flush_deferred_emits() {
+    if (deferred_emits_.empty()) return;
+    for (auto& de : deferred_emits_) {
+        if (de.cb && !de.tokens.empty()) {
+            TokenStreamEvent ev{};
+            ev.token_ids = std::move(de.tokens);
+            de.cb(ev);
+        }
+    }
+    deferred_emits_.clear();
+}
+
+void InklingEngine::step_batched_decode(std::vector<ActiveSequence>& active,
+                                        const std::vector<size_t>& decode_idxs,
+                                        std::vector<bool>& slot_used,
+                                        bool preserve_dspark) {
+    const uint32_t B = static_cast<uint32_t>(decode_idxs.size());
+    if (B == 0u) return;
+
+    std::vector<SequenceKVState*>      slots(B);
+    std::vector<int32_t>               in_toks(B);
+    std::vector<uint32_t>              positions(B);
+    std::vector<const SamplingParams*> samplings(B);
+    std::vector<uint32_t>              gen_cnts(B);
+    std::vector<int32_t>               out_toks(B, 0);
+
+    std::unique_ptr<bool[]> out_eos(new bool[B]());
+
+    uint32_t capture_mask = 0u;
+    static const uint32_t kSyncLimDf = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_BATCH_SPEC_MAX_B")) {
+            return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 2u, 16u);
+        }
+        return 4u;
+    }();
+    const uint32_t sync_lim = graph_->has_dflash() ? kSyncLimDf : 4u;
+    const bool can_preserve = preserve_dspark && (B <= sync_lim) && graph_->has_drafter();
+    for (uint32_t b = 0; b < B; ++b) {
+        const ActiveSequence& seq = active[decode_idxs[b]];
+        slots[b]     = seq.kv_slot;
+        in_toks[b]   = seq.cur_tok;
+        positions[b] = seq.cur_pos;
+        samplings[b] = &seq.item.req.sampling;
+        gen_cnts[b]  = seq.rm.completion_tokens;
+        if (can_preserve && seq.dspark_synced) {
+            capture_mask |= (1u << b);
+        }
+    }
+
+    Status st;
+    const auto ts0 = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        st = graph_->run_batched_decode_step(slots.data(), in_toks.data(), positions.data(),
+                                             samplings.data(), gen_cnts.data(), B,
+                                             out_toks.data(), out_eos.get(), nullptr,
+                                             [this]() { flush_deferred_emits(); },
+                                             capture_mask);
+    }
+    const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+    flush_deferred_emits();
+
+    if (!st.ok()) {
+        for (size_t b = B; b > 0; --b) {
+            finish_sequence(active, decode_idxs[b - 1u], slot_used, FinishReason::Error, st.message);
+        }
+        return;
+    }
+
+    struct FinishedItem {
+        size_t       idx;
+        FinishReason reason;
+        int32_t      tok;
+    };
+    std::vector<FinishedItem> to_finish;
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        metrics_.gpu_step_seconds_sum += step_ms * 1e-3;
+        metrics_.gpu_step_count       += 1u;
+    }
+
+    for (uint32_t b = 0; b < B; ++b) {
+        const size_t idx = decode_idxs[b];
+        ActiveSequence& seq = active[idx];
+        const int32_t tok = out_toks[b];
+        const bool hit_eos = out_eos[b];
+
+        if (((capture_mask >> b) & 1u) == 0u) {
+            seq.dspark_synced = false;
+        }
+        seq.rm.completion_tokens += 1u;
+        seq.cur_pos              += 1u;
+        seq.cur_tok               = tok;
+        if (seq.sam) {
+            seq.sam->ingest(&seq.cur_tok, 1u);
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            slots_[seq.slot_idx].decoded_tokens = seq.rm.completion_tokens;
+        }
+
+        const bool len_hit = (seq.rm.completion_tokens >= seq.item.req.sampling.max_tokens) ||
+                             (seq.cur_pos >= cfg_.max_model_len);
+        if (hit_eos || len_hit) {
+            to_finish.push_back({idx, hit_eos ? FinishReason::Stop : FinishReason::Length, tok});
+        } else if (seq.item.cb) {
+            deferred_emits_.push_back({seq.item.cb, {tok}});
+        }
+    }
+
+    // Erase finished sequences in descending active index order so indices stay valid!
+    for (size_t i = to_finish.size(); i > 0; --i) {
+        const auto& fi = to_finish[i - 1u];
+        finish_sequence(active, fi.idx, slot_used, fi.reason, "", {fi.tok});
+    }
+}
+
+void InklingEngine::step_batched_spec_decode(std::vector<ActiveSequence>& active,
+                                             const std::vector<size_t>& decode_idxs,
+                                             std::vector<bool>& slot_used) {
+    const uint32_t B = static_cast<uint32_t>(decode_idxs.size());
+    static const uint32_t kMaxSpecB = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_BATCH_SPEC_MAX_B")) {
+            return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 2u, 16u);
+        }
+        return 4u; // B<=4 stays in single-pass R<=8 LG=8 MoE; B>=5 uses batched decode
+    }();
+    static const bool kRowCapEnv = (std::getenv("DYNAMO_BATCH_ROW_CAP") != nullptr);
+    static const bool kSpecMaxBEnv = (std::getenv("DYNAMO_BATCH_SPEC_MAX_B") != nullptr);
+    static const uint32_t kBatchRowCap = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_BATCH_ROW_CAP")) {
+            return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 2u, 32u);
+        }
+        if (const char* mb = std::getenv("DYNAMO_BATCH_SPEC_MAX_B")) {
+            const uint32_t v = static_cast<uint32_t>(std::strtoul(mb, nullptr, 10));
+            if (v > 8u) return 32u;
+            if (v > 4u) return 16u;
+        }
+        return 8u;
+    }();
+    static const int32_t kBatchKOverride = []() -> int32_t {
+        if (const char* s = std::getenv("DYNAMO_BATCH_K")) {
+            return static_cast<int32_t>(std::strtol(s, nullptr, 10));
+        }
+        return -1;
+    }();
+
+    const uint32_t dflash_row_cap =
+        (!kRowCapEnv && !kSpecMaxBEnv && kBatchRowCap >= 8u && graph_->has_dflash())
+            ? ((B == 4u) ? std::max(kBatchRowCap, 16u)
+                         : ((B == 3u) ? std::max(kBatchRowCap, 12u) : kBatchRowCap))
+            : kBatchRowCap;
+    uint32_t per_stream_cap = (B >= 2u && B <= 16u && kBatchRowCap > B) ? ((kBatchRowCap / B) - 1u) : 0u;
+    if ((B == 3u || B == 4u) && kBatchRowCap >= 8u && graph_->has_dflash()) {
+        per_stream_cap = std::max(per_stream_cap, (dflash_row_cap / B) - 1u);
+    }
+    if (kBatchKOverride >= 0) {
+        const uint32_t max_k_hw = (B >= 2u && B <= 16u) ? ((32u / B) - 1u) : 0u;
+        per_stream_cap = std::min<uint32_t>(max_k_hw, static_cast<uint32_t>(kBatchKOverride));
+    }
+    if (B < 2u || (kBatchKOverride < 0 && B > kMaxSpecB) || per_stream_cap == 0u) {
+        step_batched_decode(active, decode_idxs, slot_used,
+                            /*preserve_dspark=*/(B <= kMaxSpecB));
+        return;
+    }
+
+    const bool spec_active = ab_spec_enabled_.load(std::memory_order_relaxed) &&
+                             (cfg_.spec.mode != SpecMode::Off);
+    if (!spec_active) {
+        step_batched_decode(active, decode_idxs, slot_used);
+        return;
+    }
+
+    // Check remaining token/context budget & per-stream cap so total R = sum(1 + k_b) <= 16.
+    std::array<uint32_t, 16> max_k_allowed{};
+    bool any_eligible = false;
+    bool any_sampled_unsupported = false;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const ActiveSequence& seq = active[decode_idxs[b]];
+        const auto& sp = seq.item.req.sampling;
+        if (sp.temperature > 0.0f && !cfg_.spec.sampled_spec) {
+            any_sampled_unsupported = true;
+            break;
+        }
+        if (sp.temperature > 0.0f) {
+            // Batched spec draft currently requires deterministic/shared seed per step; fallback cleanly for sampled.
+            any_sampled_unsupported = true;
+            break;
+        }
+        const uint32_t rem_tokens = (sp.max_tokens > seq.rm.completion_tokens)
+                                        ? (sp.max_tokens - seq.rm.completion_tokens) : 0u;
+        const uint32_t rem_ctx = (cfg_.max_model_len > seq.cur_pos)
+                                     ? (cfg_.max_model_len - seq.cur_pos) : 0u;
+        const uint32_t max_k_cfg = graph_->has_dflash() ? graph_->dflash_k() : cfg_.spec.max_draft_k;
+        const uint32_t lim = (rem_tokens > 1u && rem_ctx > 2u)
+                                 ? std::min({per_stream_cap, max_k_cfg, rem_tokens - 1u, rem_ctx - 2u})
+                                 : 0u;
+        max_k_allowed[b] = lim;
+        if (lim > 0u) any_eligible = true;
+    }
+
+    if (any_sampled_unsupported || !any_eligible) {
+        step_batched_decode(active, decode_idxs, slot_used,
+                            /*preserve_dspark=*/(B <= kMaxSpecB));
+        return;
+    }
+
+    // Phase 1: Stage-0 Suffix Automaton across all eligible streams on CPU (~1 us total).
+    constexpr uint32_t kStride = kDsparkMaxDraft;
+    std::array<int32_t, 16 * kStride> draft_ids{};
+    std::array<float,   16 * kStride> draft_probs{};
+    std::array<uint32_t, 16>          draft_ks{};
+    std::array<bool, 16>              from_suffix{};
+
+    std::array<size_t, 16>            ds_map{};
+    std::array<SequenceKVState*, 16>  ds_slots{};
+    std::array<int32_t, 16>           ds_toks{};
+    std::array<uint32_t, 16>          ds_pos{};
+    std::array<uint32_t, 16>          ds_mk{};
+    uint32_t                          ds_cnt = 0u;
+    uint32_t                          ds_stride = 0u;
+    uint32_t                          ds_skipped = 0u;
+    uint32_t                          suffix_rows = 0u;
+    if (B >= 4u) ++batch_probe_step_;
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        ActiveSequence& seq = active[decode_idxs[b]];
+        const uint32_t lim = max_k_allowed[b];
+        if (lim == 0u) {
+            ++suffix_rows;
+            continue;
+        }
+
+        if (seq.sam && !graph_->dflash_only() &&
+            (cfg_.spec.mode == SpecMode::SuffixOnly || cfg_.spec.mode == SpecMode::Cascade)) {
+            const uint32_t max_copy = std::min(cfg_.spec.suffix_max_k, lim);
+            uint32_t sk = seq.sam->propose(draft_ids.data() + static_cast<size_t>(b) * kStride, max_copy);
+            if (cfg_.spec.mode == SpecMode::Cascade && seq.dspark_synced && graph_->has_drafter() &&
+                sk > 0u && sk < std::min<uint32_t>(3u, max_copy)) {
+                sk = 0u;
+            }
+            if (sk > 0u) {
+                draft_ks[b]    = sk;
+                from_suffix[b] = true;
+                suffix_rows   += (1u + sk);
+                continue;
+            }
+        }
+        if (B >= 4u && !graph_->has_dflash() && seq.batch_dspark_skip > 0u) {
+            --seq.batch_dspark_skip;
+            ++ds_skipped;
+            ++suffix_rows;
+            continue;
+        }
+        if (seq.dspark_synced && graph_->has_drafter() && graph_->has_batched_dspark() &&
+            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade)) {
+            ds_map[ds_cnt]   = b;
+            ds_slots[ds_cnt] = seq.kv_slot;
+            ds_toks[ds_cnt]  = seq.cur_tok;
+            ds_pos[ds_cnt]   = seq.cur_pos;
+            ds_mk[ds_cnt]    = lim;
+            ds_stride = std::max(ds_stride, lim);
+            ++ds_cnt;
+        } else {
+            ++suffix_rows;
+        }
+    }
+
+    if (B >= 4u && !graph_->has_dflash() && ds_cnt == 1u && ds_skipped > 0u) {
+        ds_cnt = 0u;
+    }
+
+    // Phase 2: Batched Single-CB Drafter (DFlash2 B<=8 or Full-Q8 DSpark B<=4) for streams that missed Suffix!
+    if (ds_cnt > 0u) {
+        std::array<int32_t, 16 * kStride> ds_ids{};
+        std::array<float,   16 * kStride> ds_probs{};
+        std::array<uint32_t, 16>          ds_out_k{};
+        Status dst = Status::Ok();
+        bool ran_drafter = false;
+        if (graph_->has_dflash() && ds_cnt <= 16u) {
+            const uint32_t eff_cap = (B == 3u && dflash_row_cap >= 8u) ? std::max(dflash_row_cap, 9u) : dflash_row_cap;
+            const uint32_t row_cap = (kBatchKOverride >= 0) ? 32u : eff_cap;
+            const uint32_t avail_rows = (row_cap > suffix_rows) ? (row_cap - suffix_rows) : 0u;
+            const uint32_t ds_row_cap = (avail_rows >= ds_cnt) ? ((avail_rows / ds_cnt) - 1u) : 0u;
+            uint32_t k_batch = ds_mk[0];
+            for (uint32_t d = 1u; d < ds_cnt; ++d) k_batch = std::min(k_batch, ds_mk[d]);
+            k_batch = std::min(k_batch, ds_row_cap);
+            if (k_batch > 0u) {
+                uint32_t ig_eos_mask = 0u;
+                for (uint32_t d = 0u; d < ds_cnt; ++d) {
+                    const ActiveSequence& bseq = active[decode_idxs[ds_map[d]]];
+                    const auto& bsp = bseq.item.req.sampling;
+                    const bool ig = bsp.ignore_eos || ((bseq.rm.completion_tokens + k_batch + 1u) <= bsp.min_tokens);
+                    if (ig) ig_eos_mask |= (1u << d);
+                }
+                std::lock_guard<std::mutex> exec_lk(exec_mu_);
+                dst = graph_->run_batched_dflash_draft(
+                    ds_slots.data(), ds_toks.data(), ds_pos.data(), k_batch, ds_cnt,
+                    0.0f, 0ULL, ig_eos_mask, ds_stride,
+                    ds_ids.data(), ds_probs.data(), ds_out_k.data(),
+                    [this]() { flush_deferred_emits(); });
+                ran_drafter = true;
+            }
+        } else if (!graph_->has_dflash() && ds_cnt <= 4u &&
+                   ds_cnt * (1u + ds_stride) <= ((kBatchKOverride >= 0) ? 16u : kBatchRowCap)) {
+            static const char* kEnvB4Cut = std::getenv("DYNAMO_BATCH4_CUT");
+            static const char* kEnvB4Tau = std::getenv("DYNAMO_BATCH4_TAU");
+            const float cut_ov = ab_cut_override_.load(std::memory_order_relaxed);
+            double avg_cut = 0.0;
+            for (uint32_t d = 0u; d < ds_cnt; ++d) {
+                avg_cut += active[decode_idxs[ds_map[d]]].spec_state.recommended_cut(cfg_.spec);
+            }
+            const float base_cut = static_cast<float>(avg_cut / ds_cnt);
+            const float batch_floor = (B == 2u) ? 0.38f : ((B == 3u) ? 0.50f : (kEnvB4Cut ? std::strtof(kEnvB4Cut, nullptr) : 0.76f));
+            const float cut = (cut_ov >= 0.0f) ? cut_ov : std::max(base_cut, batch_floor);
+            const float batch_tau = (B >= 4u)
+                ? std::max(cfg_.spec.per_step_tau, kEnvB4Tau ? std::strtof(kEnvB4Tau, nullptr) : 0.72f)
+                : cfg_.spec.per_step_tau;
+            std::lock_guard<std::mutex> exec_lk(exec_mu_);
+            dst = graph_->run_batched_dspark_draft(
+                ds_slots.data(), ds_toks.data(), ds_pos.data(), ds_mk.data(), ds_cnt,
+                cut, batch_tau, 0.0f, 0ULL, ds_stride,
+                ds_ids.data(), ds_probs.data(), ds_out_k.data(),
+                [this]() { flush_deferred_emits(); });
+            ran_drafter = true;
+        }
+        flush_deferred_emits();
+        if (!dst.ok()) {
+            for (size_t b = B; b > 0; --b) {
+                finish_sequence(active, decode_idxs[b - 1u], slot_used, FinishReason::Error, dst.message);
+            }
+            return;
+        }
+        if (ran_drafter) {
+            for (uint32_t d = 0u; d < ds_cnt; ++d) {
+                const uint32_t b = static_cast<uint32_t>(ds_map[d]);
+                const uint32_t kb = std::min(ds_out_k[d], max_k_allowed[b]);
+                draft_ks[b] = kb;
+                if (kb > 0u) {
+                    std::memcpy(draft_ids.data() + static_cast<size_t>(b) * kStride,
+                                ds_ids.data() + static_cast<size_t>(d) * ds_stride,
+                                kb * sizeof(int32_t));
+                    std::memcpy(draft_probs.data() + static_cast<size_t>(b) * kStride,
+                                ds_probs.data() + static_cast<size_t>(d) * ds_stride,
+                                kb * sizeof(float));
+                }
+            }
+        }
+    }
+
+    uint32_t total_draft = 0u;
+    std::array<int32_t, 32> flat_drafts{};
+    for (uint32_t b = 0u; b < B; ++b) {
+        for (uint32_t j = 0u; j < draft_ks[b]; ++j) {
+            flat_drafts[total_draft++] = draft_ids[static_cast<size_t>(b) * kStride + j];
+        }
+    }
+
+    if (total_draft == 0u) {
+        step_batched_decode(active, decode_idxs, slot_used,
+                            /*preserve_dspark=*/(B <= kMaxSpecB));
+        return;
+    }
+
+    // Phase 3: Single-CB Batched Verify (`R_tot = B + total_draft <= 16`)!
+    std::array<SequenceKVState*, 16>      slots{};
+    std::array<int32_t, 16>               anchors{};
+    std::array<uint32_t, 16>              positions{};
+    std::array<const SamplingParams*, 16> samplings{};
+    std::array<uint32_t, 16>              gen_cnts{};
+    std::array<SpecStepOutcome, 16>       outcomes{};
+    uint32_t capture_mask = 0u;
+    for (uint32_t b = 0u; b < B; ++b) {
+        const ActiveSequence& seq = active[decode_idxs[b]];
+        slots[b]     = seq.kv_slot;
+        anchors[b]   = seq.cur_tok;
+        positions[b] = seq.cur_pos;
+        samplings[b] = &seq.item.req.sampling;
+        gen_cnts[b]  = seq.rm.completion_tokens;
+        if (seq.dspark_synced && graph_->has_drafter()) {
+            capture_mask |= (1u << b);
+        }
+    }
+
+    Status vst;
+    {
+        std::lock_guard<std::mutex> exec_lk(exec_mu_);
+        vst = graph_->run_batched_spec_verify_step(
+            slots.data(), anchors.data(), positions.data(),
+            flat_drafts.data(), draft_ks.data(),
+            samplings.data(), gen_cnts.data(), B, outcomes.data(), nullptr,
+            /*defer_dspark_ingest=*/(capture_mask != 0u), capture_mask,
+            [this]() { flush_deferred_emits(); });
+    }
+    flush_deferred_emits();
+
+    if (!vst.ok()) {
+        for (size_t b = B; b > 0; --b) {
+            finish_sequence(active, decode_idxs[b - 1u], slot_used, FinishReason::Error, vst.message);
+        }
+        return;
+    }
+
+    struct FinishedSpecItem {
+        size_t               idx;
+        FinishReason         reason;
+        std::vector<int32_t> tokens;
+    };
+    std::vector<FinishedSpecItem> to_finish;
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        uint32_t prop_sum = 0u, acc_sum = 0u, sfx_prop = 0u, sfx_acc = 0u;
+        for (uint32_t b = 0u; b < B; ++b) {
+            prop_sum += outcomes[b].draft_proposed;
+            acc_sum  += outcomes[b].draft_accepted;
+            if (from_suffix[b]) {
+                sfx_prop += outcomes[b].draft_proposed;
+                sfx_acc  += outcomes[b].draft_accepted;
+            }
+        }
+        metrics_.spec_draft_tokens_total += prop_sum;
+        metrics_.spec_accepted_total     += acc_sum;
+        metrics_.spec_drafts_total       += B;
+        metrics_.suffix_draft_tokens_tot += sfx_prop;
+        metrics_.suffix_accepted_tot     += sfx_acc;
+        metrics_.gpu_step_seconds_sum    += outcomes[0].step_ms * 1e-3;
+        metrics_.gpu_step_count          += 1u;
+    }
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        const size_t idx = decode_idxs[b];
+        ActiveSequence& seq = active[idx];
+        SpecStepOutcome& out = outcomes[b];
+
+        if (seq.sam) {
+            if (from_suffix[b]) seq.sam->record_outcome(out.draft_proposed, out.draft_accepted);
+            else                seq.sam->record_outcome(0, 0);
+            seq.sam->ingest(out.emitted_tokens.data(), out.emitted_tokens.size());
+        }
+        seq.spec_state.update(out.draft_proposed + 1u, out.step_ms);
+        if (B >= 4u && !from_suffix[b] && out.draft_proposed > 0u) {
+            const float rate = static_cast<float>(out.draft_accepted) / static_cast<float>(out.draft_proposed);
+            seq.batch_acc_ema = 0.70f * seq.batch_acc_ema + 0.30f * rate;
+            if (seq.batch_acc_ema >= 0.58f) {
+                seq.batch_dspark_skip = 0u;
+            } else {
+                const uint32_t rem_epoch = 16u - (batch_probe_step_ & 15u);
+                seq.batch_dspark_skip = (rem_epoch >= 4u) ? rem_epoch : (rem_epoch + 16u);
+            }
+        }
+
+        seq.rm.spec_proposed     += out.draft_proposed;
+        seq.rm.spec_accepted     += out.draft_accepted;
+        seq.rm.spec_steps        += 1u;
+        seq.rm.completion_tokens += static_cast<uint32_t>(out.emitted_tokens.size());
+        seq.cur_pos              += static_cast<uint32_t>(out.emitted_tokens.size());
+        if (!out.emitted_tokens.empty()) {
+            seq.cur_tok = out.emitted_tokens.back();
+        }
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            slots_[seq.slot_idx].decoded_tokens = seq.rm.completion_tokens;
+        }
+
+        const bool len_hit = (seq.rm.completion_tokens >= seq.item.req.sampling.max_tokens) ||
+                             (seq.cur_pos >= cfg_.max_model_len);
+        if (out.eos_hit || len_hit) {
+            to_finish.push_back({idx, out.eos_hit ? FinishReason::Stop : FinishReason::Length,
+                                 std::move(out.emitted_tokens)});
+        } else if (seq.item.cb && !out.emitted_tokens.empty()) {
+            deferred_emits_.push_back({seq.item.cb, std::move(out.emitted_tokens)});
+        }
+    }
+
+    for (size_t i = to_finish.size(); i > 0; --i) {
+        auto& fi = to_finish[i - 1u];
+        finish_sequence(active, fi.idx, slot_used, fi.reason, "", std::move(fi.tokens));
+    }
+}
+
+void InklingEngine::worker_loop() {
+    const uint32_t max_batch = std::min<uint32_t>(std::max<uint32_t>(1u, cfg_.max_num_seqs), 64u);
+    std::vector<ActiveSequence> active;
+    active.reserve(max_batch);
+    std::vector<bool> slot_used(max_batch, false);
+    size_t next_prefill_rr = 0;
+    uint32_t prefill_streak = 0u;
+
+    while (true) {
+        if (active.empty()) {
+            flush_deferred_emits();
+            std::unique_lock<std::mutex> lk(queue_mu_);
+            queue_cv_.wait(lk, [&] { return stop_requested_.load() || !pending_.empty(); });
+            if (stop_requested_.load() && pending_.empty()) {
+                return;
+            }
+        }
+
+        admit_requests(active, slot_used, max_batch);
+        if (active.empty()) continue;
+
+        if (stop_requested_.load(std::memory_order_acquire)) {
+            flush_deferred_emits();
+            while (!active.empty()) {
+                finish_sequence(active, active.size() - 1u, slot_used, FinishReason::Cancelled, "Engine stopping");
+            }
+            return;
+        }
+
+        // Sweep any cancelled active sequences before GPU work
+        for (size_t i = active.size(); i > 0; --i) {
+            const size_t idx = i - 1u;
+            const auto& cf = active[idx].item.req.cancel_flag;
+            if (cf && cf->load(std::memory_order_acquire)) {
+                finish_sequence(active, idx, slot_used, FinishReason::Cancelled, "");
+            }
+        }
+        if (active.empty()) continue;
+
+        std::vector<size_t> prefill_idxs;
+        std::vector<size_t> decode_idxs;
+        for (size_t i = 0; i < active.size(); ++i) {
+            if (active[i].phase == ActiveSequence::Phase::Prefilling) {
+                prefill_idxs.push_back(i);
+            } else {
+                decode_idxs.push_back(i);
+            }
+        }
+
+        uint32_t queued_cnt = 0u;
+        {
+            std::lock_guard<std::mutex> lk(queue_mu_);
+            queued_cnt = static_cast<uint32_t>(pending_.size());
+        }
+        const bool has_queued = (queued_cnt > 0u);
+        static const uint32_t kSpecSyncLimitDf = []() -> uint32_t {
+            if (const char* s = std::getenv("DYNAMO_BATCH_SPEC_MAX_B")) {
+                return std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 2u, 16u);
+            }
+            return 4u;
+        }();
+        const uint32_t spec_sync_limit = graph_->has_dflash() ? kSpecSyncLimitDf : 4u;
+        const bool allow_batched_dspark = graph_->has_batched_dspark() && ((active.size() + queued_cnt) <= spec_sync_limit);
+
+        // Drain <= prefill_chunk arrival waves before partial-B decodes (keeping chunk_cap = 2048 so
+        // 1035-tok prompts never slice into 512+512+11 or 1013+22 tails!), while still interleaving
+        // active decodes cleanly on genuine long (> prefill_chunk) prefills.
+        if (!prefill_idxs.empty()) {
+            bool has_long_prefill = false;
+            for (size_t pi : prefill_idxs) {
+                if ((active[pi].prompt_len - active[pi].prefill_pos) > cfg_.prefill_chunk) {
+                    has_long_prefill = true;
+                    break;
+                }
+            }
+            const bool defer_decode_for_burst = (!has_long_prefill) && (prefill_streak < 32u);
+            const uint32_t chunk_cap = (decode_idxs.empty() || defer_decode_for_burst)
+                ? std::max<uint32_t>(1u, cfg_.prefill_chunk)
+                : std::max<uint32_t>(1u, cfg_.busy_chunk);
+
+            if (!defer_decode_for_burst) {
+                prefill_streak = 0u;
+                if (decode_idxs.size() >= 2u) {
+                    step_batched_decode(active, decode_idxs, slot_used, /*preserve_dspark=*/allow_batched_dspark);
+                } else if (decode_idxs.size() == 1u) {
+                    flush_deferred_emits();
+                    step_solo_decode(active, decode_idxs[0], slot_used, /*allow_cascade=*/false);
+                }
+            } else {
+                ++prefill_streak;
+            }
+
+            static const bool kNoPackedPrefill = (std::getenv("DYNAMO_NO_PACKED_PREFILL") != nullptr);
+            static const uint32_t kMaxPackedChunkRows = []() -> uint32_t {
+                if (const char* s = std::getenv("DYNAMO_MAX_CHUNK_ROWS")) {
+                    const uint32_t v = static_cast<uint32_t>(std::strtoul(s, nullptr, 10));
+                    if (v >= 16u && v <= 8192u) return v;
+                }
+                return 2080u;
+            }();
+            const uint32_t packed_chunk_cap = (!kNoPackedPrefill && (decode_idxs.empty() || defer_decode_for_burst) &&
+                                               cfg_.prefill_chunk >= 2048u)
+                ? std::max<uint32_t>(chunk_cap, kMaxPackedChunkRows)
+                : chunk_cap;
+            if (kNoPackedPrefill) {
+                uint32_t prefill_budget_used = 0u;
+                while (prefill_budget_used < chunk_cap && !stop_requested_.load(std::memory_order_acquire)) {
+                    admit_requests(active, slot_used, max_batch);
+                    size_t chosen = active.size();
+                    for (size_t offset = 0; offset < active.size(); ++offset) {
+                        const size_t cand = (next_prefill_rr + offset) % active.size();
+                        if (active[cand].phase == ActiveSequence::Phase::Prefilling) {
+                            chosen = cand;
+                            next_prefill_rr = cand + 1u;
+                            break;
+                        }
+                    }
+                    if (chosen >= active.size()) break;
+                    const auto& cf = active[chosen].item.req.cancel_flag;
+                    if (cf && cf->load(std::memory_order_acquire)) {
+                        finish_sequence(active, chosen, slot_used, FinishReason::Cancelled, "");
+                        continue;
+                    }
+                    const uint32_t rem = active[chosen].prompt_len - active[chosen].prefill_pos;
+                    if (prefill_budget_used > 0u && rem <= cfg_.prefill_chunk &&
+                        (prefill_budget_used + rem) > chunk_cap) {
+                        break;
+                    }
+                    const uint32_t want = std::min(rem, chunk_cap - prefill_budget_used);
+                    if (want == 0u) break;
+                    uint32_t q_now = 0u;
+                    { std::lock_guard<std::mutex> lk(queue_mu_); q_now = static_cast<uint32_t>(pending_.size()); }
+                    const bool use_dspark_cfg = graph_->has_drafter() &&
+                                                (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+                    const bool allow_dspark = use_dspark_cfg &&
+                        (graph_->has_batched_dspark() ? ((active.size() + q_now) <= spec_sync_limit)
+                                                      : ((active.size() == 1u) && (q_now == 0u)));
+                    flush_deferred_emits();
+                    step_prefill_seq(active, chosen, slot_used, want, allow_dspark);
+                    prefill_budget_used += want;
+                }
+            } else {
+                admit_requests(active, slot_used, max_batch);
+                for (size_t i = active.size(); i > 0; --i) {
+                    const size_t idx = i - 1u;
+                    if (active[idx].phase == ActiveSequence::Phase::Prefilling) {
+                        const auto& cf = active[idx].item.req.cancel_flag;
+                        if (cf && cf->load(std::memory_order_acquire)) {
+                            finish_sequence(active, idx, slot_used, FinishReason::Cancelled, "");
+                        }
+                    }
+                }
+                uint32_t q_now = 0u;
+                { std::lock_guard<std::mutex> lk(queue_mu_); q_now = static_cast<uint32_t>(pending_.size()); }
+                const bool use_dspark_cfg = graph_->has_drafter() &&
+                                            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+                const bool allow_dspark = use_dspark_cfg &&
+                    (graph_->has_batched_dspark() ? ((active.size() + q_now) <= spec_sync_limit)
+                                                  : ((active.size() == 1u) && (q_now == 0u)));
+                std::vector<size_t>   p_idxs;
+                std::vector<uint32_t> p_wants;
+                std::vector<bool>     p_ds;
+                uint32_t prefill_budget_used = 0u;
+                const size_t n_act = active.size();
+                const size_t rr_start = next_prefill_rr;
+                for (size_t offset = 0; offset < n_act && prefill_budget_used < packed_chunk_cap && p_idxs.size() < 16u; ++offset) {
+                    const size_t cand = (rr_start + offset) % n_act;
+                    if (active[cand].phase != ActiveSequence::Phase::Prefilling) continue;
+                    const uint32_t rem = active[cand].prompt_len - active[cand].prefill_pos;
+                    if (!p_idxs.empty() && rem <= cfg_.prefill_chunk &&
+                        (prefill_budget_used + rem) > packed_chunk_cap) {
+                        next_prefill_rr = cand;
+                        break;
+                    }
+                    const uint32_t want = std::min({rem, packed_chunk_cap - prefill_budget_used, 2048u});
+                    if (want == 0u) break;
+                    p_idxs.push_back(cand);
+                    p_wants.push_back(want);
+                    p_ds.push_back(allow_dspark);
+                    prefill_budget_used += want;
+                    next_prefill_rr = (cand + 1u) % n_act;
+                }
+                flush_deferred_emits();
+                if (p_idxs.size() == 1u) {
+                    step_prefill_seq(active, p_idxs[0], slot_used, p_wants[0], p_ds[0]);
+                } else if (p_idxs.size() >= 2u) {
+                    step_prefill_packed(active, p_idxs, p_wants, slot_used, p_ds);
+                }
+            }
+            continue;
+        }
+
+        prefill_streak = 0u;
+        if (decode_idxs.size() >= 2u && decode_idxs.size() <= 16u) {
+            step_batched_spec_decode(active, decode_idxs, slot_used);
+        } else if (decode_idxs.size() >= 17u) {
+            step_batched_decode(active, decode_idxs, slot_used);
+        } else if (decode_idxs.size() == 1u) {
+            flush_deferred_emits();
+            const bool allow_cascade = (active.size() == 1u) && !has_queued;
+            step_solo_decode(active, decode_idxs[0], slot_used, allow_cascade);
+        }
+    }
+}
+
+} // namespace dynamo

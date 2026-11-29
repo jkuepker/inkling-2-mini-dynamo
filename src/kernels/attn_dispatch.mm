@@ -1,0 +1,3067 @@
+// src/kernels/attn_dispatch.mm
+// Pure Metal 4 dispatcher implementation for Module 3 (Attention, Conv, AttnRes, Loop Controllers, Router).
+// Uses ONLY frozen pure-C++20 MetalDevice / MetalCommandStream interfaces from metal_ctx.hpp.
+
+#include "attn_dispatch.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+namespace dynamo {
+#define ATTN_TRY(expr) do { Status _st = (expr); if (!_st.ok()) return _st; } while (0)
+namespace {
+
+constexpr uint64_t kAlignBytes        = 128;
+constexpr uint64_t kRingSlots         = 64;
+constexpr uint64_t kRingSlotBytes     = 1536ull * 1024ull; // 1.5 MiB x 64 = 96 MiB
+constexpr uint64_t kScratchTotalBytes = kRingSlots * kRingSlotBytes;
+constexpr uint32_t kLoopBlendChunkRows = 128;
+constexpr uint32_t kLoopNaxChunkRows   = 2048;
+constexpr uint32_t kConvRingRows       = kSConvHistory + 16; // 19
+constexpr float    kAttnScale          = 0.08838834764831845f; // 1 / sqrt(128)
+constexpr float    kConvScaleStatic    = 0.4472135955f;        // 1 / sqrt(5)
+constexpr float    kConvScaleDyn       = 1.0f / 3.0f;          // 1 / sqrt(9)
+
+inline uint64_t align_up(uint64_t v, uint64_t a = kAlignBytes) noexcept {
+    return (v + a - 1) & ~(a - 1);
+}
+
+inline uint32_t ceil_div(uint32_t a, uint32_t b) noexcept {
+    return (a + b - 1) / b;
+}
+
+inline uint32_t qk_u32(QuantKind q) noexcept {
+    return static_cast<uint32_t>(q);
+}
+
+inline bool supports_inproj_nax_unified(QuantKind q) noexcept {
+    return q == QuantKind::None || q == QuantKind::P12_Lossless;
+}
+
+inline bool supports_inproj_nax_split(QuantKind q) noexcept {
+    return q == QuantKind::None || q == QuantKind::P12_Lossless ||
+           q == QuantKind::FP8_PerRow || q == QuantKind::NVFP4_G16 ||
+           q == QuantKind::NVFP4_AWQ_GPTQ;
+}
+
+inline bool supports_fast_gemv_quant(uint32_t q) noexcept {
+    return q == 0u || q == 1u || q == 3u || q == 4u || q == 6u;
+}
+
+inline bool supports_aux_gemv_quant(uint32_t q) noexcept {
+    return q == 0u || q == 3u || q == 4u;
+}
+
+} // namespace
+
+void AttnDispatcher::ensure_scratch(uint64_t need_bytes) {
+    if (need_bytes <= scratch_buf_.size || !device_) return;
+    const uint64_t target = std::max(align_up(need_bytes, 16384), scratch_buf_.size * 2u);
+    MetalBuffer next;
+    if (device_->alloc_private(target, 16384, &next).ok()) {
+        if (scratch_buf_.valid()) retired_scratch_.push_back(std::move(scratch_buf_));
+        scratch_buf_ = std::move(next);
+    }
+}
+
+uint64_t AttnDispatcher::alloc_ws_base(MetalCommandStream& s, uint64_t need_bytes, uint32_t slot) {
+    if (need_bytes <= kRingSlotBytes && scratch_buf_.size >= kRingSlots * kRingSlotBytes) {
+        if (scratch_aliased_) {
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            scratch_aliased_ = false;
+            ring_unbarriered_ = 1u;
+        }
+        return uint64_t(slot & 63u) * kRingSlotBytes;
+    }
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+    ensure_scratch(need_bytes);
+    scratch_aliased_ = true;
+    ring_unbarriered_ = 0u;
+    split_kv_unbarriered_ = 0u;
+    return 0ull;
+}
+
+BufferView AttnDispatcher::alloc_split_kv_ring(MetalCommandStream& s, uint64_t need_bytes) {
+    if (need_bytes > split_kv_slot_bytes_ || !split_kv_buf_.valid()) {
+        if (split_kv_buf_.valid() && split_kv_unbarriered_ > 0u) {
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            split_kv_unbarriered_ = 0u;
+        }
+        uint64_t new_slot = std::max<uint64_t>(4ull * 1024ull * 1024ull, split_kv_slot_bytes_ * 2ull);
+        while (new_slot < need_bytes) new_slot *= 2ull;
+        const uint32_t nslots = (new_slot <= 8ull * 1024ull * 1024ull) ? 8u : 4u;
+        MetalBuffer next;
+        if (device_ && device_->alloc_private(uint64_t(nslots) * new_slot, 16384, &next).ok()) {
+            if (split_kv_buf_.valid()) retired_split_kv_.push_back(std::move(split_kv_buf_));
+            split_kv_buf_ = std::move(next);
+            split_kv_slot_bytes_ = new_slot;
+            split_kv_num_slots_ = nslots;
+            split_kv_cursor_ = 0u;
+            split_kv_unbarriered_ = 0u;
+        } else {
+            const uint64_t ws = alloc_ws_base(s, need_bytes, 0u);
+            return scratch_slice(ws, need_bytes);
+        }
+    }
+    if (split_kv_unbarriered_ >= split_kv_num_slots_) {
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+        split_kv_unbarriered_ = 0u;
+    }
+    const uint32_t sk_slot = (split_kv_cursor_++) % split_kv_num_slots_;
+    ++split_kv_unbarriered_;
+    return split_kv_buf_.view(uint64_t(sk_slot) * split_kv_slot_bytes_, need_bytes);
+}
+
+Status AttnDispatcher::init(MetalDevice& device) {
+    device_ = &device;
+    ring_cursor_ = 0;
+    ring_unbarriered_ = 0;
+    scratch_aliased_ = false;
+    split_kv_cursor_ = 0;
+    split_kv_unbarriered_ = 0;
+    split_kv_num_slots_ = 0;
+    split_kv_slot_bytes_ = 0;
+
+    ATTN_TRY(device.alloc_shared(4096, 128, &dummy_buf_));
+    if (dummy_buf_.host_ptr) {
+        std::memset(dummy_buf_.host_ptr, 0, dummy_buf_.size);
+    }
+    ATTN_TRY(device.alloc_shared(256, 128, &ctr_buf_));
+    if (ctr_buf_.host_ptr) {
+        std::memset(ctr_buf_.host_ptr, 0, ctr_buf_.size);
+    }
+    ATTN_TRY(device.alloc_shared(kRingSlots * 4096ull, 128, &attn_ctr_buf_));
+    if (attn_ctr_buf_.host_ptr) {
+        std::memset(attn_ctr_buf_.host_ptr, 0, attn_ctr_buf_.size);
+    }
+    ATTN_TRY(device.alloc_private(kRingSlots * 16ull * 128ull * sizeof(float), 16384, &route_logits_buf_));
+    ATTN_TRY(device.alloc_private(kScratchTotalBytes, 16384, &scratch_buf_));
+
+    // short_conv.metal
+    ATTN_TRY(device.get_pipeline("ink_sconv_static_bf16", &pso_sconv_static_));
+    ATTN_TRY(device.get_pipeline("ink_sconv_dyn_bf16", &pso_sconv_dyn_));
+    ATTN_TRY(device.get_pipeline("ink_sconv_ring_write", &pso_sconv_ring_write_));
+
+    // attnres_blend.metal
+    ATTN_TRY(device.get_pipeline("ink_attnres_mix", &pso_attnres_mix_));
+    ATTN_TRY(device.get_pipeline("ink_visit_prep_norm", &pso_visit_prep_norm_));
+    ATTN_TRY(device.get_pipeline("ink_loop_msg_pre", &pso_loop_msg_pre_));
+    ATTN_TRY(device.get_pipeline("ink_loop_blend_pair", &pso_loop_blend_pair_));
+    ATTN_TRY(device.get_pipeline("ink_loop_blend_down", &pso_loop_blend_down_));
+    ATTN_TRY(device.get_pipeline("ink_loop_blend_gate_norm", &pso_loop_blend_gate_norm_));
+    ATTN_TRY(device.get_pipeline("ink_loop_blend_gf_nax", &pso_loop_blend_gf_nax_));
+    ATTN_TRY(device.get_pipeline("ink_loop_blend_yn", &pso_loop_blend_yn_));
+    ATTN_TRY(device.get_pipeline("ink_loop_prep_down_fused", &pso_loop_prep_down_fused_));
+    ATTN_TRY(device.get_pipeline("ink_loop_prep_all_m1", &pso_loop_prep_all_m1_));
+    ATTN_TRY(device.get_pipeline("ink_loop_attnres_pair", &pso_loop_attnres_pair_));
+    ATTN_TRY(device.get_pipeline("ink_loop_down_par", &pso_loop_down_par_));
+    ATTN_TRY(device.get_pipeline("ink_loop_gf_par", &pso_loop_gf_par_));
+    ATTN_TRY(device.get_pipeline("ink_loop_down_nax", &pso_loop_down_nax_));
+    ATTN_TRY(device.get_pipeline("ink_loop_down_nax_bm16", &pso_loop_down_nax_bm16_));
+    ATTN_TRY(device.get_pipeline("ink_loop_gf_y_nax", &pso_loop_gf_y_nax_));
+    ATTN_TRY(device.get_pipeline("ink_loop_gf_y_nax_bm16", &pso_loop_gf_y_nax_bm16_));
+    ATTN_TRY(device.get_pipeline("ink_loop_norm_y", &pso_loop_norm_y_));
+    ATTN_TRY(device.get_pipeline("ink_visit_prep_inproj_fused", &pso_visit_prep_inproj_fused_));
+    ATTN_TRY(device.get_pipeline("ink_visit_prep_inproj_split_fused", &pso_visit_prep_inproj_split_fused_));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_bf16_m1",        &pso_visit_inproj_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_p12_m1",         &pso_visit_inproj_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_fp8_m1",         &pso_visit_inproj_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_nvfp4_m1",       &pso_visit_inproj_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_split_bf16_m1",  &pso_visit_inproj_split_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_split_p12_m1",   &pso_visit_inproj_split_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_split_fp8_m1",   &pso_visit_inproj_split_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_visit_inproj_split_nvfp4_m1", &pso_visit_inproj_split_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_simt", &pso_in_proj_simt_));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_simt", &pso_in_proj_split_simt_));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_bf16_m1",  &pso_in_proj_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_p12_m1",   &pso_in_proj_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_fp8_m1",   &pso_in_proj_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_nvfp4_m1", &pso_in_proj_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_bf16_m4",  &pso_in_proj_m4_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_p12_m4",   &pso_in_proj_m4_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_fp8_m4",   &pso_in_proj_m4_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_nvfp4_m4", &pso_in_proj_m4_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_bf16_m8",  &pso_in_proj_m8_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_p12_m8",   &pso_in_proj_m8_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_fp8_m8",   &pso_in_proj_m8_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_nvfp4_m8", &pso_in_proj_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_bf16_m1",  &pso_in_proj_split_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_p12_m1",   &pso_in_proj_split_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_fp8_m1",   &pso_in_proj_split_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_nvfp4_m1", &pso_in_proj_split_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_bf16_m4",  &pso_in_proj_split_m4_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_p12_m4",   &pso_in_proj_split_m4_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_fp8_m4",   &pso_in_proj_split_m4_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_nvfp4_m4", &pso_in_proj_split_m4_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_bf16_m8",  &pso_in_proj_split_m8_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_p12_m8",   &pso_in_proj_split_m8_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_fp8_m8",   &pso_in_proj_split_m8_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_nvfp4_m8", &pso_in_proj_split_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_cast_bf16_to_half_guarded", &pso_cast_bf16_to_half_guarded_));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_nax", &pso_in_proj_nax_));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_nax_bm16", &pso_in_proj_nax_bm16_));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_nax", &pso_in_proj_split_nax_));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_nax_half", &pso_in_proj_split_nax_half_));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_nax_half_bm16", &pso_in_proj_split_nax_half_bm16_));
+    ATTN_TRY(device.get_pipeline("ink_conv_next_mix_fused", &pso_conv_next_mix_fused_));
+
+    // router_norm.metal
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_route_fused", &pso_wo_postnorm_route_fused_));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_bf16_m1",  &pso_wo_postnorm_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_p12_m1",   &pso_wo_postnorm_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_fp8_m1",   &pso_wo_postnorm_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_nvfp4_m1", &pso_wo_postnorm_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_m1_gated", &pso_wo_postnorm_m1_gated_));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_bf16_m4",  &pso_wo_postnorm_m4_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_p12_m4",   &pso_wo_postnorm_m4_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_fp8_m4",   &pso_wo_postnorm_m4_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_nvfp4_m4", &pso_wo_postnorm_m4_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_bf16_m8",  &pso_wo_postnorm_m8_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_p12_m8",   &pso_wo_postnorm_m8_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_fp8_m8",   &pso_wo_postnorm_m8_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_nvfp4_m8", &pso_wo_postnorm_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_bf16_m1",  &pso_wo_route_base_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_p12_m1",   &pso_wo_route_base_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_fp8_m1",   &pso_wo_route_base_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_nvfp4_m1", &pso_wo_route_base_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_bf16_m4",  &pso_wo_route_base_m4_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_p12_m4",   &pso_wo_route_base_m4_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_fp8_m4",   &pso_wo_route_base_m4_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_nvfp4_m4", &pso_wo_route_base_m4_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_bf16_m8",  &pso_wo_route_base_m8_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_p12_m8",   &pso_wo_route_base_m8_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_fp8_m8",   &pso_wo_route_base_m8_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_route_base_nvfp4_m8", &pso_wo_route_base_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_bf16_m1",   &pso_wo_loop_down_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_p12_m1",    &pso_wo_loop_down_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_fp8_m1",    &pso_wo_loop_down_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_nvfp4_m1",  &pso_wo_loop_down_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_bf16_m4",   &pso_wo_loop_down_m4_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_p12_m4",    &pso_wo_loop_down_m4_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_fp8_m4",    &pso_wo_loop_down_m4_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_nvfp4_m4",  &pso_wo_loop_down_m4_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_bf16_m8",   &pso_wo_loop_down_m8_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_p12_m8",    &pso_wo_loop_down_m8_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_fp8_m8",    &pso_wo_loop_down_m8_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_down_nvfp4_m8",  &pso_wo_loop_down_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_all_bf16_m1",    &pso_wo_loop_all_m1_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_all_p12_m1",     &pso_wo_loop_all_m1_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_all_fp8_m1",     &pso_wo_loop_all_m1_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_loop_all_nvfp4_m1",   &pso_wo_loop_all_m1_[3]));
+    ATTN_TRY(device.get_pipeline("ink_loop_gf_norm_route",     &pso_loop_gf_norm_route_));
+    ATTN_TRY(device.get_pipeline("ink_mlp_norm_route_m1", &pso_mlp_norm_route_m1_));
+    ATTN_TRY(device.get_pipeline("ink_norm_route_from_y_m1", &pso_norm_route_from_y_m1_));
+    ATTN_TRY(device.get_pipeline("ink_norm_route_from_h_m1", &pso_norm_route_from_h_m1_));
+    ATTN_TRY(device.get_pipeline("ink_mlp_loop_norm_route_m1", &pso_mlp_loop_norm_route_m1_));
+    ATTN_TRY(device.get_pipeline("ink_mlp_attnres_norm_par", &pso_mlp_attnres_norm_par_));
+    ATTN_TRY(device.get_pipeline("ink_wo_sconv", &pso_wo_sconv_));
+    ATTN_TRY(device.get_pipeline("ink_wo_cast_half_guarded", &pso_wo_cast_half_guarded_));
+    ATTN_TRY(device.get_pipeline("ink_wo_nax_half_bm64", &pso_wo_nax_half_bm64_));
+    ATTN_TRY(device.get_pipeline("ink_wo_nax_half_bm16", &pso_wo_nax_half_bm16_));
+    ATTN_TRY(device.get_pipeline("ink_mix_route_part", &pso_mix_route_part_));
+    ATTN_TRY(device.get_pipeline("ink_route_f32", &pso_route_f32_));
+    ATTN_TRY(device.get_pipeline("ink_route_union_from_ids", &pso_route_union_from_ids_));
+    ATTN_TRY(device.get_pipeline("ink_route_nax_logits", &pso_route_nax_logits_));
+    ATTN_TRY(device.get_pipeline("ink_route_nax_logits_bm16", &pso_route_nax_logits_bm16_));
+    ATTN_TRY(device.get_pipeline("ink_route_topk_from_logits", &pso_route_topk_from_logits_));
+    ATTN_TRY(device.get_pipeline("ink_route_par", &pso_route_par_));
+
+    // attn_decode.metal
+    ATTN_TRY(device.get_pipeline("ink_decode_prologue", &pso_decode_prologue_));
+    ATTN_TRY(device.get_pipeline("ink_attn_exact_s1", &pso_decode_exact_s1_));
+    ATTN_TRY(device.get_pipeline("ink_attn_exact_comb", &pso_decode_exact_comb_));
+    ATTN_TRY(device.get_pipeline("ink_attn_gqa_splitk", &pso_decode_gqa_splitk_));
+    ATTN_TRY(device.get_pipeline("ink_attn_gqa_nax", &pso_decode_gqa_nax_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_r1_fused", &pso_decode_r1_fused_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked", &pso_decode_chunked_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_tree", &pso_decode_chunked_tree_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_4x32", &pso_decode_chunked_4x32_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_m1_h24", &pso_decode_m1_h24_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_m1_4x32", &pso_decode_m1_4x32_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_quant", &pso_decode_chunked_quant_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_quant_tree", &pso_decode_chunked_quant_tree_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_m1_quant", &pso_decode_m1_quant_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr", &pso_decode_mr_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr_tree", &pso_decode_mr_tree_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr8", &pso_decode_mr8_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr8_tree", &pso_decode_mr8_tree_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_quant", &pso_decode_mr4_quant_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_quant_tree", &pso_decode_mr4_quant_tree_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr8_quant", &pso_decode_mr8_quant_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr8_quant_tree", &pso_decode_mr8_quant_tree_));
+    ATTN_TRY(device.get_pipeline("ink_tree_commit_compact", &pso_tree_commit_compact_));
+
+    // attn_prefill_nax.metal
+    ATTN_TRY(device.get_pipeline("ink_prefill_prologue", &pso_prefill_prologue_));
+    ATTN_TRY(device.get_pipeline("ink_prefill_kv_stage", &pso_prefill_kv_stage_));
+    ATTN_TRY(device.get_pipeline("ink_prefill_kv_write", &pso_prefill_kv_write_));
+    ATTN_TRY(device.get_pipeline("ink_attn_prefill_nax_s6", &pso_prefill_nax_s6_));
+    ATTN_TRY(device.get_pipeline("ink_attn_prefill_nax_s12", &pso_prefill_nax_s12_));
+    ATTN_TRY(device.get_pipeline("ink_prefill_splitk_comb", &pso_prefill_splitk_comb_));
+    ATTN_TRY(device.get_pipeline("ink_prefill_int8_prep_k", &pso_prefill_int8_prep_k_));
+    ATTN_TRY(device.get_pipeline("ink_prefill_int8_prep_q", &pso_prefill_int8_prep_q_));
+    ATTN_TRY(device.get_pipeline("ink_attn_prefill_int8_nax", &pso_prefill_int8_nax_));
+
+    return Status::Ok();
+}
+
+void AttnDispatcher::set_tree_topology(const int8_t parent[16],
+                                       const uint32_t pos_lane[16],
+                                       const uint32_t ancestor_mask[16],
+                                       uint32_t R) {
+    clear_tree_topology();
+    if (!parent || !pos_lane || !ancestor_mask || R < 2u || R > 16u) {
+        return;
+    }
+    bool non_linear = false;
+    for (uint32_t r = 0; r < R; ++r) {
+        const int8_t pr = (parent[r] < 0) ? int8_t(-1) : parent[r];
+        const uint32_t pb = static_cast<uint32_t>(static_cast<uint8_t>(pr));
+        tree_parent_pk_[r >> 2u] |= (pb << ((r & 3u) * 8u));
+        tree_pos_lane_[r] = pos_lane[r];
+        tree_anc_mask_[r] = ancestor_mask[r] | (1u << r);
+        const int8_t lin_pr = (r == 0u) ? int8_t(-1) : static_cast<int8_t>(r - 1u);
+        const uint32_t lin_pos = pos_lane[0] + r;
+        const uint32_t lin_mask = (1u << (r + 1u)) - 1u;
+        if (pr != lin_pr || tree_pos_lane_[r] != lin_pos || tree_anc_mask_[r] != lin_mask) {
+            non_linear = true;
+        }
+    }
+    tree_R_ = R;
+    tree_active_ = non_linear;
+}
+
+void AttnDispatcher::clear_tree_topology() {
+    tree_active_ = false;
+    tree_R_ = 0u;
+    for (uint32_t i = 0; i < 4u; ++i) tree_parent_pk_[i] = 0u;
+    for (uint32_t i = 0; i < 16u; ++i) {
+        tree_pos_lane_[i] = 0u;
+        tree_anc_mask_[i] = 0u;
+    }
+}
+
+void AttnDispatcher::encode_tree_commit_compact(MetalCommandStream& s, const TreeCommitCompactDispatch& p) {
+    if (!p.visits || p.num_visits == 0u || p.win_len == 0u) return;
+    const uint32_t L = std::min(p.win_len, 16u);
+    uint32_t i0 = L;
+    for (uint32_t i = 0; i < L; ++i) {
+        if (p.win_lanes[i] != i) {
+            i0 = i;
+            break;
+        }
+    }
+    // Contiguous trunk win [0, 1, ..., L-1]: KV, scales, hot-64, and all 4 conv rings already hold lanes 0..L-1 in-place!
+    if (i0 >= L) return;
+
+    for (uint32_t v0 = 0; v0 < p.num_visits; v0 += attn_abi::kMaxTreeCompactBatch) {
+        const uint32_t nb = std::min(attn_abi::kMaxTreeCompactBatch, p.num_visits - v0);
+        attn_abi::TreeCompactParams cp{};
+        cp.num_visits  = nb;
+        cp.pos0        = p.pos0;
+        cp.ring_cap    = p.ring_capacity ? p.ring_capacity : (kSlidingWindow + kRingMargin);
+        cp.page_tokens = p.page_tokens ? p.page_tokens : kDefaultGlobalPageTokens;
+        cp.kv_dtype    = static_cast<uint32_t>(p.kv_dtype);
+        cp.i0          = i0;
+        cp.win_len     = L;
+        for (uint32_t i = 0; i < L; ++i) cp.win_lanes[i] = p.win_lanes[i];
+
+        const uint64_t kv_row_b  = uint64_t(kNumKVHeads * kHeadDim) * sizeof(uint16_t);
+        const uint64_t hid_row_b = uint64_t(kHiddenSize) * sizeof(uint16_t);
+        for (uint32_t bi = 0; bi < nb; ++bi) {
+            const TreeCompactVisit& src = p.visits[v0 + bi];
+            attn_abi::TreeCompactVisitGpu& dst = cp.visits[bi];
+            dst.kv_cache_k     = src.kv_cache_k.valid()     ? src.kv_cache_k.gpu_addr     : 0ull;
+            dst.kv_cache_v     = src.kv_cache_v.valid()     ? src.kv_cache_v.gpu_addr     : 0ull;
+            dst.kv_scales_k    = src.kv_scales_k.valid()    ? src.kv_scales_k.gpu_addr    : 0ull;
+            dst.kv_scales_v    = src.kv_scales_v.valid()    ? src.kv_scales_v.gpu_addr    : 0ull;
+            dst.kv_hot_bf16    = src.kv_hot_bf16.valid()    ? src.kv_hot_bf16.gpu_addr    : 0ull;
+            dst.page_table     = src.page_table.valid()     ? src.page_table.gpu_addr     : 0ull;
+            dst.conv_ring_k    = src.conv_ring_k.valid()    ? src.conv_ring_k.gpu_addr    : 0ull;
+            dst.conv_ring_v    = src.conv_ring_v.valid()    ? src.conv_ring_v.gpu_addr    : 0ull;
+            dst.conv_ring_attn = src.conv_ring_attn.valid() ? src.conv_ring_attn.gpu_addr : 0ull;
+            dst.conv_ring_mlp  = src.conv_ring_mlp.valid()  ? src.conv_ring_mlp.gpu_addr  : 0ull;
+
+            dst.conv_rr_kv   = (src.conv_ring_k.size >= 3ull * kv_row_b)
+                                 ? uint32_t(src.conv_ring_k.size / kv_row_b) : kConvRingRows;
+            dst.conv_rr_attn = (src.conv_ring_attn.size >= 3ull * hid_row_b)
+                                 ? uint32_t(src.conv_ring_attn.size / hid_row_b) : kConvRingRows;
+            dst.conv_rr_mlp  = (src.conv_ring_mlp.size >= 3ull * hid_row_b)
+                                 ? uint32_t(src.conv_ring_mlp.size / hid_row_b) : kConvRingRows;
+
+            const bool has_kv = src.kv_cache_k.valid() && src.kv_cache_v.valid() &&
+                                (!src.is_full_visit || src.page_table.valid());
+            dst.flags = (src.is_full_visit ? 1u : 0u) |
+                        (src.kv_hot_bf16.valid() ? 2u : 0u) |
+                        (has_kv ? 4u : 0u) |
+                        (src.conv_ring_k.valid() ? 8u : 0u) |
+                        (src.conv_ring_v.valid() ? 16u : 0u) |
+                        (src.conv_ring_attn.valid() ? 32u : 0u) |
+                        (src.conv_ring_mlp.valid() ? 64u : 0u);
+        }
+        s.dispatch_threadgroups(pso_tree_commit_compact_, 12u, nb, 1u,
+                                256u, 1u, 1u, nullptr, 0u, &cp, sizeof(cp));
+        if (v0 + nb < p.num_visits) {
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+    }
+}
+
+uint64_t AttnDispatcher::loop_par_need(uint32_t S, uint32_t R) {
+    const uint32_t D = kHiddenSize;
+    const uint32_t ntx = ceil_div(D, 32u); // 72 coalesced 256-thread TGs per stream (100% 32-warp occupancy!)
+    return align_up(uint64_t(S) * R * (2u * D) * sizeof(uint16_t)) +   // pair
+           align_up(uint64_t(S) * R * 64u * sizeof(uint16_t)) +         // h
+           align_up(uint64_t(S) * R * D * sizeof(float)) +              // y
+           align_up(uint64_t(S) * R * ntx * sizeof(float));             // ss partials
+}
+
+uint64_t AttnDispatcher::loop_nax_need(uint32_t S, uint32_t T) {
+    const uint32_t D = kHiddenSize;
+    const uint32_t bt = std::min<uint32_t>(T, kLoopNaxChunkRows);
+    return align_up(uint64_t(S) * bt * (2u * D) * sizeof(uint16_t)) +  // pair
+           align_up(uint64_t(S) * bt * 64u * sizeof(uint16_t)) +        // h
+           align_up(uint64_t(S) * bt * D * sizeof(float));              // y
+}
+
+bool AttnDispatcher::loop_par_ok(uint32_t S, uint32_t R, const QuantWeightView* down, const QuantWeightView* gain,
+                                 const QuantWeightView* forget) const {
+    static const bool kLegacy = (std::getenv("DYNAMO_LOOP_LEGACY") != nullptr);
+    if (kLegacy || R == 0u || R > 16u || S == 0u || S > 3u) return false;
+    for (uint32_t st = 0; st < S; ++st) {
+        if (down[st].quant_kind != down[0].quant_kind || gain[st].quant_kind != gain[0].quant_kind ||
+            forget[st].quant_kind != forget[0].quant_kind) return false;
+    }
+    auto ctrl_ok = [](QuantKind q) {
+        return q == QuantKind::None || q == QuantKind::P12_Lossless || q == QuantKind::FP8_PerRow;
+    };
+    return ctrl_ok(down[0].quant_kind) && ctrl_ok(gain[0].quant_kind) && ctrl_ok(forget[0].quant_kind);
+}
+
+bool AttnDispatcher::loop_nax_ok(uint32_t S, uint32_t T, bool exact_rows, const QuantWeightView* down,
+                                 const QuantWeightView* gain, const QuantWeightView* forget) const {
+    static const bool kLegacy = (std::getenv("DYNAMO_LOOP_LEGACY") != nullptr);
+    if (kLegacy || exact_rows || T < 8u || S == 0u || S > 3u) return false;
+    for (uint32_t st = 0; st < S; ++st) {
+        if (down[st].quant_kind != down[0].quant_kind || gain[st].quant_kind != gain[0].quant_kind ||
+            forget[st].quant_kind != forget[0].quant_kind) return false;
+    }
+    auto ctrl_ok = [](QuantKind q) {
+        return q == QuantKind::None || q == QuantKind::P12_Lossless || q == QuantKind::FP8_PerRow;
+    };
+    return ctrl_ok(down[0].quant_kind) && ctrl_ok(gain[0].quant_kind) && ctrl_ok(forget[0].quant_kind);
+}
+
+void AttnDispatcher::encode_loop_gf_only(MetalCommandStream& s, uint64_t& off, uint32_t slot, uint32_t S, uint32_t Sd, uint32_t R,
+                                         const BufferView& dest_f32, const BufferView& msgs, const BufferView& h_buf,
+                                         const QuantWeightView* gain, const QuantWeightView* forget,
+                                         const BufferView* norm_w, const BufferView* out_x,
+                                         bool skip_norm_tail,
+                                         BufferView* out_y_view,
+                                         BufferView* out_ss_view) {
+    const uint32_t D = kHiddenSize;
+    const uint32_t n_ss = ceil_div(D, 32u); // 72 partial sums per stream
+    const uint32_t ntx  = n_ss;
+    const uint64_t y_bytes  = align_up(uint64_t(S) * R * D * sizeof(float));
+    const uint64_t ss_bytes = align_up(uint64_t(S) * R * n_ss * sizeof(float));
+    BufferView y_buf  = scratch_slice(off, y_bytes);  off += y_bytes;
+    BufferView ss_buf = scratch_slice(off, ss_bytes); off += ss_bytes;
+    if (out_y_view)  *out_y_view  = y_buf;
+    if (out_ss_view) *out_ss_view = ss_buf;
+
+    attn_abi::AttnResParams lp{};
+    lp.T            = R;
+    lp.D            = D;
+    lp.S            = S;
+    lp.Sd           = Sd;
+    lp.G            = 64u;
+    lp.flags        = skip_norm_tail ? 32u : 0u;
+    lp.q_gain       = qk_u32(gain[0].quant_kind);
+    lp.q_forget     = qk_u32(forget[0].quant_kind);
+    lp.n_rows_chunk = R;
+    lp.eps          = kRmsNormEps;
+    lp.src_eps      = kSrcEps;
+
+    auto qg = [&](uint32_t st) -> const QuantWeightView& { return gain[std::min(st, S - 1u)]; };
+    auto qf = [&](uint32_t st) -> const QuantWeightView& { return forget[std::min(st, S - 1u)]; };
+    auto nw = [&](uint32_t st) -> BufferView { return safe_view(norm_w[std::min(st, S - 1u)]); };
+    auto ox = [&](uint32_t st) -> BufferView { return safe_view(out_x[std::min(st, S - 1u)]); };
+    const BufferView gb[24] = {
+        dest_f32, safe_view(msgs), h_buf,
+        safe_view(qg(0).data), safe_view(qg(0).scales), safe_view(qf(0).data), safe_view(qf(0).scales),
+        safe_view(qg(1).data), safe_view(qg(1).scales), safe_view(qf(1).data), safe_view(qf(1).scales),
+        safe_view(qg(2).data), safe_view(qg(2).scales), safe_view(qf(2).data), safe_view(qf(2).scales),
+        nw(0), nw(1), nw(2),
+        ox(0), ox(1), ox(2),
+        y_buf, ss_buf,
+        ctr_slot_view(slot, 1536, 64),
+    };
+    s.dispatch_threadgroups(pso_loop_gf_par_, ntx, S, 1, 256, 1, 1, gb, 24, &lp, sizeof(lp));
+}
+
+// Decode LoopBlend for all S streams in 3 parallel launches: pair -> down (48 TGs across all cores)
+// -> coalesced gain/forget + blend + per-stream parallel RMSNorm.
+void AttnDispatcher::encode_loop_blend_par(MetalCommandStream& s, uint64_t& off, uint32_t slot, uint32_t S, uint32_t Sd, uint32_t R,
+                                           const BufferView& dest_f32, const BufferView& msgs,
+                                           const QuantWeightView* down, const QuantWeightView* gain,
+                                           const QuantWeightView* forget, const BufferView* norm_w,
+                                           const BufferView* out_x) {
+    const uint32_t D = kHiddenSize;
+    const uint32_t G = 64u;
+    const uint64_t pair_bytes = align_up(uint64_t(S) * R * (2u * D) * sizeof(uint16_t));
+    const uint64_t h_bytes    = align_up(uint64_t(S) * R * G * sizeof(uint16_t));
+    BufferView pair_buf = scratch_slice(off, pair_bytes); off += pair_bytes;
+    BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+
+    attn_abi::AttnResParams lp{};
+    lp.T            = R;
+    lp.D            = D;
+    lp.S            = S;
+    lp.Sd           = Sd;
+    lp.G            = G;
+    lp.q_down       = qk_u32(down[0].quant_kind);
+    lp.q_gain       = qk_u32(gain[0].quant_kind);
+    lp.q_forget     = qk_u32(forget[0].quant_kind);
+    lp.row_offset   = 0u;
+    lp.n_rows_chunk = R;
+    lp.stream_idx   = 0u;
+    lp.eps          = kRmsNormEps;
+    lp.src_eps      = kSrcEps;
+
+    const BufferView pb[3] = { dest_f32, safe_view(msgs), pair_buf };
+    s.dispatch_threadgroups(pso_loop_blend_pair_, R, S, 1, 256, 1, 1, pb, 3, &lp, sizeof(lp));
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    auto qd = [&](uint32_t st) -> const QuantWeightView& { return down[std::min(st, S - 1u)]; };
+    const BufferView db[8] = {
+        pair_buf,
+        safe_view(qd(0).data), safe_view(qd(0).scales),
+        safe_view(qd(1).data), safe_view(qd(1).scales),
+        safe_view(qd(2).data), safe_view(qd(2).scales),
+        h_buf,
+    };
+    s.dispatch_threadgroups(pso_loop_down_par_, 16u, S, 1, 64, 1, 1, db, 8, &lp, sizeof(lp));
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    encode_loop_gf_only(s, off, slot, S, Sd, R, dest_f32, msgs, h_buf, gain, forget, norm_w, out_x);
+}
+
+// Prefill NAX LoopBlend for T > 16 across all S streams (kChunk = 2048, optional fused `pair`!).
+void AttnDispatcher::encode_loop_blend_nax(MetalCommandStream& s, uint64_t& off, uint32_t S, uint32_t Sd, uint32_t T,
+                                           const BufferView& dest_f32, const BufferView& msgs,
+                                           const QuantWeightView* down, const QuantWeightView* gain,
+                                           const QuantWeightView* forget, const BufferView* norm_w,
+                                           const BufferView* out_x,
+                                           bool pair_already_built, const BufferView& pre_pair_buf) {
+    const uint32_t D = kHiddenSize;
+    const uint32_t G = 64u;
+    const uint32_t max_bt = std::min<uint32_t>(T, kLoopNaxChunkRows);
+    const uint64_t pair_bytes = align_up(uint64_t(S) * max_bt * (2u * D) * sizeof(uint16_t));
+    const uint64_t h_bytes    = align_up(uint64_t(S) * max_bt * G * sizeof(uint16_t));
+    const uint64_t y_bytes    = align_up(uint64_t(S) * max_bt * D * sizeof(float));
+    BufferView pair_buf = pair_already_built ? pre_pair_buf : scratch_slice(off, pair_bytes);
+    if (!pair_already_built) off += pair_bytes;
+    BufferView h_buf    = scratch_slice(off, h_bytes); off += h_bytes;
+    BufferView y_buf    = scratch_slice(off, y_bytes); off += y_bytes;
+
+    auto qd = [&](uint32_t st) -> const QuantWeightView& { return down[std::min(st, S - 1u)]; };
+    auto qg = [&](uint32_t st) -> const QuantWeightView& { return gain[std::min(st, S - 1u)]; };
+    auto qf = [&](uint32_t st) -> const QuantWeightView& { return forget[std::min(st, S - 1u)]; };
+    auto nw = [&](uint32_t st) -> BufferView { return safe_view(norm_w[std::min(st, S - 1u)]); };
+    auto ox = [&](uint32_t st) -> BufferView { return safe_view(out_x[std::min(st, S - 1u)]); };
+
+    for (uint32_t r0 = 0; r0 < T; r0 += kLoopNaxChunkRows) {
+        if (r0 > 0) s.stage_barrier(StageBarrier::DispatchToDispatch);
+        const uint32_t bt = std::min<uint32_t>(kLoopNaxChunkRows, T - r0);
+        attn_abi::AttnResParams lp{};
+        lp.T            = bt;
+        lp.D            = D;
+        lp.S            = S;
+        lp.Sd           = Sd;
+        lp.G            = G;
+        lp.q_down       = qk_u32(down[0].quant_kind);
+        lp.q_gain       = qk_u32(gain[0].quant_kind);
+        lp.q_forget     = qk_u32(forget[0].quant_kind);
+        lp.row_offset   = r0;
+        lp.n_rows_chunk = T;
+        lp.stream_idx   = 0u;
+        lp.eps          = kRmsNormEps;
+        lp.src_eps      = kSrcEps;
+
+        if (!pair_already_built) {
+            const BufferView pb[3] = { dest_f32, safe_view(msgs), pair_buf };
+            s.dispatch_threadgroups(pso_loop_blend_pair_, bt, S, 1, 256, 1, 1, pb, 3, &lp, sizeof(lp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+
+        const BufferView db[8] = {
+            pair_buf,
+            safe_view(qd(0).data), safe_view(qd(0).scales),
+            safe_view(qd(1).data), safe_view(qd(1).scales),
+            safe_view(qd(2).data), safe_view(qd(2).scales),
+            h_buf,
+        };
+        const bool use_bm16 = (bt < 32u);
+        s.dispatch_threadgroups(use_bm16 ? pso_loop_down_nax_bm16_ : pso_loop_down_nax_,
+                                1, ceil_div(bt, use_bm16 ? 16u : 64u), S, 128, 1, 1, db, 8, &lp, sizeof(lp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView gb[16] = {
+            dest_f32, safe_view(msgs), h_buf,
+            safe_view(qg(0).data), safe_view(qg(0).scales), safe_view(qf(0).data), safe_view(qf(0).scales),
+            safe_view(qg(1).data), safe_view(qg(1).scales), safe_view(qf(1).data), safe_view(qf(1).scales),
+            safe_view(qg(2).data), safe_view(qg(2).scales), safe_view(qf(2).data), safe_view(qf(2).scales),
+            y_buf,
+        };
+        s.dispatch_threadgroups(use_bm16 ? pso_loop_gf_y_nax_bm16_ : pso_loop_gf_y_nax_,
+                                ceil_div(D, 64u), ceil_div(bt, use_bm16 ? 16u : 64u), S,
+                                128, 1, 1, gb, 16, &lp, sizeof(lp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView nb[7] = { y_buf, nw(0), nw(1), nw(2), ox(0), ox(1), ox(2) };
+        s.dispatch_threadgroups(pso_loop_norm_y_, bt, S, 1, 256, 1, 1, nb, 7, &lp, sizeof(lp));
+    }
+}
+
+void AttnDispatcher::encode_visit_prep_inproj(MetalCommandStream& s, const VisitPrepInProjDispatch& p) {
+    const uint32_t R = p.in_proj.num_rows;
+    const uint32_t D = kHiddenSize; // 2304
+    if (R == 0) return;
+
+    const uint32_t slot = next_ring_slot(s);
+    const bool is_full = p.in_proj.is_full_layer;
+    const uint32_t S = (is_full || p.looped_pass) ? 3u : 1u;
+    const uint32_t Q = is_full ? 3u : 1u;
+    const bool split = p.in_proj.split_sensitive;
+
+    const QuantWeightView& w_m = split ? p.in_proj.w_main : p.in_proj.w_unified;
+    const uint32_t q_main = qk_u32(w_m.quant_kind);
+    const uint32_t q_r    = split ? qk_u32(p.in_proj.w_r.quant_kind) : q_main;
+    const uint32_t q_sink = split ? qk_u32(p.in_proj.w_sink.quant_kind) : q_main;
+    const uint32_t q_taps = (split && is_full) ? qk_u32(p.in_proj.w_kv_taps.quant_kind) : q_main;
+
+    attn_abi::VisitInProjParams vp{};
+    vp.T          = R;
+    vp.D          = D;
+    vp.N_blocks   = p.num_blocks;
+    vp.S          = S;
+    vp.n_q        = kNumQHeads * kHeadDim;       // 3072
+    vp.n_r        = kNumQHeads * kDRel;          // 384
+    vp.n_gate     = kNumQHeads * kHeadDim;       // 3072
+    vp.n_sink     = kNumQHeads;                  // 24
+    vp.n_k        = kNumKVHeads * kHeadDim;      // 1024
+    vp.n_v        = kNumKVHeads * kHeadDim;      // 1024
+    vp.n_kt       = is_full ? (kNumKVHeads * kSConvKernel) : 0u; // 32
+    vp.n_vt       = is_full ? (kNumKVHeads * kSConvKernel) : 0u; // 32
+    vp.quant_main = q_main;
+    vp.quant_r    = q_r;
+    vp.quant_sink = q_sink;
+    vp.quant_taps = q_taps;
+    vp.g_main     = w_m.group_size ? w_m.group_size : 16u;
+    vp.g_r        = p.in_proj.w_r.group_size ? p.in_proj.w_r.group_size : 16u;
+    vp.g_sink     = p.in_proj.w_sink.group_size ? p.in_proj.w_sink.group_size : 16u;
+    vp.g_taps     = p.in_proj.w_kv_taps.group_size ? p.in_proj.w_kv_taps.group_size : 16u;
+    vp.gtot       = vp.g_main;
+    vp.outer_denom = w_m.outer_denom;
+    vp.eps        = kRmsNormEps;
+    vp.src_eps    = kSrcEps;
+
+    const uint32_t n_main_all = vp.n_q + vp.n_gate + vp.n_k + vp.n_v;
+    const uint32_t n_uni_all  = n_main_all + vp.n_r + vp.n_sink + vp.n_kt + vp.n_vt;
+    const bool amax_per_row = w_m.amax.valid() &&
+                              (w_m.amax.size >= uint64_t(split ? n_main_all : n_uni_all) * sizeof(float));
+    const bool amax_4seg = (!amax_per_row) && split && p.in_proj.w_main.amax.valid() &&
+                           (p.in_proj.w_main.amax.size >= 4u * sizeof(float));
+    vp.flags = (p.is_layer0 ? 1u : 0u) |
+               (p.export_tap ? 2u : 0u) |
+               (is_full ? 4u : 0u) |
+               (split ? 8u : 0u) |
+               (p.in_proj.x_q.valid() ? 16u : 0u) |
+               (p.compute_group_sums ? 32u : 0u) |
+               (amax_4seg ? 64u : 0u) |
+               (amax_per_row ? 128u : 0u);
+
+    const uint32_t q_slot = (q_main == 0u) ? 0u : ((q_main == 3u) ? 1u : ((q_main == 4u) ? 2u : 3u));
+    const bool fast_unified_ok = supports_fast_gemv_quant(q_main);
+    const bool fast_split_ok   = supports_fast_gemv_quant(q_main) &&
+                                 supports_aux_gemv_quant(q_r) &&
+                                 supports_aux_gemv_quant(q_sink) &&
+                                 (!is_full || supports_aux_gemv_quant(q_taps));
+
+    // 1-Launch Base `VisitPrep + InProj` (`R == 1`, `!looped_pass`): 256 threads (8 warps/TG, 24 warps/core), 16/32 rows/TG!
+    static const bool kVisitBase2L = (std::getenv("DYNAMO_VISIT_INPROJ_2L") != nullptr);
+    const bool split_aligned_m1 = !split || (((vp.n_q | vp.n_gate | vp.n_k) & ((q_main == 1u || q_main == 6u) ? 31u : 15u)) == 0u);
+    if (!kVisitBase2L && R == 1u && !p.looped_pass && split_aligned_m1 && (!split ? fast_unified_ok : fast_split_ok)) {
+        if (!split) {
+            const bool is_nv = (q_main == 1u || q_main == 6u);
+            const uint32_t rows_tg = is_nv ? 32u : 16u;
+            const uint32_t b_k     = vp.n_q + vp.n_r + vp.n_gate + vp.n_sink;
+            const uint32_t n_tiles = ceil_div(b_k, rows_tg) + ceil_div(vp.n_k, rows_tg) + ceil_div(vp.n_v, rows_tg) +
+                                     ceil_div(vp.n_kt, rows_tg) + ceil_div(vp.n_vt, rows_tg);
+            const BufferView bufs[21] = {
+                safe_view(p.blocks),
+                safe_view(p.partial),
+                safe_view(p.attn_q),
+                safe_view(p.norm_w[0]),
+                safe_view(p.norm_w[1]),
+                safe_view(p.norm_w[2]),
+                safe_view(p.in_proj.w_unified.data),
+                safe_view(p.in_proj.w_unified.scales),
+                safe_view(p.in_proj.w_unified.amax),
+                safe_view(p.in_proj.out_q),
+                safe_view(p.in_proj.out_r),
+                safe_view(p.in_proj.out_gate),
+                safe_view(p.in_proj.out_sink),
+                safe_view(p.in_proj.out_k),
+                safe_view(p.in_proj.out_v),
+                safe_view(p.in_proj.out_k_taps),
+                safe_view(p.in_proj.out_v_taps),
+                safe_view(p.out_tap),
+                safe_view(p.in_proj.x_q),
+                safe_view(p.in_proj.x_k),
+                safe_view(p.in_proj.x_v),
+            };
+            s.dispatch_threadgroups(pso_visit_inproj_m1_[q_slot], n_tiles, 1, 1,
+                                    256, 1, 1, bufs, 21, &vp, sizeof(vp));
+            return;
+        }
+        const uint32_t n_main  = vp.n_q + vp.n_gate + vp.n_k + vp.n_v;
+        const bool     main_nv = (q_main == 1u || q_main == 6u);
+        const uint32_t t_main  = main_nv ? ceil_div(n_main, 32u) : ceil_div(n_main, 16u);
+        const uint32_t t_r     = ceil_div(vp.n_r, 16u);
+        const uint32_t t_sink  = ceil_div(vp.n_sink, 16u);
+        const uint32_t t_kt    = is_full ? ceil_div(vp.n_kt, 16u) : 0u;
+        const uint32_t t_vt    = is_full ? ceil_div(vp.n_vt, 16u) : 0u;
+        const uint32_t n_tiles = t_main + t_r + t_sink + t_kt + t_vt;
+        const BufferView bufs[27] = {
+            safe_view(p.blocks),
+            safe_view(p.partial),
+            safe_view(p.attn_q),
+            safe_view(p.norm_w[0]),
+            safe_view(p.norm_w[1]),
+            safe_view(p.norm_w[2]),
+            safe_view(p.in_proj.w_main.data),
+            safe_view(p.in_proj.w_main.scales),
+            safe_view(p.in_proj.w_main.amax),
+            safe_view(p.in_proj.w_r.data),
+            safe_view(p.in_proj.w_r.scales),
+            safe_view(p.in_proj.w_sink.data),
+            safe_view(p.in_proj.w_sink.scales),
+            safe_view(p.in_proj.w_kv_taps.data),
+            safe_view(p.in_proj.w_kv_taps.scales),
+            safe_view(p.in_proj.out_q),
+            safe_view(p.in_proj.out_r),
+            safe_view(p.in_proj.out_gate),
+            safe_view(p.in_proj.out_sink),
+            safe_view(p.in_proj.out_k),
+            safe_view(p.in_proj.out_v),
+            safe_view(p.in_proj.out_k_taps),
+            safe_view(p.in_proj.out_v_taps),
+            safe_view(p.out_tap),
+            safe_view(p.in_proj.x_q),
+            safe_view(p.in_proj.x_k),
+            safe_view(p.in_proj.x_v),
+        };
+        s.dispatch_threadgroups(pso_visit_inproj_split_m1_[q_slot], n_tiles, 1, 1,
+                                256, 1, 1, bufs, 27, &vp, sizeof(vp));
+        return;
+    }
+
+    const bool use_nax = (!p.in_proj.exact_rows) && (R >= 8u) &&
+                         (split
+                              ? (supports_inproj_nax_split(w_m.quant_kind) &&
+                                 supports_inproj_nax_split(p.in_proj.w_r.quant_kind) &&
+                                 supports_inproj_nax_split(p.in_proj.w_sink.quant_kind) &&
+                                 (!is_full || supports_inproj_nax_split(p.in_proj.w_kv_taps.quant_kind)))
+                              : supports_inproj_nax_unified(w_m.quant_kind));
+
+    static const bool kForceHalfNax   = (std::getenv("DYNAMO_FORCE_HALF_NAX") != nullptr);
+    static const bool kDisableHalfNax = (std::getenv("DYNAMO_DISABLE_HALF_NAX") != nullptr);
+    const bool use_half_nax = use_nax && split && !kDisableHalfNax && (R < 32u || kForceHalfNax);
+    const uint64_t stream_bf16_bytes = align_up(uint64_t(R) * D * sizeof(uint16_t));
+    const uint64_t nax_half_need = use_half_nax
+        ? (S * stream_bf16_bytes + align_up(uint64_t(S) * R * sizeof(float)))
+        : 0ull;
+    const uint32_t Sd_loop = is_full ? 3u : 1u;
+    const bool loop_nax = p.looped_pass && !p.is_layer0 &&
+                          loop_nax_ok(S, R, p.in_proj.exact_rows, p.ctrl_down, p.ctrl_gain, p.ctrl_forget);
+    const bool loop_par = p.looped_pass && !loop_nax &&
+                          loop_par_ok(S, R, p.ctrl_down, p.ctrl_gain, p.ctrl_forget);
+    const uint64_t dest_need  = p.looped_pass ? align_up(uint64_t(Sd_loop) * R * D * sizeof(float)) : 0;
+    const uint64_t ws_m1_need = (loop_par && R == 1u && !p.export_tap)
+        ? align_up(3ull * D * sizeof(float) + 3ull * 64ull * sizeof(uint16_t)) : 0;
+    const uint64_t loop_chunk_need = (p.looped_pass && !loop_par && !loop_nax)
+        ? (align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t)) +
+           align_up(uint64_t(kLoopBlendChunkRows) * 64u * sizeof(uint16_t)) +
+           2u * align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float)))
+        : 0;
+    const uint64_t extra_loop = loop_par
+        ? (loop_par_need(S, R) + align_up(uint64_t(S) * R * 64u * sizeof(uint16_t)))
+        : (loop_nax ? loop_nax_need(S, R) : 0);
+    const uint64_t need_bytes = S * stream_bf16_bytes + nax_half_need + std::max(dest_need, ws_m1_need) + loop_chunk_need + extra_loop;
+    uint64_t off = alloc_ws_base(s, need_bytes, slot);
+
+    BufferView xq_buf = p.in_proj.x_q.valid() ? p.in_proj.x_q : scratch_slice(off, stream_bf16_bytes);
+    if (!p.in_proj.x_q.valid()) off += stream_bf16_bytes;
+    BufferView xk_buf = xq_buf;
+    BufferView xv_buf = xq_buf;
+    if (S == 3u) {
+        xk_buf = p.in_proj.x_k.valid() ? p.in_proj.x_k : scratch_slice(off, stream_bf16_bytes);
+        if (!p.in_proj.x_k.valid()) off += stream_bf16_bytes;
+        xv_buf = p.in_proj.x_v.valid() ? p.in_proj.x_v : scratch_slice(off, stream_bf16_bytes);
+        if (!p.in_proj.x_v.valid()) off += stream_bf16_bytes;
+    }
+
+    if (!p.looped_pass) {
+        attn_abi::AttnResParams ap{};
+        ap.T        = R;
+        ap.D        = D;
+        ap.N_blocks = p.num_blocks;
+        ap.Q        = Q;
+        ap.S        = S;
+        ap.Sd       = Q;
+        ap.flags    = (p.is_layer0 ? 8u : 2u) | (p.export_tap ? 16u : 0u);
+        ap.eps      = kRmsNormEps;
+        ap.src_eps  = kSrcEps;
+        const BufferView bufs[10] = {
+            safe_view(p.blocks),
+            safe_view(p.partial),
+            safe_view(p.attn_q),
+            safe_view(p.norm_w[0]),
+            safe_view(p.norm_w[1]),
+            safe_view(p.norm_w[2]),
+            xq_buf,
+            xk_buf,
+            xv_buf,
+            safe_view(p.out_tap),
+        };
+        s.dispatch_threadgroups(pso_visit_prep_norm_, R, 1, 1, 256, 1, 1, bufs, 10, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+
+    BufferView loop_y_view = dummy_buf_.view();
+    BufferView loop_ss_view = dummy_buf_.view();
+    if (p.looped_pass) {
+        const uint32_t Sd = is_full ? 3u : 1u;
+        BufferView out_streams[3] = { xq_buf, xk_buf, xv_buf };
+        static const bool kLoopPrep2L = (std::getenv("DYNAMO_LOOP_PREP_1L") == nullptr);
+        static const bool kNoInprojFromY = (std::getenv("DYNAMO_NO_INPROJ_FROM_Y") != nullptr);
+        const bool m1_split_align = (((vp.n_q | vp.n_gate | vp.n_k) & ((q_main == 1u || q_main == 6u) ? 31u : 15u)) == 0u);
+        const bool fuse_inproj_from_y = (!kNoInprojFromY) && loop_par && (R == 1u) &&
+                                        (!split ? fast_unified_ok : (fast_split_ok && m1_split_align)) &&
+                                        (S == 1u || ((vp.n_q + vp.n_r + vp.n_gate + vp.n_sink) > 0u && vp.n_k > 0u && vp.n_v > 0u));
+
+        if (loop_par && R == 1u && !p.export_tap && !kLoopPrep2L) {
+            // Optional 1-Launch SLC-Prefetched LoopPrep (`ink_loop_prep_all_m1`)
+            const uint64_t ws_bytes = align_up(3ull * D * sizeof(float) + 3ull * 64ull * sizeof(uint16_t));
+            BufferView dest_h_ws = scratch_slice(off, ws_bytes);
+            off += ws_bytes;
+
+            attn_abi::AttnResParams ap{};
+            ap.T        = 1u;
+            ap.D        = D;
+            ap.N_blocks = p.num_blocks;
+            ap.Q        = Sd;
+            ap.S        = S;
+            ap.Sd       = Sd;
+            ap.G        = 64u;
+            ap.flags    = p.is_layer0 ? 8u : 0u;
+            ap.q_down   = qk_u32(p.ctrl_down[0].quant_kind);
+            ap.q_gain   = qk_u32(p.ctrl_gain[0].quant_kind);
+            ap.q_forget = qk_u32(p.ctrl_forget[0].quant_kind);
+            ap.eps      = kRmsNormEps;
+            ap.src_eps  = kSrcEps;
+
+            const BufferView bufs[30] = {
+                safe_view(p.blocks), safe_view(p.partial), safe_view(p.attn_q), safe_view(p.msgs_qkv),
+                safe_view(p.ctrl_down[0].data),   safe_view(p.ctrl_down[0].scales),
+                safe_view(p.ctrl_down[1].data),   safe_view(p.ctrl_down[1].scales),
+                safe_view(p.ctrl_down[2].data),   safe_view(p.ctrl_down[2].scales),
+                safe_view(p.ctrl_gain[0].data),   safe_view(p.ctrl_gain[0].scales),
+                safe_view(p.ctrl_forget[0].data), safe_view(p.ctrl_forget[0].scales),
+                safe_view(p.ctrl_gain[1].data),   safe_view(p.ctrl_gain[1].scales),
+                safe_view(p.ctrl_forget[1].data), safe_view(p.ctrl_forget[1].scales),
+                safe_view(p.ctrl_gain[2].data),   safe_view(p.ctrl_gain[2].scales),
+                safe_view(p.ctrl_forget[2].data), safe_view(p.ctrl_forget[2].scales),
+                safe_view(p.norm_w[0]), safe_view(p.norm_w[1]), safe_view(p.norm_w[2]),
+                xq_buf, xk_buf, xv_buf,
+                dest_h_ws,
+                ctr_slot_view(slot, 1792, 64),
+            };
+            s.dispatch_threadgroups(pso_loop_prep_all_m1_, 16u, S, 1, 256, 1, 1, bufs, 30, &ap, sizeof(ap));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        } else if (loop_par) {
+            // Unified 2-launch zero-spill 40-core LoopPrep across ALL R = 1..16 (saves -24 dispatches on R=2..16 verify!):
+            // `ink_loop_prep_down_fused` (16xS x 128 thr) -> `ink_loop_gf_par` (36xS x 128 thr)
+            const uint64_t dest_bytes = align_up(uint64_t(Sd) * R * D * sizeof(float));
+            const uint64_t h_bytes    = align_up(uint64_t(S) * R * 64u * sizeof(uint16_t));
+            BufferView dest_f32 = scratch_slice(off, dest_bytes); off += dest_bytes;
+            BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+
+            attn_abi::AttnResParams ap{};
+            ap.T        = R;
+            ap.D        = D;
+            ap.N_blocks = p.num_blocks;
+            ap.Q        = Sd;
+            ap.S        = S;
+            ap.Sd       = Sd;
+            ap.G        = 64u;
+            ap.flags    = (p.is_layer0 ? 8u : 0u) | (p.export_tap ? 16u : 0u);
+            ap.q_down   = qk_u32(p.ctrl_down[0].quant_kind);
+            ap.eps      = kRmsNormEps;
+            ap.src_eps  = kSrcEps;
+            const BufferView fbufs[14] = {
+                safe_view(p.blocks), safe_view(p.partial), safe_view(p.partial), safe_view(p.attn_q),
+                safe_view(p.msgs_qkv),
+                safe_view(p.ctrl_down[0].data), safe_view(p.ctrl_down[0].scales),
+                safe_view(p.ctrl_down[1].data), safe_view(p.ctrl_down[1].scales),
+                safe_view(p.ctrl_down[2].data), safe_view(p.ctrl_down[2].scales),
+                dest_f32, h_buf, safe_view(p.out_tap),
+            };
+            static const bool kLoopDown32 = (std::getenv("DYNAMO_LOOP_DOWN_32") != nullptr);
+            const uint32_t down_tgs = (R == 1u && kLoopDown32) ? 32u : 16u;
+            s.dispatch_threadgroups(pso_loop_prep_down_fused_, down_tgs, S, R, 256, 1, 1, fbufs, 14, &ap, sizeof(ap));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            encode_loop_gf_only(s, off, slot, S, Sd, R, dest_f32, p.msgs_qkv, h_buf,
+                                p.ctrl_gain, p.ctrl_forget, p.norm_w, out_streams,
+                                /*skip_norm_tail=*/fuse_inproj_from_y, &loop_y_view, &loop_ss_view);
+            if (fuse_inproj_from_y) vp.flags |= 256u;
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        } else {
+            const uint64_t dest_bytes = align_up(uint64_t(Sd) * R * D * sizeof(float));
+            BufferView dest_f32 = scratch_slice(off, dest_bytes);
+            off += dest_bytes;
+            {
+                attn_abi::AttnResParams ap{};
+                ap.T        = R;
+                ap.D        = D;
+                ap.N_blocks = p.num_blocks;
+                ap.Q        = Sd;
+                ap.S        = S;
+                ap.Sd       = Sd;
+                ap.flags    = p.export_tap ? 16u : 0u;
+                ap.eps      = kRmsNormEps;
+                ap.src_eps  = kSrcEps;
+                const BufferView bufs[8] = {
+                    safe_view(p.blocks),
+                    safe_view(p.partial),
+                    safe_view(p.partial),
+                    safe_view(p.attn_q),
+                    dummy_buf_.view(),
+                    dummy_buf_.view(),
+                    dest_f32,
+                    safe_view(p.out_tap),
+                };
+                s.dispatch_threadgroups(pso_attnres_mix_, R, 1, 1, 256, 1, 1, bufs, 8, &ap, sizeof(ap));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+
+            if (loop_nax) {
+                encode_loop_blend_nax(s, off, S, Sd, R, dest_f32, p.msgs_qkv, p.ctrl_down, p.ctrl_gain,
+                                      p.ctrl_forget, p.norm_w, out_streams);
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+            } else {
+                const uint32_t G_ctrl = 64u;
+                const uint64_t pair_bytes = align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t));
+                const uint64_t h_bytes    = align_up(uint64_t(kLoopBlendChunkRows) * G_ctrl * sizeof(uint16_t));
+                const uint64_t gf_bytes   = align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float));
+                BufferView pair_buf = scratch_slice(off, pair_bytes); off += pair_bytes;
+                BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+                BufferView gn_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+                BufferView fg_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+
+                for (uint32_t r0 = 0; r0 < R; r0 += kLoopBlendChunkRows) {
+                    const uint32_t bt = std::min(kLoopBlendChunkRows, R - r0);
+                    for (uint32_t st = 0; st < S; ++st) {
+                        const uint32_t ds = (Sd == 1u) ? 0u : st;
+                        BufferView d_sub = dest_f32.slice((uint64_t(ds) * R + r0) * D * sizeof(float),
+                                                          uint64_t(bt) * D * sizeof(float));
+                        BufferView m_sub = safe_view(p.msgs_qkv).slice((uint64_t(st) * R + r0) * D * sizeof(float),
+                                                                       uint64_t(bt) * D * sizeof(float));
+                        BufferView x_sub = out_streams[st].slice(uint64_t(r0) * D * sizeof(uint16_t),
+                                                                 uint64_t(bt) * D * sizeof(uint16_t));
+
+                        attn_abi::AttnResParams lp{};
+                        lp.T            = bt;
+                        lp.D            = D;
+                        lp.S            = 1u;
+                        lp.Sd           = 1u;
+                        lp.G            = G_ctrl;
+                        lp.q_down       = qk_u32(p.ctrl_down[st].quant_kind);
+                        lp.q_gain       = qk_u32(p.ctrl_gain[st].quant_kind);
+                        lp.q_forget     = qk_u32(p.ctrl_forget[st].quant_kind);
+                        lp.row_offset   = 0u;
+                        lp.n_rows_chunk = bt;
+                        lp.stream_idx   = 0u;
+                        lp.eps          = kRmsNormEps;
+                        lp.src_eps      = kSrcEps;
+
+                        const BufferView pair_bufs[3] = { d_sub, m_sub, pair_buf };
+                        s.dispatch_threadgroups(pso_loop_blend_pair_, bt, 1, 1, 256, 1, 1, pair_bufs, 3, &lp, sizeof(lp));
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                        const BufferView down_bufs[4] = {
+                            pair_buf,
+                            safe_view(p.ctrl_down[st].data),
+                            safe_view(p.ctrl_down[st].scales),
+                            h_buf,
+                        };
+                        s.dispatch_threadgroups(pso_loop_blend_down_, G_ctrl, bt, 1, 256, 1, 1, down_bufs, 4, &lp, sizeof(lp));
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                        const bool use_nax_gf = (!p.in_proj.exact_rows) && (bt >= 16u) && (lp.q_gain == 0u) && (lp.q_forget == 0u);
+                        if (use_nax_gf) {
+                            const BufferView gf_bufs[5] = {
+                                h_buf,
+                                safe_view(p.ctrl_gain[st].data),
+                                safe_view(p.ctrl_forget[st].data),
+                                gn_buf,
+                                fg_buf,
+                            };
+                            s.dispatch_threadgroups(pso_loop_blend_gf_nax_,
+                                                    ceil_div(D, 64u), ceil_div(bt, 64u), 1,
+                                                    128, 1, 1, gf_bufs, 5, &lp, sizeof(lp));
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                            const BufferView yn_bufs[6] = {
+                                d_sub, m_sub, gn_buf, fg_buf, safe_view(p.norm_w[st]), x_sub,
+                            };
+                            s.dispatch_threadgroups(pso_loop_blend_yn_, bt, 1, 1, 256, 1, 1, yn_bufs, 6, &lp, sizeof(lp));
+                        } else {
+                            const BufferView gn_bufs[9] = {
+                                d_sub,
+                                m_sub,
+                                h_buf,
+                                safe_view(p.ctrl_gain[st].data),
+                                safe_view(p.ctrl_gain[st].scales),
+                                safe_view(p.ctrl_forget[st].data),
+                                safe_view(p.ctrl_forget[st].scales),
+                                safe_view(p.norm_w[st]),
+                                x_sub,
+                            };
+                            s.dispatch_threadgroups(pso_loop_blend_gate_norm_, bt, 1, 1, 256, 1, 1, gn_bufs, 9, &lp, sizeof(lp));
+                        }
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                }
+            }
+        }
+    }
+
+    // Stage B: Upgraded InProj (`m1`/`m4`/`m8`) or NAX (`BM=16` for R=8..31, `BM=64` for R>=32, native `half x fp8_e4m3` + lossless `half` NVFP4!)
+    if (!split) {
+        if (use_nax) {
+            const BufferView bufs[13] = {
+                xq_buf, xk_buf, xv_buf,
+                safe_view(p.in_proj.w_unified.data),
+                safe_view(p.in_proj.w_unified.scales),
+                safe_view(p.in_proj.out_q), safe_view(p.in_proj.out_r),
+                safe_view(p.in_proj.out_gate), safe_view(p.in_proj.out_sink),
+                safe_view(p.in_proj.out_k), safe_view(p.in_proj.out_v),
+                safe_view(p.in_proj.out_k_taps), safe_view(p.in_proj.out_v_taps),
+            };
+            const uint32_t tot_tiles = ceil_div(vp.n_q, 64u) + ceil_div(vp.n_r, 64u) +
+                                       ceil_div(vp.n_gate, 64u) + ceil_div(vp.n_sink, 64u) +
+                                       ceil_div(vp.n_k, 64u) + ceil_div(vp.n_v, 64u) +
+                                       ceil_div(vp.n_kt, 64u) + ceil_div(vp.n_vt, 64u);
+            const bool use_bm16 = (R < 32u);
+            s.dispatch_threadgroups(use_bm16 ? pso_in_proj_nax_bm16_ : pso_in_proj_nax_,
+                                    tot_tiles, ceil_div(R, use_bm16 ? 16u : 64u), 1,
+                                    128, 1, 1, bufs, 13, &vp, sizeof(vp));
+        } else if (fast_unified_ok) {
+            const BufferView bufs[14] = {
+                xq_buf, xk_buf, xv_buf,
+                safe_view(p.in_proj.w_unified.data),
+                safe_view(p.in_proj.w_unified.scales),
+                safe_view(p.in_proj.w_unified.amax),
+                safe_view(p.in_proj.out_q), safe_view(p.in_proj.out_r),
+                safe_view(p.in_proj.out_gate), safe_view(p.in_proj.out_sink),
+                safe_view(p.in_proj.out_k), safe_view(p.in_proj.out_v),
+                safe_view(p.in_proj.out_k_taps), safe_view(p.in_proj.out_v_taps),
+            };
+            const uint32_t total_rows = vp.n_q + vp.n_r + vp.n_gate + vp.n_sink +
+                                        vp.n_k + vp.n_v + vp.n_kt + vp.n_vt;
+            const bool is_nv = (q_main == 1u || q_main == 6u);
+            if (R == 1u) {
+                const uint32_t rows_tg = is_nv ? 32u : 16u;
+                const uint32_t b_k     = vp.n_q + vp.n_r + vp.n_gate + vp.n_sink;
+                const uint32_t n_m1    = ceil_div(b_k, rows_tg) + ceil_div(vp.n_k, rows_tg) + ceil_div(vp.n_v, rows_tg) +
+                                         ceil_div(vp.n_kt, rows_tg) + ceil_div(vp.n_vt, rows_tg);
+                const BufferView m1_bufs[19] = {
+                    bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+                    bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
+                    loop_y_view, loop_ss_view,
+                    safe_view(p.norm_w[0]), safe_view(p.norm_w[1]), safe_view(p.norm_w[2]),
+                };
+                s.dispatch_threadgroups(pso_in_proj_m1_[q_slot], n_m1, 1, 1,
+                                        256, 1, 1, m1_bufs, 19, &vp, sizeof(vp));
+            } else {
+                const uint32_t n_tiles = is_nv ? ceil_div(total_rows, 16u) : ceil_div(total_rows, 8u);
+                if (R <= 4u) {
+                    s.dispatch_threadgroups(pso_in_proj_m4_[q_slot], n_tiles, ceil_div(R, 4u), 1,
+                                            128, 1, 1, bufs, 14, &vp, sizeof(vp));
+                } else {
+                    s.dispatch_threadgroups(pso_in_proj_m8_[q_slot], n_tiles, ceil_div(R, 8u), 1,
+                                            128, 1, 1, bufs, 14, &vp, sizeof(vp));
+                }
+            }
+        } else {
+            const BufferView bufs[13] = {
+                xq_buf, xk_buf, xv_buf,
+                safe_view(p.in_proj.w_unified.data),
+                safe_view(p.in_proj.w_unified.scales),
+                safe_view(p.in_proj.out_q), safe_view(p.in_proj.out_r),
+                safe_view(p.in_proj.out_gate), safe_view(p.in_proj.out_sink),
+                safe_view(p.in_proj.out_k), safe_view(p.in_proj.out_v),
+                safe_view(p.in_proj.out_k_taps), safe_view(p.in_proj.out_v_taps),
+            };
+            const uint32_t total_rows = vp.n_q + vp.n_r + vp.n_gate + vp.n_sink +
+                                        vp.n_k + vp.n_v + vp.n_kt + vp.n_vt;
+            s.dispatch_threadgroups(pso_in_proj_simt_, ceil_div(total_rows, 8u), 1, 1,
+                                    256, 1, 1, bufs, 13, &vp, sizeof(vp));
+        }
+    } else {
+        if (use_half_nax) {
+            BufferView hq_buf = scratch_slice(off, stream_bf16_bytes); off += stream_bf16_bytes;
+            BufferView hk_buf = hq_buf;
+            BufferView hv_buf = hq_buf;
+            if (S == 3u) {
+                hk_buf = scratch_slice(off, stream_bf16_bytes); off += stream_bf16_bytes;
+                hv_buf = scratch_slice(off, stream_bf16_bytes); off += stream_bf16_bytes;
+            }
+            const uint64_t rsc_bytes = align_up(uint64_t(S) * R * sizeof(float));
+            BufferView row_sc_buf = scratch_slice(off, rsc_bytes); off += rsc_bytes;
+
+            const BufferView cbufs[7] = { xq_buf, xk_buf, xv_buf, hq_buf, hk_buf, hv_buf, row_sc_buf };
+            s.dispatch_threadgroups(pso_cast_bf16_to_half_guarded_, R, S, 1, 256, 1, 1, cbufs, 7, &vp, sizeof(vp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const BufferView nbufs[24] = {
+                xq_buf, xk_buf, xv_buf,
+                hq_buf, hk_buf, hv_buf, row_sc_buf,
+                safe_view(p.in_proj.w_main.data),
+                safe_view(p.in_proj.w_main.scales),
+                safe_view(p.in_proj.w_main.amax),
+                safe_view(p.in_proj.w_r.data),
+                safe_view(p.in_proj.w_r.scales),
+                safe_view(p.in_proj.w_sink.data),
+                safe_view(p.in_proj.w_sink.scales),
+                safe_view(p.in_proj.w_kv_taps.data),
+                safe_view(p.in_proj.w_kv_taps.scales),
+                safe_view(p.in_proj.out_q), safe_view(p.in_proj.out_r),
+                safe_view(p.in_proj.out_gate), safe_view(p.in_proj.out_sink),
+                safe_view(p.in_proj.out_k), safe_view(p.in_proj.out_v),
+                safe_view(p.in_proj.out_k_taps), safe_view(p.in_proj.out_v_taps),
+            };
+            const uint32_t tot_tiles = ceil_div(vp.n_q, 64u) + ceil_div(vp.n_gate, 64u) +
+                                       ceil_div(vp.n_k, 64u) + ceil_div(vp.n_v, 64u) +
+                                       ceil_div(vp.n_r, 64u) + ceil_div(vp.n_sink, 64u) +
+                                       ceil_div(vp.n_kt, 64u) + ceil_div(vp.n_vt, 64u);
+            const bool use_bm16 = (R < 32u);
+            s.dispatch_threadgroups(use_bm16 ? pso_in_proj_split_nax_half_bm16_ : pso_in_proj_split_nax_half_,
+                                    tot_tiles, ceil_div(R, use_bm16 ? 16u : 64u), 1,
+                                    128, 1, 1, nbufs, 24, &vp, sizeof(vp));
+        } else if (use_nax) {
+            const BufferView bufs[20] = {
+                xq_buf, xk_buf, xv_buf,
+                safe_view(p.in_proj.w_main.data),
+                safe_view(p.in_proj.w_main.scales),
+                safe_view(p.in_proj.w_main.amax),
+                safe_view(p.in_proj.w_r.data),
+                safe_view(p.in_proj.w_r.scales),
+                safe_view(p.in_proj.w_sink.data),
+                safe_view(p.in_proj.w_sink.scales),
+                safe_view(p.in_proj.w_kv_taps.data),
+                safe_view(p.in_proj.w_kv_taps.scales),
+                safe_view(p.in_proj.out_q), safe_view(p.in_proj.out_r),
+                safe_view(p.in_proj.out_gate), safe_view(p.in_proj.out_sink),
+                safe_view(p.in_proj.out_k), safe_view(p.in_proj.out_v),
+                safe_view(p.in_proj.out_k_taps), safe_view(p.in_proj.out_v_taps),
+            };
+            const uint32_t tot_tiles = ceil_div(vp.n_q, 64u) + ceil_div(vp.n_gate, 64u) +
+                                       ceil_div(vp.n_k, 64u) + ceil_div(vp.n_v, 64u) +
+                                       ceil_div(vp.n_r, 64u) + ceil_div(vp.n_sink, 64u) +
+                                       ceil_div(vp.n_kt, 64u) + ceil_div(vp.n_vt, 64u);
+            s.dispatch_threadgroups(pso_in_proj_split_nax_, tot_tiles, ceil_div(R, 64u), 1,
+                                    128, 1, 1, bufs, 20, &vp, sizeof(vp));
+        } else {
+            const BufferView bufs[20] = {
+                xq_buf, xk_buf, xv_buf,
+                safe_view(p.in_proj.w_main.data),
+                safe_view(p.in_proj.w_main.scales),
+                safe_view(p.in_proj.w_main.amax),
+                safe_view(p.in_proj.w_r.data),
+                safe_view(p.in_proj.w_r.scales),
+                safe_view(p.in_proj.w_sink.data),
+                safe_view(p.in_proj.w_sink.scales),
+                safe_view(p.in_proj.w_kv_taps.data),
+                safe_view(p.in_proj.w_kv_taps.scales),
+                safe_view(p.in_proj.out_q), safe_view(p.in_proj.out_r),
+                safe_view(p.in_proj.out_gate), safe_view(p.in_proj.out_sink),
+                safe_view(p.in_proj.out_k), safe_view(p.in_proj.out_v),
+                safe_view(p.in_proj.out_k_taps), safe_view(p.in_proj.out_v_taps),
+            };
+            if (fast_split_ok) {
+                const uint32_t n_main   = vp.n_q + vp.n_gate + vp.n_k + vp.n_v;
+                const bool     main_nv  = (q_main == 1u || q_main == 6u);
+                const bool     m1_tg_ok = (((vp.n_q | vp.n_gate | vp.n_k) & (main_nv ? 31u : 15u)) == 0u);
+                if (R == 1u && m1_tg_ok) {
+                    const uint32_t t_main = main_nv ? ceil_div(n_main, 32u) : ceil_div(n_main, 16u);
+                    const uint32_t t_r    = ceil_div(vp.n_r, 16u);
+                    const uint32_t t_sink = ceil_div(vp.n_sink, 16u);
+                    const uint32_t t_kt   = is_full ? ceil_div(vp.n_kt, 16u) : 0u;
+                    const uint32_t t_vt   = is_full ? ceil_div(vp.n_vt, 16u) : 0u;
+                    const uint32_t n_m1   = t_main + t_r + t_sink + t_kt + t_vt;
+                    const BufferView m1_bufs[25] = {
+                        bufs[0], bufs[1], bufs[2], bufs[3], bufs[4], bufs[5], bufs[6],
+                        bufs[7], bufs[8], bufs[9], bufs[10], bufs[11], bufs[12], bufs[13],
+                        bufs[14], bufs[15], bufs[16], bufs[17], bufs[18], bufs[19],
+                        loop_y_view, loop_ss_view,
+                        safe_view(p.norm_w[0]), safe_view(p.norm_w[1]), safe_view(p.norm_w[2]),
+                    };
+                    s.dispatch_threadgroups(pso_in_proj_split_m1_[q_slot], n_m1, 1, 1,
+                                            256, 1, 1, m1_bufs, 25, &vp, sizeof(vp));
+                } else {
+                    const uint32_t t_main  = main_nv ? ceil_div(n_main, 16u) : ceil_div(n_main, 8u);
+                    const uint32_t t_r     = ceil_div(vp.n_r, 8u);
+                    const uint32_t t_sink  = ceil_div(vp.n_sink, 8u);
+                    const uint32_t t_taps  = is_full ? ceil_div(vp.n_kt + vp.n_vt, 8u) : 0u;
+                    const uint32_t n_tiles = t_main + t_r + t_sink + t_taps;
+                    if (R <= 4u) {
+                        s.dispatch_threadgroups(pso_in_proj_split_m4_[q_slot], n_tiles, ceil_div(R, 4u), 1,
+                                                128, 1, 1, bufs, 20, &vp, sizeof(vp));
+                    } else {
+                        s.dispatch_threadgroups(pso_in_proj_split_m8_[q_slot], n_tiles, ceil_div(R, 8u), 1,
+                                                128, 1, 1, bufs, 20, &vp, sizeof(vp));
+                    }
+                }
+            } else {
+                const uint32_t total_rows = vp.n_q + vp.n_gate + vp.n_k + vp.n_v +
+                                            vp.n_r + vp.n_sink + (is_full ? (vp.n_kt + vp.n_vt) : 0u);
+                s.dispatch_threadgroups(pso_in_proj_split_simt_, ceil_div(total_rows, 8u), 1, 1,
+                                        256, 1, 1, bufs, 20, &vp, sizeof(vp));
+            }
+        }
+    }
+}
+
+void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnDecodeFusedDispatch& p) {
+    const uint32_t R = std::clamp(p.num_rows, 1u, 16u);
+    const uint32_t H = kNumQHeads;    // 24
+    const uint32_t Hk = kNumKVHeads;  // 8
+    const uint32_t Dh = kHeadDim;     // 128
+    const uint32_t d_rel = kDRel;     // 16
+    const uint32_t E_rel = kRelExtent;// 1024
+    const uint32_t slot = next_ring_slot(s);
+
+    attn_abi::AttnDecodeParams ap{};
+    ap.R           = R;
+    ap.H           = H;
+    ap.Hk          = Hk;
+    ap.Dh          = Dh;
+    ap.d_rel       = d_rel;
+    ap.E_rel       = E_rel;
+    ap.window      = p.is_full_visit ? 0u : kSlidingWindow;
+    ap.ring_cap    = p.ring_capacity;
+    ap.page_tokens = p.page_tokens;
+    ap.conv_rr     = kConvRingRows; // 19
+    ap.pos0        = p.pos0;
+    ap.kv_dtype    = static_cast<uint32_t>(p.kv_dtype);
+    ap.tau_floor   = kLogScalingNFloor;
+    ap.qk_clip     = kQkL2Clip;
+    ap.rel_clip    = kRelL2Clip;
+    ap.eps         = kRmsNormEps;
+    ap.src_eps     = kSrcEps;
+    ap.scale       = kAttnScale;
+    ap.cscale      = p.is_full_visit ? kConvScaleDyn : kConvScaleStatic;
+    ap.tau_alpha   = kLogScalingAlpha;
+
+    bool any_pos = false;
+    bool any_mask = false;
+    for (uint32_t r = 0; r < R; ++r) {
+        if (p.pos_lane[r] != 0u) any_pos = true;
+        if (p.ancestor_mask[r] != 0u) any_mask = true;
+    }
+    const bool use_stored_tree = (!any_pos && !any_mask && tree_active_ && R == tree_R_);
+    const uint32_t stored_base_off = use_stored_tree ? (p.pos0 - tree_pos_lane_[0]) : 0u;
+    uint32_t max_vis = 1u;
+    uint32_t max_pos_all = p.pos0;
+    bool has_tree = false;
+    for (uint32_t r = 0; r < R; ++r) {
+        ap.pos_lane[r] = any_pos ? p.pos_lane[r]
+                       : (use_stored_tree ? (tree_pos_lane_[r] + stored_base_off) : (p.pos0 + r));
+        const uint32_t def_mask = (1u << (r + 1u)) - 1u;
+        ap.ancestor_mask[r] = any_mask ? (p.ancestor_mask[r] | (1u << r))
+                            : (use_stored_tree ? tree_anc_mask_[r] : def_mask);
+        if (ap.pos_lane[r] != (p.pos0 + r) || ap.ancestor_mask[r] != def_mask) {
+            has_tree = true;
+        }
+        const uint32_t pos = ap.pos_lane[r];
+        max_pos_all = std::max(max_pos_all, pos);
+        const uint32_t lo = (p.is_full_visit || pos + 1u <= ap.window) ? 0u : (pos + 1u - ap.window);
+        max_vis = std::max(max_vis, pos - lo + 1u);
+    }
+    ap.max_vis = max_vis;
+    if (has_tree) {
+        if (use_stored_tree) {
+            for (uint32_t i = 0; i < 4u; ++i) ap.tree_parent[i] = tree_parent_pk_[i];
+        } else {
+            const uint32_t rmask = (R >= 16u) ? 0xFFFFu : ((1u << R) - 1u);
+            for (uint32_t r = 0; r < R; ++r) {
+                uint32_t m = (ap.ancestor_mask[r] & ~(1u << r)) & rmask;
+                int8_t pr = int8_t(-1);
+                uint32_t best_pos = 0u;
+                bool found = false;
+                while (m != 0u) {
+                    const uint32_t j = uint32_t(__builtin_ctz(m));
+                    m &= (m - 1u);
+                    if (!found || ap.pos_lane[j] >= best_pos) {
+                        best_pos = ap.pos_lane[j];
+                        pr = static_cast<int8_t>(j);
+                        found = true;
+                    }
+                }
+                const uint32_t pb = static_cast<uint32_t>(static_cast<uint8_t>(pr));
+                ap.tree_parent[r >> 2u] |= (pb << ((r & 3u) * 8u));
+            }
+        }
+    }
+
+    const bool interleaved_pq = (R > 1u) && p.r_raw.buffer == p.q_raw.buffer &&
+                                (p.r_raw.offset > p.q_raw.offset) &&
+                                ((p.r_raw.offset - p.q_raw.offset) == uint64_t(H * Dh) * sizeof(uint16_t));
+    ap.nq_stride = interleaved_pq
+        ? uint32_t(p.q_raw.size / (uint64_t(R) * sizeof(uint16_t)))
+        : (H * Dh);
+    if (interleaved_pq && ap.nq_stride < H * Dh) ap.nq_stride = H * Dh;
+    const bool interleaved_kv = (R > 1u) && interleaved_pq && p.k_raw.buffer == p.q_raw.buffer &&
+                                p.k_raw.offset > p.q_raw.offset;
+    ap.pkv_stride = interleaved_kv ? ap.nq_stride : (Hk * Dh);
+
+    ap.flags = (p.is_full_visit ? 1u : 0u) |
+               (p.open_verify ? 2u : 0u) |
+               (p.exact_rows ? 4u : 0u) |
+               (has_tree ? 8u : 0u) |
+               (!p.is_full_visit ? 16u : 0u) |
+               (p.kv_hot_bf16.valid() ? 64u : 0u) |
+               (interleaved_pq ? 128u : 0u);
+
+    static const bool kLegacyAttn  = (std::getenv("DYNAMO_ATTN_LEGACY") != nullptr);
+    static const bool kAttnOld8x16 = (std::getenv("DYNAMO_ATTN_8X16") != nullptr);
+
+    // 1. Single-launch chunked path (BF16 KV, linear chain & tree verify, R <= 16):
+    if (!kLegacyAttn && p.kv_dtype == KVDtype::BF16 && R <= 16u) {
+        const uint32_t kChunk = 128u;
+        const bool use_mr8 = (!kAttnOld8x16) && (R >= 5u) &&
+                             (max_pos_all >= 512u) && (p.is_full_visit || ap.window >= 512u);
+        const bool use_mr4 = (!kAttnOld8x16) && !use_mr8 && (R >= 2u);
+        const bool use_m1_fast = (!kAttnOld8x16) && (R == 1u) && !has_tree && !interleaved_pq && !interleaved_kv;
+
+        uint32_t max_ch = 1u;
+        if (use_mr8) {
+            for (uint32_t rg = 0; rg < ceil_div(R, 8u); ++rg) {
+                const uint32_t r0 = rg * 8u;
+                const uint32_t r1 = std::min(R - 1u, r0 + 7u);
+                uint32_t mn = ap.pos_lane[r0], mx = mn;
+                for (uint32_t r = r0 + 1u; r <= r1; ++r) {
+                    mn = std::min(mn, ap.pos_lane[r]);
+                    mx = std::max(mx, ap.pos_lane[r]);
+                }
+                const uint32_t lo = (p.is_full_visit || mn + 1u <= ap.window) ? 0u : (mn + 1u - ap.window);
+                max_ch = std::max(max_ch, mx / kChunk - lo / kChunk + 1u);
+            }
+        } else if (use_mr4) {
+            for (uint32_t rg = 0; rg < ceil_div(R, 4u); ++rg) {
+                const uint32_t r0 = rg * 4u;
+                const uint32_t r1 = std::min(R - 1u, r0 + 3u);
+                uint32_t mn = ap.pos_lane[r0], mx = mn;
+                for (uint32_t r = r0 + 1u; r <= r1; ++r) {
+                    mn = std::min(mn, ap.pos_lane[r]);
+                    mx = std::max(mx, ap.pos_lane[r]);
+                }
+                const uint32_t lo = (p.is_full_visit || mn + 1u <= ap.window) ? 0u : (mn + 1u - ap.window);
+                max_ch = std::max(max_ch, mx / kChunk - lo / kChunk + 1u);
+            }
+        } else {
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint32_t pos = ap.pos_lane[r];
+                const uint32_t lo = (p.is_full_visit || pos + 1u <= ap.window) ? 0u : (pos + 1u - ap.window);
+                max_ch = std::max(max_ch, pos / kChunk - lo / kChunk + 1u);
+            }
+        }
+        const bool run_mr4 = use_mr4 && (Hk * ceil_div(R, 4u) * max_ch >= 32u);
+        if (use_mr4 && !run_mr4) {
+            max_ch = 1u;
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint32_t pos = ap.pos_lane[r];
+                const uint32_t lo = (p.is_full_visit || pos + 1u <= ap.window) ? 0u : (pos + 1u - ap.window);
+                max_ch = std::max(max_ch, pos / kChunk - lo / kChunk + 1u);
+            }
+        }
+        ap.num_splits = max_ch;
+        BufferView split_ml = dummy_buf_.view();
+        BufferView split_acc = dummy_buf_.view();
+        if (max_ch > 1u) {
+            const uint64_t ml_bytes  = align_up(uint64_t(R) * H * max_ch * sizeof(float) * 2u);
+            const uint64_t acc_bytes = align_up(uint64_t(R) * H * max_ch * Dh * sizeof(float));
+            const uint64_t tot_bytes = ml_bytes + acc_bytes;
+            BufferView base;
+            if (p.scratch_split_kv.valid() && p.scratch_split_kv.size >= tot_bytes) {
+                base = p.scratch_split_kv;
+            } else if (tot_bytes <= kRingSlotBytes) {
+                base = scratch_slice(alloc_ws_base(s, tot_bytes, slot), tot_bytes);
+            } else {
+                base = alloc_split_kv_ring(s, tot_bytes);
+            }
+            split_ml  = base.slice(0, ml_bytes);
+            split_acc = base.slice(ml_bytes, acc_bytes);
+        }
+        const BufferView bufs[22] = {
+            safe_view(p.q_raw),
+            safe_view(p.r_raw),
+            safe_view(p.gate),
+            safe_view(p.sink),
+            safe_view(p.k_raw),
+            safe_view(p.v_raw),
+            safe_view(p.k_taps),
+            safe_view(p.v_taps),
+            safe_view(p.q_l2_scale),
+            safe_view(p.rel_l2_scale),
+            safe_view(p.rel_proj_t),
+            safe_view(p.k_sconv_w),
+            safe_view(p.v_sconv_w),
+            safe_view(p.conv_ring_k),
+            safe_view(p.conv_ring_v),
+            safe_view(p.kv_cache_k),
+            safe_view(p.kv_cache_v),
+            safe_view(p.page_table),
+            safe_view(p.out_gated),
+            split_ml,
+            split_acc,
+            ctr_slot_view(slot, 0, 512),
+        };
+        static const uint32_t kMaxZ = []() -> uint32_t {
+            const char* e = std::getenv("DYNAMO_ATTN_MAX_Z");
+            return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 18u;
+        }();
+        static const bool kNoH24 = (std::getenv("DYNAMO_NO_M1_H24") != nullptr);
+        if (use_mr8) {
+            s.dispatch_threadgroups(has_tree ? pso_decode_mr8_tree_ : pso_decode_mr8_,
+                                    Hk, ceil_div(R, 8u), max_ch, 512, 1, 1, bufs, 22, &ap, sizeof(ap));
+        } else if (run_mr4) {
+            s.dispatch_threadgroups(has_tree ? pso_decode_mr_tree_ : pso_decode_mr_,
+                                    Hk, ceil_div(R, 4u), max_ch, 256, 1, 1, bufs, 22, &ap, sizeof(ap));
+        } else if (use_m1_fast) {
+            if (!kNoH24 && max_ch <= 2u) {
+                s.dispatch_threadgroups(pso_decode_m1_h24_, H, 1u, 1u, 256u, 1, 1, bufs, 22, &ap, sizeof(ap));
+            } else if (max_ch <= 2u || max_ch >= 9u) {
+                s.dispatch_threadgroups(pso_decode_m1_4x32_, Hk, 1u, std::min(ceil_div(max_ch, 2u), kMaxZ), 512, 1, 1, bufs, 22, &ap, sizeof(ap));
+            } else {
+                s.dispatch_threadgroups(pso_decode_chunked_4x32_, Hk, 1u, max_ch, 256, 1, 1, bufs, 22, &ap, sizeof(ap));
+            }
+        } else {
+            s.dispatch_threadgroups(has_tree ? pso_decode_chunked_tree_ : pso_decode_chunked_,
+                                    Hk, R, max_ch, 256, 1, 1, bufs, 22, &ap, sizeof(ap));
+        }
+        return;
+    }
+
+    // 2. Single-launch chunked GQA path for Quantized & WHT-128 KV (`Q8_B32`, `WHT_KQ8B16_VQ8B32`, `WHT_KQ8B16_VQ4B32`)
+    if (!kLegacyAttn && p.kv_dtype != KVDtype::BF16 && R <= 16u) {
+        const uint32_t kChunk = 128u;
+        const bool use_mr8 = (!kAttnOld8x16) && (R >= 3u) &&
+                             (max_pos_all >= 512u) && (p.is_full_visit || ap.window >= 512u);
+        const bool use_mr4 = (!kAttnOld8x16) && !use_mr8 && (R >= 2u);
+        const bool use_m1_fast = (!kAttnOld8x16) && (R == 1u) && !has_tree && !interleaved_pq && !interleaved_kv;
+
+        uint32_t max_ch = 1u;
+        if (use_mr8) {
+            for (uint32_t rg = 0; rg < ceil_div(R, 8u); ++rg) {
+                const uint32_t r0 = rg * 8u;
+                const uint32_t r1 = std::min(R - 1u, r0 + 7u);
+                uint32_t mn = ap.pos_lane[r0], mx = mn;
+                for (uint32_t r = r0 + 1u; r <= r1; ++r) {
+                    mn = std::min(mn, ap.pos_lane[r]);
+                    mx = std::max(mx, ap.pos_lane[r]);
+                }
+                const uint32_t lo = (p.is_full_visit || mn + 1u <= ap.window) ? 0u : (mn + 1u - ap.window);
+                max_ch = std::max(max_ch, mx / kChunk - lo / kChunk + 1u);
+            }
+        } else if (use_mr4) {
+            for (uint32_t rg = 0; rg < ceil_div(R, 4u); ++rg) {
+                const uint32_t r0 = rg * 4u;
+                const uint32_t r1 = std::min(R - 1u, r0 + 3u);
+                uint32_t mn = ap.pos_lane[r0], mx = mn;
+                for (uint32_t r = r0 + 1u; r <= r1; ++r) {
+                    mn = std::min(mn, ap.pos_lane[r]);
+                    mx = std::max(mx, ap.pos_lane[r]);
+                }
+                const uint32_t lo = (p.is_full_visit || mn + 1u <= ap.window) ? 0u : (mn + 1u - ap.window);
+                max_ch = std::max(max_ch, mx / kChunk - lo / kChunk + 1u);
+            }
+        } else {
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint32_t pos = ap.pos_lane[r];
+                const uint32_t lo = (p.is_full_visit || pos + 1u <= ap.window) ? 0u : (pos + 1u - ap.window);
+                max_ch = std::max(max_ch, pos / kChunk - lo / kChunk + 1u);
+            }
+        }
+        const bool run_mr4 = use_mr4 && (Hk * ceil_div(R, 4u) * max_ch >= 32u);
+        if (use_mr4 && !run_mr4) {
+            max_ch = 1u;
+            for (uint32_t r = 0; r < R; ++r) {
+                const uint32_t pos = ap.pos_lane[r];
+                const uint32_t lo = (p.is_full_visit || pos + 1u <= ap.window) ? 0u : (pos + 1u - ap.window);
+                max_ch = std::max(max_ch, pos / kChunk - lo / kChunk + 1u);
+            }
+        }
+        ap.num_splits = max_ch;
+        BufferView split_ml = dummy_buf_.view();
+        BufferView split_acc = dummy_buf_.view();
+        if (max_ch > 1u) {
+            const uint64_t ml_bytes  = align_up(uint64_t(R) * H * max_ch * sizeof(float) * 2u);
+            const uint64_t acc_bytes = align_up(uint64_t(R) * H * max_ch * Dh * sizeof(float));
+            const uint64_t tot_bytes = ml_bytes + acc_bytes;
+            BufferView base;
+            if (p.scratch_split_kv.valid() && p.scratch_split_kv.size >= tot_bytes) {
+                base = p.scratch_split_kv;
+            } else if (tot_bytes <= kRingSlotBytes) {
+                base = scratch_slice(alloc_ws_base(s, tot_bytes, slot), tot_bytes);
+            } else {
+                base = alloc_split_kv_ring(s, tot_bytes);
+            }
+            split_ml  = base.slice(0, ml_bytes);
+            split_acc = base.slice(ml_bytes, acc_bytes);
+        }
+        const BufferView bufs[25] = {
+            safe_view(p.q_raw),
+            safe_view(p.r_raw),
+            safe_view(p.gate),
+            safe_view(p.sink),
+            safe_view(p.k_raw),
+            safe_view(p.v_raw),
+            safe_view(p.k_taps),
+            safe_view(p.v_taps),
+            safe_view(p.q_l2_scale),
+            safe_view(p.rel_l2_scale),
+            safe_view(p.rel_proj_t),
+            safe_view(p.k_sconv_w),
+            safe_view(p.v_sconv_w),
+            safe_view(p.conv_ring_k),
+            safe_view(p.conv_ring_v),
+            safe_view(p.kv_cache_k),
+            safe_view(p.kv_cache_v),
+            safe_view(p.kv_scales_k),
+            safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16),
+            safe_view(p.page_table),
+            safe_view(p.out_gated),
+            split_ml,
+            split_acc,
+            ctr_slot_view(slot, 0, 512),
+        };
+        static const uint32_t kMaxZq = []() -> uint32_t {
+            const char* e = std::getenv("DYNAMO_ATTN_MAX_Z");
+            return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 18u;
+        }();
+        static const uint32_t kMaxZMrq = []() -> uint32_t {
+            const char* e = std::getenv("DYNAMO_ATTN_MAX_Z_MRQ");
+            return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 40u;
+        }();
+        if (use_mr8) {
+            s.dispatch_threadgroups(has_tree ? pso_decode_mr8_quant_tree_ : pso_decode_mr8_quant_,
+                                    Hk, ceil_div(R, 8u), std::min(max_ch, kMaxZMrq), 512, 1, 1, bufs, 25, &ap, sizeof(ap));
+        } else if (run_mr4) {
+            s.dispatch_threadgroups(has_tree ? pso_decode_mr4_quant_tree_ : pso_decode_mr4_quant_,
+                                    Hk, ceil_div(R, 4u), std::min(max_ch, kMaxZMrq), 256, 1, 1, bufs, 25, &ap, sizeof(ap));
+        } else if (use_m1_fast && (max_ch <= 2u || max_ch >= 9u)) {
+            s.dispatch_threadgroups(pso_decode_m1_quant_, Hk, 1u, std::min(ceil_div(max_ch, 2u), kMaxZq), 512, 1, 1, bufs, 25, &ap, sizeof(ap));
+        } else {
+            s.dispatch_threadgroups(has_tree ? pso_decode_chunked_quant_tree_ : pso_decode_chunked_quant_,
+                                    Hk, R, max_ch, 256, 1, 1, bufs, 25, &ap, sizeof(ap));
+        }
+        return;
+    }
+
+    // 3. Tree-mask / Legacy 3-launch fallback
+    if (R == 1u && !p.exact_rows && !has_tree && max_vis <= 256u) {
+        const BufferView bufs[22] = {
+            safe_view(p.q_raw),
+            safe_view(p.r_raw),
+            safe_view(p.gate),
+            safe_view(p.sink),
+            safe_view(p.k_raw),
+            safe_view(p.v_raw),
+            safe_view(p.k_taps),
+            safe_view(p.v_taps),
+            safe_view(p.q_l2_scale),
+            safe_view(p.rel_l2_scale),
+            safe_view(p.rel_proj_t),
+            safe_view(p.k_sconv_w),
+            safe_view(p.v_sconv_w),
+            safe_view(p.conv_ring_k),
+            safe_view(p.conv_ring_v),
+            safe_view(p.kv_cache_k),
+            safe_view(p.kv_cache_v),
+            safe_view(p.kv_scales_k),
+            safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16),
+            safe_view(p.page_table),
+            safe_view(p.out_gated),
+        };
+        s.dispatch_threadgroups(pso_decode_r1_fused_, Hk, 1, 1, 128, 1, 1, bufs, 22, &ap, sizeof(ap));
+        return;
+    }
+
+    if (p.exact_rows) {
+        ap.num_splits = std::max(1u, ceil_div(max_vis, 256u));
+    } else if (R >= 6u) {
+        ap.num_splits = (p.pos0 == 0u) ? 1u : std::max(1u, std::min(16u, ceil_div(max_vis, 256u)));
+    } else {
+        ap.num_splits = std::max(1u, std::min(32u, ceil_div(max_vis, 256u)));
+    }
+
+    const bool uses_wht = (p.kv_dtype == KVDtype::WHT_KQ8B16_VQ8B32 ||
+                           p.kv_dtype == KVDtype::WHT_KQ8B16_VQ4B32);
+    const uint64_t q_bytes    = align_up(uint64_t(R) * H * Dh * sizeof(uint16_t));
+    const uint64_t qw_bytes   = uses_wht ? align_up(uint64_t(R) * H * Dh * sizeof(float)) : kAlignBytes;
+    const uint64_t kp_bytes   = align_up(uint64_t(R) * Hk * Dh * sizeof(uint16_t));
+    const uint64_t rel_bytes  = align_up(uint64_t(R) * H * E_rel * sizeof(uint16_t));
+    const uint64_t ml_bytes   = align_up(uint64_t(R) * H * ap.num_splits * sizeof(float) * 2u);
+    const uint64_t acc_bytes  = align_up(uint64_t(R) * H * ap.num_splits * Dh * sizeof(float));
+    const uint64_t need_bytes = q_bytes + qw_bytes + kp_bytes * 2u + rel_bytes + ml_bytes + acc_bytes;
+
+    const bool use_caller_scratch = p.scratch_split_kv.valid() && (p.scratch_split_kv.size >= need_bytes);
+    const uint64_t ws_base = use_caller_scratch ? 0ull : alloc_ws_base(s, need_bytes, slot);
+    auto slice_ws = [&](uint64_t& off, uint64_t bytes) -> BufferView {
+        BufferView v = use_caller_scratch ? p.scratch_split_kv.slice(off, bytes) : scratch_slice(ws_base + off, bytes);
+        off += bytes;
+        return v;
+    };
+    uint64_t ws_off = 0;
+    BufferView q_proc    = slice_ws(ws_off, q_bytes);
+    BufferView q_wht     = slice_ws(ws_off, qw_bytes);
+    BufferView k_proc    = slice_ws(ws_off, kp_bytes);
+    BufferView v_proc    = slice_ws(ws_off, kp_bytes);
+    BufferView rel_buf   = slice_ws(ws_off, rel_bytes);
+    BufferView split_ml  = slice_ws(ws_off, ml_bytes);
+    BufferView split_acc = slice_ws(ws_off, acc_bytes);
+
+    {
+        const BufferView bufs[24] = {
+            safe_view(p.q_raw), safe_view(p.r_raw), safe_view(p.k_raw), safe_view(p.v_raw),
+            safe_view(p.k_taps), safe_view(p.v_taps), safe_view(p.q_l2_scale), safe_view(p.rel_l2_scale),
+            safe_view(p.rel_proj_t), safe_view(p.k_sconv_w), safe_view(p.v_sconv_w),
+            safe_view(p.conv_ring_k), safe_view(p.conv_ring_v),
+            safe_view(p.kv_cache_k), safe_view(p.kv_cache_v), safe_view(p.kv_scales_k), safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16), safe_view(p.page_table),
+            q_proc, q_wht, k_proc, v_proc, rel_buf,
+        };
+        s.dispatch_threadgroups(pso_decode_prologue_, H, R, 1, 32, 1, 1, bufs, 24, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+    {
+        const BufferView bufs[13] = {
+            q_proc, q_wht, rel_buf,
+            safe_view(p.kv_cache_k), safe_view(p.kv_cache_v), safe_view(p.kv_scales_k), safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16), safe_view(p.page_table),
+            k_proc, v_proc, split_ml, split_acc,
+        };
+        if (p.exact_rows) {
+            s.dispatch_threadgroups(pso_decode_exact_s1_, H, ap.num_splits, R, 128, 1, 1, bufs, 13, &ap, sizeof(ap));
+        } else if (R >= 6u) {
+            s.dispatch_threadgroups(pso_decode_gqa_nax_, Hk, ap.num_splits, 1, 128, 1, 1, bufs, 13, &ap, sizeof(ap));
+        } else {
+            s.dispatch_threadgroups(pso_decode_gqa_splitk_, Hk, ap.num_splits, 1, 128, 1, 1, bufs, 13, &ap, sizeof(ap));
+        }
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+    {
+        const BufferView bufs[5] = {
+            split_ml, split_acc, safe_view(p.sink), safe_view(p.gate), safe_view(p.out_gated),
+        };
+        s.dispatch_threadgroups(pso_decode_exact_comb_, H, R, 1, 32, 1, 1, bufs, 5, &ap, sizeof(ap));
+    }
+}
+
+void AttnDispatcher::encode_attn_prefill_nax(MetalCommandStream& s, const AttnPrefillNaxDispatch& p) {
+    const uint32_t T = p.num_tokens;
+    if (T == 0u) return;
+
+    const uint32_t H = kNumQHeads;     // 24
+    const uint32_t Hk = kNumKVHeads;   // 8
+    const uint32_t Dh = kHeadDim;      // 128
+    const uint32_t d_rel = kDRel;      // 16
+    const uint32_t E_rel = kRelExtent; // 1024
+
+    const bool is_full = p.is_full_visit;
+    const uint32_t window = is_full ? 0u : kSlidingWindow;
+    const uint32_t lo_vis = (!is_full && window > 0u && p.pos0 + 1u > window)
+                              ? (p.pos0 + 1u - window) : 0u;
+    const uint32_t kbase = lo_vis & ~31u;
+    const uint32_t n_kv_raw = (p.pos0 + T) - kbase;
+    const uint32_t n_kv_stage = (n_kv_raw + 31u) & ~31u;
+    const uint32_t num_qt      = ceil_div(T, 32u);
+    const uint32_t T_pad       = num_qt * 32u;
+    static const bool kForceSwaStage = (std::getenv("DYNAMO_FORCE_SWA_STAGE") != nullptr);
+    const bool alias_stage_to_proc = (p.pos0 == 0u);
+    const bool need_swa_stage      = (!is_full) && !alias_stage_to_proc && (p.kv_dtype != KVDtype::BF16 || kForceSwaStage);
+    const bool run_stage_kernel    = need_swa_stage;
+    const bool stage_active        = alias_stage_to_proc || need_swa_stage;
+
+    const bool interleaved_pq = (T > 1u) && p.r_raw.buffer == p.q_raw.buffer &&
+                                (p.r_raw.offset > p.q_raw.offset) &&
+                                ((p.r_raw.offset - p.q_raw.offset) == uint64_t(H * Dh) * sizeof(uint16_t));
+    const uint32_t nq_stride = interleaved_pq
+        ? std::max(H * Dh, uint32_t(p.q_raw.size / (uint64_t(T) * sizeof(uint16_t))))
+        : (H * Dh);
+    const bool interleaved_kv = (T > 1u) && interleaved_pq && p.k_raw.buffer == p.q_raw.buffer &&
+                                p.k_raw.offset > p.q_raw.offset;
+    const uint32_t pkv_stride = interleaved_kv ? nq_stride : (Hk * Dh);
+
+    static const uint32_t kAutoInt8MinKv = []() -> uint32_t {
+        const char* e = std::getenv("DYNAMO_AUTO_INT8_QK_MIN_KV");
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 4096u;
+    }();
+    static const bool kForceBq64 = (std::getenv("DYNAMO_PREFILL_BQ64") != nullptr);
+
+    const uint32_t total_keys = (p.pos0 + T) - lo_vis;
+    const bool use_int8_qk = p.int8_qk ||
+                             (is_full && kAutoInt8MinKv > 0u && total_keys >= kAutoInt8MinKv && T >= 320u);
+
+    attn_abi::AttnPrefillParams ap{};
+    ap.T           = T;
+    ap.H           = H;
+    ap.Hk          = Hk;
+    ap.Dh          = Dh;
+    ap.d_rel       = d_rel;
+    ap.E_rel       = E_rel;
+    ap.window      = window;
+    ap.ring_cap    = p.ring_capacity;
+    ap.page_tokens = p.page_tokens;
+    ap.conv_rr     = kConvRingRows;
+    ap.pos0        = p.pos0;
+    ap.flags       = (is_full ? 1u : 0u) |
+                     (use_int8_qk ? 2u : 0u) |
+                     (p.rel_on_the_fly ? 4u : 0u) |
+                     (!is_full ? 8u : 0u) |
+                     (stage_active ? 16u : 0u) |
+                     (p.kv_hot_bf16.valid() ? 64u : 0u) |
+                     (interleaved_pq ? 128u : 0u);
+    ap.kv_dtype    = static_cast<uint32_t>(p.kv_dtype);
+    ap.n_kv_stage  = n_kv_stage;
+    ap.kbase       = kbase;
+    ap.lo_vis      = lo_vis;
+    ap.num_kt      = n_kv_stage / 32u;
+    ap.tau_floor   = kLogScalingNFloor;
+    ap.qk_clip     = kQkL2Clip;
+    ap.rel_clip    = kRelL2Clip;
+    ap.eps         = kRmsNormEps;
+    ap.src_eps     = kSrcEps;
+    ap.scale       = kAttnScale;
+    ap.cscale      = is_full ? kConvScaleDyn : kConvScaleStatic;
+    ap.tau_alpha   = kLogScalingAlpha;
+    ap.nq_stride   = nq_stride;
+    ap.pkv_stride  = pkv_stride;
+
+    uint32_t n_pf_splits = 1u;
+    if (use_int8_qk) {
+        ap.n_red_splits = std::max(1u, std::min(32u, ceil_div(total_keys, 256u)));
+    } else {
+        if (num_qt * Hk < 80u && ap.num_kt >= 8u) {
+            const uint32_t want = ceil_div(96u, num_qt * Hk);
+            n_pf_splits = std::clamp(std::min(want, ap.num_kt / 4u), 1u, 16u);
+        }
+        ap.n_red_splits = n_pf_splits;
+    }
+
+    const uint64_t q_bytes     = align_up(uint64_t(H) * T_pad * Dh * sizeof(uint16_t));
+    const uint64_t r_bytes     = align_up(uint64_t(H) * T_pad * d_rel * sizeof(uint16_t));
+    const uint64_t kv_bytes    = align_up(uint64_t(Hk) * T_pad * Dh * sizeof(uint16_t));
+    const uint64_t rel_bytes   = (!p.rel_on_the_fly) ? align_up(uint64_t(T) * H * E_rel * sizeof(uint16_t)) : 0ull;
+    const uint64_t stg_bytes   = (!alias_stage_to_proc && run_stage_kernel)
+                                     ? align_up(uint64_t(Hk) * n_kv_stage * Dh * sizeof(uint16_t))
+                                     : 0ull;
+
+    const uint64_t sp_ml_bytes  = (n_pf_splits > 1u) ? align_up(uint64_t(T) * H * n_pf_splits * sizeof(float) * 2u) : 0;
+    const uint64_t sp_acc_bytes = (n_pf_splits > 1u) ? align_up(uint64_t(T) * H * n_pf_splits * Dh * sizeof(float)) : 0;
+
+    const uint64_t pmu_bytes   = use_int8_qk ? align_up(uint64_t(Hk) * ap.n_red_splits * Dh * sizeof(float)) : 0;
+    const uint64_t muk_bytes   = use_int8_qk ? align_up(uint64_t(Hk) * Dh * sizeof(float)) : 0;
+    const uint64_t ki8_bytes   = use_int8_qk ? align_up(uint64_t(Hk) * ap.num_kt * 32u * Dh * sizeof(int8_t)) : 0;
+    const uint64_t sk_bytes    = use_int8_qk ? align_up(uint64_t(Hk) * ap.num_kt * sizeof(float)) : 0;
+    const uint64_t qi8_bytes   = use_int8_qk ? align_up(uint64_t(H) * T_pad * Dh * sizeof(int8_t)) : 0;
+    const uint64_t sq_bytes    = use_int8_qk ? align_up(uint64_t(H) * num_qt * sizeof(float)) : 0;
+    const uint64_t seff_bytes  = use_int8_qk ? align_up(uint64_t(T) * H * sizeof(float)) : 0;
+
+    const uint64_t need_bytes = q_bytes + r_bytes + kv_bytes * 2u + rel_bytes + stg_bytes * 2u +
+                                sp_ml_bytes + sp_acc_bytes +
+                                pmu_bytes + muk_bytes + ki8_bytes + sk_bytes + qi8_bytes + sq_bytes + seff_bytes;
+    const bool use_caller_ws = p.scratch.valid() && (p.scratch.size >= need_bytes);
+    const uint64_t ws_base = use_caller_ws ? 0ull : alloc_ws_base(s, need_bytes, next_ring_slot(s));
+    auto slice_ws = [&](uint64_t& off, uint64_t bytes) -> BufferView {
+        if (bytes == 0ull) return dummy_buf_.view();
+        BufferView v = use_caller_ws ? p.scratch.slice(off, bytes) : scratch_slice(ws_base + off, bytes);
+        off += bytes;
+        return v;
+    };
+    uint64_t ws_off = 0;
+    BufferView q_proc   = slice_ws(ws_off, q_bytes);
+    BufferView r_proc   = slice_ws(ws_off, r_bytes);
+    BufferView k_proc   = slice_ws(ws_off, kv_bytes);
+    BufferView v_proc   = slice_ws(ws_off, kv_bytes);
+    BufferView rel_buf  = (rel_bytes > 0ull) ? slice_ws(ws_off, rel_bytes) : dummy_buf_.view();
+    BufferView k_stage  = alias_stage_to_proc ? k_proc : ((stg_bytes > 0ull) ? slice_ws(ws_off, stg_bytes) : k_proc);
+    BufferView v_stage  = alias_stage_to_proc ? v_proc : ((stg_bytes > 0ull) ? slice_ws(ws_off, stg_bytes) : v_proc);
+
+    // Step 1: Prologue
+    {
+        const BufferView bufs[18] = {
+            safe_view(p.q_raw), safe_view(p.r_raw), safe_view(p.k_raw), safe_view(p.v_raw),
+            safe_view(p.k_taps), safe_view(p.v_taps), safe_view(p.q_l2_scale), safe_view(p.rel_l2_scale),
+            safe_view(p.rel_proj_t), safe_view(p.k_sconv_w), safe_view(p.v_sconv_w),
+            safe_view(p.conv_ring_k), safe_view(p.conv_ring_v),
+            q_proc, r_proc, k_proc, v_proc, rel_buf,
+        };
+        s.dispatch_threadgroups(pso_prefill_prologue_, H, ceil_div(T_pad, 8u), 1, 256, 1, 1, bufs, 18, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+
+    // Step 2: Stage contiguous SWA ring when `pos0 > 0`
+    if (run_stage_kernel) {
+        const BufferView bufs[10] = {
+            safe_view(p.kv_cache_k), safe_view(p.kv_cache_v),
+            safe_view(p.kv_scales_k), safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16), safe_view(p.page_table),
+            k_proc, v_proc, k_stage, v_stage,
+        };
+        s.dispatch_threadgroups(pso_prefill_kv_stage_, ceil_div(n_kv_stage, 4u), Hk, 1,
+                                128, 1, 1, bufs, 10, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+
+    // Step 3: Flash Prefill Attention (`BQ=64` NAX `s12` by default when `T >= 64` & `n_pf_splits == 1`)
+    if (use_int8_qk) {
+        BufferView part_mu  = slice_ws(ws_off, pmu_bytes);
+        BufferView mu_k     = slice_ws(ws_off, muk_bytes);
+        BufferView k_i8     = slice_ws(ws_off, ki8_bytes);
+        BufferView s_k      = slice_ws(ws_off, sk_bytes);
+        BufferView q_i8     = slice_ws(ws_off, qi8_bytes);
+        BufferView s_q      = slice_ws(ws_off, sq_bytes);
+        BufferView sink_eff = slice_ws(ws_off, seff_bytes);
+
+        const BufferView pk_bufs[13] = {
+            k_stage,
+            safe_view(p.kv_cache_k), safe_view(p.kv_cache_v),
+            safe_view(p.kv_scales_k), safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16), safe_view(p.page_table),
+            k_proc, v_proc, part_mu, mu_k, k_i8, s_k,
+        };
+        s.dispatch_threadgroups(pso_prefill_int8_prep_k_, Hk, ap.n_red_splits, 1,
+                                128, 1, 1, pk_bufs, 13, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        attn_abi::AttnPrefillParams ap_p1 = ap;
+        ap_p1.flags |= 32u;
+        s.dispatch_threadgroups(pso_prefill_int8_prep_k_, Hk, ap.num_kt, 1,
+                                128, 1, 1, pk_bufs, 13, &ap_p1, sizeof(ap_p1));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView pq_bufs[6] = {
+            q_proc, safe_view(p.sink), mu_k, q_i8, s_q, sink_eff,
+        };
+        s.dispatch_threadgroups(pso_prefill_int8_prep_q_, num_qt, H, 1,
+                                128, 1, 1, pq_bufs, 6, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView att_bufs[19] = {
+            q_i8, s_q, k_i8, s_k, sink_eff, r_proc,
+            safe_view(p.rel_proj_t), rel_buf, safe_view(p.gate), v_stage,
+            safe_view(p.kv_cache_k), safe_view(p.kv_cache_v),
+            safe_view(p.kv_scales_k), safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16), safe_view(p.page_table),
+            k_proc, v_proc, safe_view(p.out_gated),
+        };
+        s.dispatch_threadgroups(pso_prefill_int8_nax_, ceil_div(T, 64u), Hk, 1,
+                                384, 1, 1, att_bufs, 19, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    } else {
+        BufferView split_ml  = (n_pf_splits > 1u) ? slice_ws(ws_off, sp_ml_bytes)  : dummy_buf_.view();
+        BufferView split_acc = (n_pf_splits > 1u) ? slice_ws(ws_off, sp_acc_bytes) : dummy_buf_.view();
+        const BufferView att_bufs[19] = {
+            q_proc, r_proc, safe_view(p.rel_proj_t), rel_buf,
+            safe_view(p.sink), safe_view(p.gate), k_stage, v_stage,
+            safe_view(p.kv_cache_k), safe_view(p.kv_cache_v),
+            safe_view(p.kv_scales_k), safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16), safe_view(p.page_table),
+            k_proc, v_proc, safe_view(p.out_gated), split_ml, split_acc,
+        };
+        static const bool kNoSwaBq64 = (std::getenv("DYNAMO_NO_SWA_BQ64") != nullptr);
+        const bool use_bq64 = (is_full || !kNoSwaBq64 || kForceBq64) && (n_pf_splits == 1u) && (T >= 64u);
+        if (use_bq64) {
+            s.dispatch_threadgroups(pso_prefill_nax_s12_, ceil_div(T, 64u), Hk, 1,
+                                    384, 1, 1, att_bufs, 19, &ap, sizeof(ap));
+        } else {
+            s.dispatch_threadgroups(pso_prefill_nax_s6_, num_qt, Hk, n_pf_splits,
+                                    192, 1, 1, att_bufs, 19, &ap, sizeof(ap));
+        }
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        if (n_pf_splits > 1u) {
+            const BufferView cb_bufs[5] = {
+                split_ml, split_acc, safe_view(p.sink), safe_view(p.gate), safe_view(p.out_gated),
+            };
+            s.dispatch_threadgroups(pso_prefill_splitk_comb_, H, T, 1,
+                                    32, 1, 1, cb_bufs, 5, &ap, sizeof(ap));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+    }
+
+    // Step 4: Deferred KV Cache + Conv Ring + Hot Slab Write
+    {
+        const BufferView w_bufs[12] = {
+            k_proc, v_proc, safe_view(p.k_raw), safe_view(p.v_raw),
+            safe_view(p.kv_cache_k), safe_view(p.kv_cache_v),
+            safe_view(p.kv_scales_k), safe_view(p.kv_scales_v),
+            safe_view(p.kv_hot_bf16), safe_view(p.page_table),
+            safe_view(p.conv_ring_k), safe_view(p.conv_ring_v),
+        };
+        s.dispatch_threadgroups(pso_prefill_kv_write_, ceil_div(T, 4u), Hk, 1,
+                                128, 1, 1, w_bufs, 12, &ap, sizeof(ap));
+    }
+}
+
+void AttnDispatcher::encode_route_par(MetalCommandStream& s, uint32_t slot, const attn_abi::RouterNormParams& rp_in,
+                                      uint32_t rows, const BufferView& mlp_in, const BufferView& router_w,
+                                      const BufferView& router_bias, const BufferView& ids, const BufferView& wts,
+                                      const BufferView& union_table, const BufferView& indirect_grid, bool build_union) {
+    attn_abi::RouterNormParams rp = rp_in;
+    rp.T = rows;
+    rp.flags = build_union ? 0u : 64u;
+    const BufferView bufs[9] = {
+        safe_view(mlp_in),
+        safe_view(router_w),
+        safe_view(router_bias),
+        safe_view(ids),
+        safe_view(wts),
+        safe_view(union_table),
+        safe_view(indirect_grid),
+        route_logits_slot_view(slot),
+        ctr_slot_view(slot, 1024, 64),
+    };
+    s.dispatch_threadgroups(pso_route_par_, ceil_div(kNumExperts, 4u), 1, 1, 128, 1, 1, bufs, 9, &rp, sizeof(rp));
+}
+
+void AttnDispatcher::encode_wo_postnorm_route(MetalCommandStream& s, const WoPostNormRouteDispatch& p) {
+    const uint32_t R = p.wo.num_rows;
+    const uint32_t D = kHiddenSize; // 2304
+    if (R == 0u) return;
+
+    const uint32_t slot = next_ring_slot(s);
+    const bool write_ring = (R <= 16u) || !p.open_verify;
+    attn_abi::RouterNormParams rp{};
+    rp.T                 = R;
+    rp.D                 = D;
+    rp.N_blocks          = p.num_blocks;
+    rp.E                 = kNumExperts;           // 128
+    rp.K_top             = kTopKExperts;          // 8
+    rp.pos0              = p.pos0;
+    rp.Rr                = kConvRingRows;         // 19
+    rp.wo_quant          = qk_u32(p.wo.w_o.quant_kind);
+    rp.ctrl_down_quant   = qk_u32(p.ctrl_down.quant_kind);
+    rp.ctrl_gain_quant   = qk_u32(p.ctrl_gain.quant_kind);
+    rp.ctrl_forget_quant = qk_u32(p.ctrl_forget.quant_kind);
+    rp.wo_outer_denom    = p.wo.w_o.outer_denom;
+    rp.grid_y_w13        = ceil_div(kW13Rows, 32u); // 72
+    rp.grid_y_w2         = ceil_div(D, 16u);        // 144
+    rp.eps               = kRmsNormEps;
+    rp.src_eps           = kSrcEps;
+    rp.cscale            = kConvScaleStatic;
+    rp.route_scale       = kRouteScale;
+
+    const bool loop_par = p.looped_pass && loop_par_ok(1u, R, &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget);
+    const uint32_t wo_amax_flag = (p.wo.w_o.amax.valid() &&
+                                   (p.wo.w_o.amax.size >= uint64_t(D) * sizeof(float))) ? 1024u : 0u;
+    const bool has_tree_conv = tree_active_ && (R == tree_R_) && (R >= 2u);
+    const uint32_t tree_conv_flag = has_tree_conv ? 2048u : 0u;
+    if (has_tree_conv) {
+        for (uint32_t i = 0; i < 4u; ++i) rp.tree_parent[i] = tree_parent_pk_[i];
+    }
+
+    // Macro-Fused 512-thread (`16`-warp, 100% SG occupancy!) Decode / Verify `wo_route` (`R = 1..16`, `!fuse_gate`):
+    // - Base (`!looped_pass`): 1 SINGLE LAUNCH (`ink_wo_route_base_{m1,m4,m8}`)!
+    // - Loop (`looped_pass`): 1 SINGLE LAUNCH (`ink_wo_loop_all_m1`) or 2-LAUNCH (`ink_wo_loop_down` + `ink_loop_gf_norm_route`)!
+    static const bool kWoLegacy  = (std::getenv("DYNAMO_WO_LEGACY") != nullptr);
+    static const int  kWoBaseMode = []() -> int {
+        const char* e = std::getenv("DYNAMO_WO_BASE_MODE");
+        if (e) return std::atoi(e);
+        if (std::getenv("DYNAMO_WO_BASE_1L") != nullptr) return 2;
+        return 0; // default mode=0: barrier-free 128-thr `wo_postnorm_m1` + 32x256 `mlp_norm_route_m1`
+    }();
+    static const int  kWoLoopMode = []() -> int {
+        const char* e = std::getenv("DYNAMO_WO_LOOP_MODE");
+        if (e) return std::atoi(e);
+        return 1; // default mode=1: barrier-free `wo_postnorm_m1` + `loop_prep_down_fused` + 72-TG `loop_gf_par` + 32x256 `norm_route_from_y_m1`
+    }();
+
+    // Exact / Small Multi-Row (`R = 2..16`) Verify Fast Path (`p.wo.exact_rows || R < 8u`):
+    // - Base (`!looped_pass`): 2 launches (`wo_postnorm_m4/m8` + `mlp_norm_route_m1`, saving -24 dispatches!)
+    // - Looped (`looped_pass`): 4 launches (`wo_postnorm_m4/m8` + `loop_prep_down_fused` + `loop_gf_par` + `norm_route_from_y_m1`, saving -48 dispatches!)
+    if (!kWoLegacy && R >= 2u && R <= 16u && (p.wo.exact_rows || R < 8u) &&
+        supports_fast_gemv_quant(rp.wo_quant) && (!p.looped_pass || loop_par)) {
+        const bool is_nv = (rp.wo_quant == 1u || rp.wo_quant == 6u);
+        rp.n_wo_tgs = is_nv ? ceil_div(D, 16u) : ceil_div(D, 8u);
+        const bool want_union = p.out_union_table.valid() || p.out_indirect_grid.valid();
+        rp.flags = (p.wo.fuse_gate ? 1u : 0u) |
+                   (p.is_block_first ? 2u : 0u) |
+                   (p.looped_pass ? 4u : 0u) |
+                   (write_ring ? 16u : 0u) |
+                   (p.wo.out_proj.valid() ? 32u : 0u) |
+                   wo_amax_flag |
+                   tree_conv_flag;
+        const uint32_t w_slot = (rp.wo_quant == 0u) ? 0u : ((rp.wo_quant == 3u) ? 1u : ((rp.wo_quant == 4u) ? 2u : 3u));
+        const BufferView wbufs[9] = {
+            safe_view(p.wo.attn_out), safe_view(p.wo.gate),
+            safe_view(p.wo.w_o.data), safe_view(p.wo.w_o.scales), safe_view(p.wo.w_o.amax),
+            safe_view(p.attn_sconv_w), safe_view(p.attn_conv_ring),
+            safe_view(p.wo.out_proj), safe_view(p.out_attn_conv),
+        };
+        s.dispatch_threadgroups((R <= 4u) ? pso_wo_postnorm_m4_[w_slot] : pso_wo_postnorm_m8_[w_slot],
+                                rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        attn_abi::RouterNormParams rp1 = rp;
+        if (!want_union) rp1.flags |= 64u;
+        if (!p.looped_pass) {
+            const BufferView rbufs[14] = {
+                safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv),
+                safe_view(p.mlp_query), safe_view(p.mlp_norm_w),
+                safe_view(p.router_w), safe_view(p.router_bias),
+                safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+                safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+                route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
+            };
+            s.dispatch_threadgroups(pso_mlp_norm_route_m1_, 32u, 1, 1, 256, 1, 1, rbufs, 14, &rp1, sizeof(rp1));
+            return;
+        }
+
+        const uint64_t dest_bytes = align_up(uint64_t(R) * D * sizeof(float));
+        const uint64_t h_bytes    = align_up(uint64_t(R) * 64u * sizeof(uint16_t));
+        uint64_t off = alloc_ws_base(s, dest_bytes + h_bytes + loop_par_need(1u, R), slot);
+        BufferView dest_f32 = scratch_slice(off, dest_bytes); off += dest_bytes;
+        BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+
+        attn_abi::AttnResParams lp{};
+        lp.T        = R;
+        lp.D        = D;
+        lp.N_blocks = p.num_blocks;
+        lp.Q        = 1u;
+        lp.S        = 1u;
+        lp.Sd       = 1u;
+        lp.G        = 64u;
+        lp.flags    = 1u | (p.is_block_first ? 4u : 0u);
+        lp.q_down   = rp.ctrl_down_quant;
+        lp.eps      = kRmsNormEps;
+        lp.src_eps  = kSrcEps;
+
+        const BufferView fbufs[14] = {
+            safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv), safe_view(p.mlp_query),
+            safe_view(p.msg_mlp),
+            safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+            safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+            safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+            dest_f32, h_buf, dummy_buf_.view(),
+        };
+        s.dispatch_threadgroups(pso_loop_prep_down_fused_, 16u, 1, R, 256, 1, 1, fbufs, 14, &lp, sizeof(lp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView nw1[1] = { p.mlp_norm_w };
+        const BufferView ox1[1] = { p.out_mlp_in };
+        BufferView y_view{}, ss_view{};
+        encode_loop_gf_only(s, off, slot, 1u, 1u, R, dest_f32, p.msg_mlp, h_buf,
+                            &p.ctrl_gain, &p.ctrl_forget, nw1, ox1,
+                            /*skip_norm_tail=*/true, &y_view, &ss_view);
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView nrbufs[12] = {
+            y_view, ss_view, safe_view(p.mlp_norm_w),
+            safe_view(p.router_w), safe_view(p.router_bias),
+            safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+            safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+            route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
+        };
+        s.dispatch_threadgroups(pso_norm_route_from_y_m1_, 32u, 1, 1, 256, 1, 1, nrbufs, 12, &rp1, sizeof(rp1));
+        return;
+    }
+
+    if (!kWoLegacy && R == 1u && !p.wo.fuse_gate && supports_fast_gemv_quant(rp.wo_quant) && (!p.looped_pass || loop_par)) {
+        const bool is_nv = (rp.wo_quant == 1u || rp.wo_quant == 6u);
+        const uint32_t n_wo_128 = is_nv ? ceil_div(D, 16u) : ceil_div(D, 8u);
+        const uint32_t n_wo_256 = is_nv ? ceil_div(D, 32u) : ceil_div(D, 16u);
+        const bool want_union = p.out_union_table.valid() || p.out_indirect_grid.valid();
+        rp.flags = (p.is_block_first ? 2u : 0u) |
+                   (p.looped_pass ? 4u : 0u) |
+                   (write_ring ? 16u : 0u) |
+                   (p.wo.out_proj.valid() ? 32u : 0u) |
+                   (want_union ? 0u : 64u) |
+                   wo_amax_flag;
+        const uint32_t w_slot = (rp.wo_quant == 0u) ? 0u : ((rp.wo_quant == 3u) ? 1u : ((rp.wo_quant == 4u) ? 2u : 3u));
+
+        if (!p.looped_pass) {
+            if (kWoBaseMode == 0) {
+                rp.n_wo_tgs = n_wo_128;
+                const BufferView wbufs[9] = {
+                    safe_view(p.wo.attn_out), safe_view(p.wo.gate),
+                    safe_view(p.wo.w_o.data), safe_view(p.wo.w_o.scales), safe_view(p.wo.w_o.amax),
+                    safe_view(p.attn_sconv_w), safe_view(p.attn_conv_ring),
+                    safe_view(p.wo.out_proj), safe_view(p.out_attn_conv),
+                };
+                s.dispatch_threadgroups(pso_wo_postnorm_m1_[w_slot], rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                const BufferView rbufs[14] = {
+                    safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv),
+                    safe_view(p.mlp_query), safe_view(p.mlp_norm_w),
+                    safe_view(p.router_w), safe_view(p.router_bias),
+                    safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+                    safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+                    route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
+                };
+                s.dispatch_threadgroups(pso_mlp_norm_route_m1_, 32u, 1, 1, 256, 1, 1, rbufs, 14, &rp, sizeof(rp));
+                return;
+            }
+            if (kWoBaseMode == 1) {
+                rp.n_wo_tgs = n_wo_256;
+                attn_abi::RouterNormParams rp_wo = rp;
+                rp_wo.flags |= 512u;
+                const BufferView bufs[20] = {
+                    safe_view(p.wo.attn_out),
+                    safe_view(p.wo.w_o.data),
+                    safe_view(p.wo.w_o.scales),
+                    safe_view(p.wo.w_o.amax),
+                    safe_view(p.attn_sconv_w),
+                    safe_view(p.attn_conv_ring),
+                    safe_view(p.blocks),
+                    safe_view(p.partial),
+                    safe_view(p.mlp_query),
+                    safe_view(p.mlp_norm_w),
+                    safe_view(p.router_w),
+                    safe_view(p.router_bias),
+                    safe_view(p.wo.out_proj),
+                    safe_view(p.out_attn_conv),
+                    safe_view(p.out_mlp_in),
+                    safe_view(p.out_expert_ids),
+                    safe_view(p.out_expert_wts),
+                    safe_view(p.out_union_table),
+                    safe_view(p.out_indirect_grid),
+                    ctr_slot_view(slot, 512, 64),
+                };
+                s.dispatch_threadgroups(pso_wo_route_base_m1_[w_slot], rp.n_wo_tgs, 1, 1, 256, 1, 1, bufs, 20, &rp_wo, sizeof(rp_wo));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                encode_route_par(s, slot, rp, 1u, p.out_mlp_in, p.router_w, p.router_bias, p.out_expert_ids,
+                                 p.out_expert_wts, p.out_union_table, p.out_indirect_grid, want_union);
+                return;
+            }
+            rp.n_wo_tgs = n_wo_256;
+            const BufferView bufs[20] = {
+                safe_view(p.wo.attn_out),
+                safe_view(p.wo.w_o.data),
+                safe_view(p.wo.w_o.scales),
+                safe_view(p.wo.w_o.amax),
+                safe_view(p.attn_sconv_w),
+                safe_view(p.attn_conv_ring),
+                safe_view(p.blocks),
+                safe_view(p.partial),
+                safe_view(p.mlp_query),
+                safe_view(p.mlp_norm_w),
+                safe_view(p.router_w),
+                safe_view(p.router_bias),
+                safe_view(p.wo.out_proj),
+                safe_view(p.out_attn_conv),
+                safe_view(p.out_mlp_in),
+                safe_view(p.out_expert_ids),
+                safe_view(p.out_expert_wts),
+                safe_view(p.out_union_table),
+                safe_view(p.out_indirect_grid),
+                ctr_slot_view(slot, 512, 64),
+            };
+            s.dispatch_threadgroups(pso_wo_route_base_m1_[w_slot], rp.n_wo_tgs, 1, 1, 256, 1, 1, bufs, 20, &rp, sizeof(rp));
+            return;
+        }
+
+        if (kWoLoopMode == 3) {
+            // Mode 3: 1-Launch Loop `wo_route` (`256` threads/TG -> `72`/`144` TGs across all 40 cores + SLC prefetch, 24 dispatches!)
+            rp.n_wo_tgs = n_wo_256;
+            const uint64_t dest_bytes = align_up(uint64_t(D) * sizeof(float));
+            const uint64_t ws_base    = alloc_ws_base(s, dest_bytes, slot);
+            BufferView dest_ws        = scratch_slice(ws_base, dest_bytes);
+            const BufferView bufs[28] = {
+                safe_view(p.wo.attn_out),
+                safe_view(p.wo.w_o.data),
+                safe_view(p.wo.w_o.scales),
+                safe_view(p.wo.w_o.amax),
+                safe_view(p.attn_sconv_w),
+                safe_view(p.attn_conv_ring),
+                safe_view(p.blocks),
+                safe_view(p.partial),
+                safe_view(p.mlp_query),
+                safe_view(p.msg_mlp),
+                safe_view(p.ctrl_down.data),
+                safe_view(p.ctrl_down.scales),
+                safe_view(p.ctrl_gain.data),
+                safe_view(p.ctrl_gain.scales),
+                safe_view(p.ctrl_forget.data),
+                safe_view(p.ctrl_forget.scales),
+                safe_view(p.mlp_norm_w),
+                safe_view(p.router_w),
+                safe_view(p.router_bias),
+                safe_view(p.wo.out_proj),
+                safe_view(p.out_attn_conv),
+                safe_view(p.out_mlp_in),
+                safe_view(p.out_expert_ids),
+                safe_view(p.out_expert_wts),
+                safe_view(p.out_union_table),
+                safe_view(p.out_indirect_grid),
+                dest_ws,
+                ctr_slot_view(slot, 3072, 64),
+            };
+            s.dispatch_threadgroups(pso_wo_loop_all_m1_[w_slot], rp.n_wo_tgs, 1, 1, 256, 1, 1, bufs, 28, &rp, sizeof(rp));
+            return;
+        }
+
+        if (kWoLoopMode == 5) {
+            // Mode 5 (2-launch = -48 barriers/step!): barrier-free `wo_postnorm_m1` + 32-core `ink_mlp_loop_norm_route_m1`!
+            rp.n_wo_tgs = n_wo_128;
+            const BufferView wbufs[9] = {
+                safe_view(p.wo.attn_out), safe_view(p.wo.gate),
+                safe_view(p.wo.w_o.data), safe_view(p.wo.w_o.scales), safe_view(p.wo.w_o.amax),
+                safe_view(p.attn_sconv_w), safe_view(p.attn_conv_ring),
+                safe_view(p.wo.out_proj), safe_view(p.out_attn_conv),
+            };
+            s.dispatch_threadgroups(pso_wo_postnorm_m1_[w_slot], rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const BufferView mbufs[21] = {
+                safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv),
+                safe_view(p.mlp_query), safe_view(p.msg_mlp),
+                safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+                safe_view(p.ctrl_gain.data), safe_view(p.ctrl_gain.scales),
+                safe_view(p.ctrl_forget.data), safe_view(p.ctrl_forget.scales),
+                safe_view(p.mlp_norm_w), safe_view(p.router_w), safe_view(p.router_bias),
+                safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+                safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+                route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
+            };
+            s.dispatch_threadgroups(pso_mlp_loop_norm_route_m1_, 32u, 1, 1, 256, 1, 1, mbufs, 21, &rp, sizeof(rp));
+            return;
+        }
+
+        if (kWoLoopMode == 6) {
+            // Mode 6 (3-launch = -24 barriers/step!): barrier-free `wo_postnorm_m1` + 32-core `loop_prep_down_fused` + 32-core `ink_norm_route_from_h_m1`!
+            rp.n_wo_tgs = n_wo_128;
+            const BufferView wbufs[9] = {
+                safe_view(p.wo.attn_out), safe_view(p.wo.gate),
+                safe_view(p.wo.w_o.data), safe_view(p.wo.w_o.scales), safe_view(p.wo.w_o.amax),
+                safe_view(p.attn_sconv_w), safe_view(p.attn_conv_ring),
+                safe_view(p.wo.out_proj), safe_view(p.out_attn_conv),
+            };
+            s.dispatch_threadgroups(pso_wo_postnorm_m1_[w_slot], rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const uint64_t dest_bytes = align_up(uint64_t(D) * sizeof(float));
+            const uint64_t h_bytes    = align_up(64u * sizeof(uint16_t));
+            uint64_t off = alloc_ws_base(s, dest_bytes + h_bytes, slot);
+            BufferView dest_f32 = scratch_slice(off, dest_bytes); off += dest_bytes;
+            BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+            attn_abi::AttnResParams lp{};
+            lp.T = 1u; lp.D = D; lp.N_blocks = p.num_blocks; lp.Q = 1u; lp.S = 1u; lp.Sd = 1u; lp.G = 64u;
+            lp.flags = 1u | (p.is_block_first ? 4u : 0u);
+            lp.q_down = rp.ctrl_down_quant; lp.eps = kRmsNormEps; lp.src_eps = kSrcEps;
+            const BufferView fbufs[14] = {
+                safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv), safe_view(p.mlp_query),
+                safe_view(p.msg_mlp),
+                safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+                safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+                safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+                dest_f32, h_buf, dummy_buf_.view(),
+            };
+            s.dispatch_threadgroups(pso_loop_prep_down_fused_, 32u, 1, 1, 256, 1, 1, fbufs, 14, &lp, sizeof(lp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const BufferView hrbufs[17] = {
+                dest_f32, safe_view(p.msg_mlp), h_buf,
+                safe_view(p.ctrl_gain.data), safe_view(p.ctrl_gain.scales),
+                safe_view(p.ctrl_forget.data), safe_view(p.ctrl_forget.scales),
+                safe_view(p.mlp_norm_w), safe_view(p.router_w), safe_view(p.router_bias),
+                safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+                safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+                route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
+            };
+            s.dispatch_threadgroups(pso_norm_route_from_h_m1_, 32u, 1, 1, 256, 1, 1, hrbufs, 17, &rp, sizeof(rp));
+            return;
+        }
+
+        if (kWoLoopMode == 1 || kWoLoopMode == 2 || kWoLoopMode == 4) {
+            rp.n_wo_tgs = n_wo_128;
+            const BufferView wbufs[9] = {
+                safe_view(p.wo.attn_out), safe_view(p.wo.gate),
+                safe_view(p.wo.w_o.data), safe_view(p.wo.w_o.scales), safe_view(p.wo.w_o.amax),
+                safe_view(p.attn_sconv_w), safe_view(p.attn_conv_ring),
+                safe_view(p.wo.out_proj), safe_view(p.out_attn_conv),
+            };
+            s.dispatch_threadgroups(pso_wo_postnorm_m1_[w_slot], rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const uint64_t dest_bytes = align_up(uint64_t(D) * sizeof(float));
+            const uint64_t h_bytes    = align_up(64u * sizeof(uint16_t));
+            const uint64_t y_bytes    = align_up(uint64_t(D) * sizeof(float));
+            const uint64_t ss_bytes   = align_up(72u * sizeof(float));
+            uint64_t off = alloc_ws_base(s, dest_bytes + h_bytes + y_bytes + ss_bytes + loop_par_need(1u, 1u), slot);
+            BufferView dest_f32 = scratch_slice(off, dest_bytes); off += dest_bytes;
+            BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+            attn_abi::AttnResParams lp{};
+            lp.T = 1u; lp.D = D; lp.N_blocks = p.num_blocks; lp.Q = 1u; lp.S = 1u; lp.Sd = 1u; lp.G = 64u;
+            lp.flags = 1u | (p.is_block_first ? 4u : 0u);
+            lp.q_down = rp.ctrl_down_quant; lp.eps = kRmsNormEps; lp.src_eps = kSrcEps;
+            const BufferView fbufs[14] = {
+                safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv), safe_view(p.mlp_query),
+                safe_view(p.msg_mlp),
+                safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+                safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+                safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+                dest_f32, h_buf, dummy_buf_.view(),
+            };
+            s.dispatch_threadgroups(pso_loop_prep_down_fused_, 32u, 1, 1, 256, 1, 1, fbufs, 14, &lp, sizeof(lp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            if (kWoLoopMode == 2 || kWoLoopMode == 4) {
+                BufferView y_ws  = scratch_slice(off, y_bytes);  off += y_bytes;
+                BufferView ss_ws = scratch_slice(off, ss_bytes); off += ss_bytes;
+                attn_abi::RouterNormParams rp_gf = rp;
+                if (kWoLoopMode == 4) rp_gf.flags |= 512u; // skip 1-core router -> run 32-core `encode_route_par`!
+                const BufferView gbufs[18] = {
+                    dest_f32, safe_view(p.msg_mlp), h_buf,
+                    safe_view(p.ctrl_gain.data), safe_view(p.ctrl_gain.scales),
+                    safe_view(p.ctrl_forget.data), safe_view(p.ctrl_forget.scales),
+                    safe_view(p.mlp_norm_w), safe_view(p.router_w), safe_view(p.router_bias),
+                    safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+                    safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+                    y_ws, ss_ws, ctr_slot_view(slot, 640, 64),
+                };
+                s.dispatch_threadgroups(pso_loop_gf_norm_route_, 72u, 1, 1, 256, 1, 1, gbufs, 18, &rp_gf, sizeof(rp_gf));
+                if (kWoLoopMode == 4) {
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    encode_route_par(s, slot, rp, 1u, p.out_mlp_in, p.router_w, p.router_bias, p.out_expert_ids,
+                                     p.out_expert_wts, p.out_union_table, p.out_indirect_grid, want_union);
+                }
+                return;
+            }
+
+            const BufferView nw1[1] = { p.mlp_norm_w };
+            const BufferView ox1[1] = { p.out_mlp_in };
+            BufferView y_view{}, ss_view{};
+            encode_loop_gf_only(s, off, slot, 1u, 1u, 1u, dest_f32, p.msg_mlp, h_buf,
+                                &p.ctrl_gain, &p.ctrl_forget, nw1, ox1,
+                                /*skip_norm_tail=*/true, &y_view, &ss_view);
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            const BufferView nrbufs[12] = {
+                y_view, ss_view, safe_view(p.mlp_norm_w),
+                safe_view(p.router_w), safe_view(p.router_bias),
+                safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+                safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+                route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
+            };
+            s.dispatch_threadgroups(pso_norm_route_from_y_m1_, 32u, 1, 1, 256, 1, 1, nrbufs, 12, &rp, sizeof(rp));
+            return;
+        }
+
+        // Mode 0 (2-launch = 48d): 256-thr SLC-prefetched `ink_wo_loop_down_m1` + 72-TG x 256-thr SLC-prefetched `ink_loop_gf_norm_route`!
+        rp.n_wo_tgs = n_wo_256;
+        const uint64_t dest_bytes = align_up(uint64_t(D) * sizeof(float));
+        const uint64_t pair_bytes = kAlignBytes;
+        const uint64_t h_bytes    = align_up(64u * sizeof(uint16_t));
+        const uint64_t y_bytes    = align_up(uint64_t(D) * sizeof(float));
+        const uint64_t ss_bytes   = align_up(72u * sizeof(float));
+        uint64_t off = alloc_ws_base(s, dest_bytes + pair_bytes + h_bytes + y_bytes + ss_bytes, slot);
+        BufferView dest_ws = scratch_slice(off, dest_bytes); off += dest_bytes;
+        BufferView pair_ws = scratch_slice(off, pair_bytes); off += pair_bytes;
+        BufferView h_ws    = scratch_slice(off, h_bytes);    off += h_bytes;
+        BufferView y_ws    = scratch_slice(off, y_bytes);    off += y_bytes;
+        BufferView ss_ws   = scratch_slice(off, ss_bytes);   off += ss_bytes;
+
+        const BufferView dbufs[18] = {
+            safe_view(p.wo.attn_out),
+            safe_view(p.wo.w_o.data),
+            safe_view(p.wo.w_o.scales),
+            safe_view(p.wo.w_o.amax),
+            safe_view(p.attn_sconv_w),
+            safe_view(p.attn_conv_ring),
+            safe_view(p.blocks),
+            safe_view(p.partial),
+            safe_view(p.mlp_query),
+            safe_view(p.msg_mlp),
+            safe_view(p.ctrl_down.data),
+            safe_view(p.ctrl_down.scales),
+            safe_view(p.wo.out_proj),
+            safe_view(p.out_attn_conv),
+            dest_ws,
+            pair_ws,
+            h_ws,
+            ctr_slot_view(slot, 3072, 64),
+        };
+        s.dispatch_threadgroups(pso_wo_loop_down_m1_[w_slot], rp.n_wo_tgs, 1, 1, 256, 1, 1, dbufs, 18, &rp, sizeof(rp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView gbufs[18] = {
+            dest_ws,
+            safe_view(p.msg_mlp),
+            h_ws,
+            safe_view(p.ctrl_gain.data),
+            safe_view(p.ctrl_gain.scales),
+            safe_view(p.ctrl_forget.data),
+            safe_view(p.ctrl_forget.scales),
+            safe_view(p.mlp_norm_w),
+            safe_view(p.router_w),
+            safe_view(p.router_bias),
+            safe_view(p.out_mlp_in),
+            safe_view(p.out_expert_ids),
+            safe_view(p.out_expert_wts),
+            safe_view(p.out_union_table),
+            safe_view(p.out_indirect_grid),
+            y_ws,
+            ss_ws,
+            ctr_slot_view(slot, 640, 64),
+        };
+        s.dispatch_threadgroups(pso_loop_gf_norm_route_, 72u, 1, 1, 256, 1, 1, gbufs, 18, &rp, sizeof(rp));
+        return;
+    }
+
+    // Gated R == 1 fast path (`wo.fuse_gate == true`)
+    if (R == 1u && p.wo.fuse_gate && supports_fast_gemv_quant(rp.wo_quant) && (!p.looped_pass || loop_par)) {
+        const bool is_nv = (rp.wo_quant == 1u || rp.wo_quant == 6u);
+        rp.n_wo_tgs = is_nv ? ceil_div(D, 16u) : ceil_div(D, 8u);
+        rp.flags = 1u |
+                   (p.is_block_first ? 2u : 0u) |
+                   (p.looped_pass ? 4u : 0u) |
+                   (write_ring ? 16u : 0u) |
+                   (p.wo.out_proj.valid() ? 32u : 0u) |
+                   wo_amax_flag;
+        const BufferView wbufs[9] = {
+            safe_view(p.wo.attn_out), safe_view(p.wo.gate),
+            safe_view(p.wo.w_o.data), safe_view(p.wo.w_o.scales), safe_view(p.wo.w_o.amax),
+            safe_view(p.attn_sconv_w), safe_view(p.attn_conv_ring),
+            safe_view(p.wo.out_proj), safe_view(p.out_attn_conv),
+        };
+        s.dispatch_threadgroups(pso_wo_postnorm_m1_gated_, rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const bool want_union = p.out_union_table.valid() || p.out_indirect_grid.valid();
+        if (!p.looped_pass) {
+            attn_abi::RouterNormParams rp1 = rp;
+            if (!want_union) rp1.flags |= 64u;
+            const BufferView rbufs[14] = {
+                safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv),
+                safe_view(p.mlp_query), safe_view(p.mlp_norm_w),
+                safe_view(p.router_w), safe_view(p.router_bias),
+                safe_view(p.out_mlp_in), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+                safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
+                route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
+            };
+            s.dispatch_threadgroups(pso_mlp_norm_route_m1_, 32u, 1, 1, 256, 1, 1, rbufs, 14, &rp1, sizeof(rp1));
+            return;
+        }
+        const uint64_t dest_bytes = align_up(uint64_t(D) * sizeof(float));
+        const uint64_t h_bytes    = align_up(64u * sizeof(uint16_t));
+        uint64_t off = alloc_ws_base(s, dest_bytes + h_bytes + loop_par_need(1u, 1u), slot);
+        BufferView dest_f32 = scratch_slice(off, dest_bytes); off += dest_bytes;
+        BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+        attn_abi::AttnResParams lp{};
+        lp.T = 1u; lp.D = D; lp.N_blocks = p.num_blocks; lp.Q = 1u; lp.S = 1u; lp.Sd = 1u; lp.G = 64u;
+        lp.flags = 1u | (p.is_block_first ? 4u : 0u);
+        lp.q_down = rp.ctrl_down_quant; lp.eps = kRmsNormEps; lp.src_eps = kSrcEps;
+        const BufferView fbufs[14] = {
+            safe_view(p.blocks), safe_view(p.partial), safe_view(p.out_attn_conv), safe_view(p.mlp_query),
+            safe_view(p.msg_mlp),
+            safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+            safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+            safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales),
+            dest_f32, h_buf, dummy_buf_.view(),
+        };
+        s.dispatch_threadgroups(pso_loop_prep_down_fused_, 16u, 1, 1, 256, 1, 1, fbufs, 14, &lp, sizeof(lp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+        const BufferView nw1[1] = { p.mlp_norm_w };
+        const BufferView ox1[1] = { p.out_mlp_in };
+        encode_loop_gf_only(s, off, slot, 1u, 1u, 1u, dest_f32, p.msg_mlp, h_buf,
+                            &p.ctrl_gain, &p.ctrl_forget, nw1, ox1);
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+        encode_route_par(s, slot, rp, 1u, p.out_mlp_in, p.router_w, p.router_bias, p.out_expert_ids,
+                         p.out_expert_wts, p.out_union_table, p.out_indirect_grid, want_union);
+        return;
+    }
+
+    // Batched B=8..16 (`!exact_rows`) & Prefill (`R > 16`) NAX / Modular path:
+    const bool use_wo_nax = (!p.wo.exact_rows) && (R >= 8u) && supports_fast_gemv_quant(rp.wo_quant);
+    const uint64_t wo_half_bytes = use_wo_nax
+        ? (align_up(uint64_t(R) * kQDim * sizeof(uint16_t)) +
+           (p.wo.fuse_gate ? align_up(uint64_t(R) * kQDim * sizeof(uint16_t)) : 0ull) +
+           align_up(uint64_t(R) * sizeof(float)))
+        : 0ull;
+    const uint64_t proj_bytes = align_up(uint64_t(R) * D * sizeof(uint16_t));
+    const uint64_t dest_need  = p.looped_pass ? align_up(uint64_t(R) * D * sizeof(float)) : 0;
+    const uint64_t rt_need    = (R > 16u) ? align_up(uint64_t(R) * kNumExperts * sizeof(float)) : 0;
+    const bool loop_nax = p.looped_pass && loop_nax_ok(1u, R, p.wo.exact_rows, &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget);
+    const bool use_loop_par = loop_par && !loop_nax;
+    const bool fuse_pair_nax = loop_nax && (R <= kLoopNaxChunkRows);
+    const uint64_t pre_pair_bytes = fuse_pair_nax ? align_up(uint64_t(R) * (2u * D) * sizeof(uint16_t)) : 0;
+    const uint64_t ctrl_need  = (p.looped_pass && !use_loop_par && !loop_nax)
+        ? (align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t)) +
+           align_up(uint64_t(kLoopBlendChunkRows) * 64u * sizeof(uint16_t)) +
+           2u * align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float)))
+        : 0;
+    const uint64_t extra_loop = use_loop_par ? loop_par_need(1u, R) : (loop_nax ? loop_nax_need(1u, R) : 0);
+    uint64_t off = alloc_ws_base(s, (p.wo.out_proj.valid() ? 0 : proj_bytes) + wo_half_bytes + dest_need + pre_pair_bytes + ctrl_need + extra_loop + rt_need, slot);
+
+    BufferView wo_proj = p.wo.out_proj.valid() ? p.wo.out_proj : scratch_slice(off, proj_bytes);
+    if (!p.wo.out_proj.valid()) off += proj_bytes;
+
+    if (use_wo_nax) {
+        const uint64_t h_bytes   = align_up(uint64_t(R) * kQDim * sizeof(uint16_t));
+        const uint64_t rsc_bytes = align_up(uint64_t(R) * sizeof(float));
+        BufferView x_half = scratch_slice(off, h_bytes); off += h_bytes;
+        BufferView x_bf16 = safe_view(p.wo.attn_out);
+        if (p.wo.fuse_gate) {
+            x_bf16 = scratch_slice(off, h_bytes); off += h_bytes;
+        }
+        BufferView x_row_sc = scratch_slice(off, rsc_bytes); off += rsc_bytes;
+
+        attn_abi::RouterNormParams rp_wo = rp;
+        rp_wo.flags = (p.wo.fuse_gate ? 1u : 0u) | wo_amax_flag;
+        const BufferView cbufs[5] = {
+            safe_view(p.wo.attn_out), safe_view(p.wo.gate), x_half, x_bf16, x_row_sc,
+        };
+        s.dispatch_threadgroups(pso_wo_cast_half_guarded_, R, 1, 1, 256, 1, 1, cbufs, 5, &rp_wo, sizeof(rp_wo));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView nbufs[7] = {
+            x_bf16, x_half, x_row_sc,
+            safe_view(p.wo.w_o.data), safe_view(p.wo.w_o.scales), safe_view(p.wo.w_o.amax),
+            wo_proj,
+        };
+        const bool use_bm16 = (R < 32u);
+        s.dispatch_threadgroups(use_bm16 ? pso_wo_nax_half_bm16_ : pso_wo_nax_half_bm64_,
+                                ceil_div(D, 64u), ceil_div(R, use_bm16 ? 16u : 64u), 1,
+                                128, 1, 1, nbufs, 7, &rp_wo, sizeof(rp_wo));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    } else {
+        attn_abi::RouterNormParams rp_wo = rp;
+        rp_wo.flags = (p.wo.fuse_gate ? 1u : 0u) | 128u | wo_amax_flag; // proj_only
+        const BufferView bufs[9] = {
+            safe_view(p.wo.attn_out),
+            safe_view(p.wo.gate),
+            safe_view(p.wo.w_o.data),
+            safe_view(p.wo.w_o.scales),
+            safe_view(p.wo.w_o.amax),
+            safe_view(p.attn_sconv_w),
+            safe_view(p.attn_conv_ring),
+            wo_proj,
+            safe_view(p.out_attn_conv),
+        };
+        s.dispatch_threadgroups(pso_wo_sconv_, ceil_div(D, 8u), 1, 1,
+                                256, 1, 1, bufs, 9, &rp_wo, sizeof(rp_wo));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+
+    const uint64_t dest_bytes = p.looped_pass ? align_up(uint64_t(R) * D * sizeof(float)) : 0;
+    BufferView dest_f32 = p.looped_pass ? scratch_slice(off, dest_bytes) : dummy_buf_.view();
+    if (p.looped_pass) off += dest_bytes;
+
+    BufferView pre_pair_buf = fuse_pair_nax ? scratch_slice(off, pre_pair_bytes) : dummy_buf_.view();
+    if (fuse_pair_nax) off += pre_pair_bytes;
+
+    {
+        attn_abi::RouterNormParams rp_mr = rp;
+        const bool ring_in_part = write_ring && (R <= 16u);
+        rp_mr.flags = (p.is_block_first ? 2u : 0u) |
+                      (p.looped_pass ? 4u : 0u) |
+                      (ring_in_part ? 16u : 0u) |
+                      (fuse_pair_nax ? 256u : 0u) |
+                      tree_conv_flag;
+        const BufferView bufs[12] = {
+            wo_proj,
+            safe_view(p.attn_sconv_w),
+            safe_view(p.attn_conv_ring),
+            safe_view(p.blocks),
+            safe_view(p.partial),
+            safe_view(p.mlp_query),
+            safe_view(p.mlp_norm_w),
+            safe_view(p.out_attn_conv),
+            safe_view(p.out_mlp_in),
+            dest_f32,
+            safe_view(p.msg_mlp),
+            pre_pair_buf,
+        };
+        s.dispatch_threadgroups(pso_mix_route_part_, R, 1, 1, 256, 1, 1, bufs, 12, &rp_mr, sizeof(rp_mr));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        if (write_ring && (R > 16u)) {
+            attn_abi::ShortConvParams sp{};
+            sp.T      = R;
+            sp.C      = D;
+            sp.K      = kSConvKernel;
+            sp.Rr     = kConvRingRows;
+            sp.pos0   = p.pos0;
+            sp.cscale = kConvScaleStatic;
+            const uint32_t nrows = R - (R > sp.Rr ? R - sp.Rr : 0u);
+            const BufferView rw_bufs[2] = { wo_proj, safe_view(p.attn_conv_ring) };
+            s.dispatch_threadgroups(pso_sconv_ring_write_, ceil_div(nrows * D, 256u), 1, 1,
+                                    256, 1, 1, rw_bufs, 2, &sp, sizeof(sp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+    }
+
+    if (loop_nax) {
+        const BufferView nw1[1] = { p.mlp_norm_w };
+        const BufferView ox1[1] = { p.out_mlp_in };
+        encode_loop_blend_nax(s, off, 1u, 1u, R, dest_f32, p.msg_mlp, &p.ctrl_down, &p.ctrl_gain,
+                              &p.ctrl_forget, nw1, ox1, fuse_pair_nax, pre_pair_buf);
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    } else if (use_loop_par) {
+        const BufferView nw1[1] = { p.mlp_norm_w };
+        const BufferView ox1[1] = { p.out_mlp_in };
+        encode_loop_blend_par(s, off, slot, 1u, 1u, R, dest_f32, p.msg_mlp, &p.ctrl_down, &p.ctrl_gain,
+                              &p.ctrl_forget, nw1, ox1);
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    } else if (p.looped_pass) {
+        const uint32_t G_ctrl = 64u;
+        const uint64_t pair_bytes = align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t));
+        const uint64_t h_bytes    = align_up(uint64_t(kLoopBlendChunkRows) * G_ctrl * sizeof(uint16_t));
+        const uint64_t gf_bytes   = align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float));
+        BufferView pair_buf = scratch_slice(off, pair_bytes); off += pair_bytes;
+        BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+        BufferView gn_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+        BufferView fg_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+
+        for (uint32_t r0 = 0; r0 < R; r0 += kLoopBlendChunkRows) {
+            const uint32_t bt = std::min(kLoopBlendChunkRows, R - r0);
+            BufferView d_sub = dest_f32.slice(uint64_t(r0) * D * sizeof(float), uint64_t(bt) * D * sizeof(float));
+            BufferView m_sub = safe_view(p.msg_mlp).slice(uint64_t(r0) * D * sizeof(float), uint64_t(bt) * D * sizeof(float));
+            BufferView y_sub = safe_view(p.out_mlp_in).slice(uint64_t(r0) * D * sizeof(uint16_t), uint64_t(bt) * D * sizeof(uint16_t));
+
+            attn_abi::AttnResParams lp{};
+            lp.T            = bt;
+            lp.D            = D;
+            lp.S            = 1u;
+            lp.Sd           = 1u;
+            lp.G            = G_ctrl;
+            lp.q_down       = qk_u32(p.ctrl_down.quant_kind);
+            lp.q_gain       = qk_u32(p.ctrl_gain.quant_kind);
+            lp.q_forget     = qk_u32(p.ctrl_forget.quant_kind);
+            lp.n_rows_chunk = bt;
+            lp.eps          = kRmsNormEps;
+            lp.src_eps      = kSrcEps;
+
+            const BufferView pb[3] = { d_sub, m_sub, pair_buf };
+            s.dispatch_threadgroups(pso_loop_blend_pair_, bt, 1, 1, 256, 1, 1, pb, 3, &lp, sizeof(lp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const BufferView db[4] = { pair_buf, safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales), h_buf };
+            s.dispatch_threadgroups(pso_loop_blend_down_, G_ctrl, bt, 1, 256, 1, 1, db, 4, &lp, sizeof(lp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            if ((!p.wo.exact_rows) && (bt >= 16u) && (lp.q_gain == 0u) && (lp.q_forget == 0u)) {
+                const BufferView gfb[5] = { h_buf, safe_view(p.ctrl_gain.data), safe_view(p.ctrl_forget.data), gn_buf, fg_buf };
+                s.dispatch_threadgroups(pso_loop_blend_gf_nax_, ceil_div(D, 64u), ceil_div(bt, 64u), 1,
+                                        128, 1, 1, gfb, 5, &lp, sizeof(lp));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                const BufferView ynb[6] = { d_sub, m_sub, gn_buf, fg_buf, safe_view(p.mlp_norm_w), y_sub };
+                s.dispatch_threadgroups(pso_loop_blend_yn_, bt, 1, 1, 256, 1, 1, ynb, 6, &lp, sizeof(lp));
+            } else {
+                const BufferView gnb[9] = {
+                    d_sub, m_sub, h_buf, safe_view(p.ctrl_gain.data), safe_view(p.ctrl_gain.scales),
+                    safe_view(p.ctrl_forget.data), safe_view(p.ctrl_forget.scales), safe_view(p.mlp_norm_w), y_sub,
+                };
+                s.dispatch_threadgroups(pso_loop_blend_gate_norm_, bt, 1, 1, 256, 1, 1, gnb, 9, &lp, sizeof(lp));
+            }
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+    }
+
+    if (R <= 16u) {
+        const bool want_union = p.out_union_table.valid() || p.out_indirect_grid.valid();
+        encode_route_par(s, slot, rp, R, p.out_mlp_in, p.router_w, p.router_bias, p.out_expert_ids,
+                         p.out_expert_wts, p.out_union_table, p.out_indirect_grid, want_union);
+    } else {
+        BufferView logits = scratch_slice(off, align_up(uint64_t(R) * kNumExperts * sizeof(float)));
+        const BufferView lb[3] = { safe_view(p.out_mlp_in), safe_view(p.router_w), logits };
+        const bool use_bm16 = (R < 32u);
+        s.dispatch_threadgroups(use_bm16 ? pso_route_nax_logits_bm16_ : pso_route_nax_logits_,
+                                ceil_div(kNumExperts, 64u), ceil_div(R, use_bm16 ? 16u : 64u), 1,
+                                128, 1, 1, lb, 3, &rp, sizeof(rp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const BufferView tb[4] = {
+            logits, safe_view(p.router_bias), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+        };
+        s.dispatch_threadgroups(pso_route_topk_from_logits_, R, 1, 1, 32, 1, 1, tb, 4, &rp, sizeof(rp));
+    }
+}
+
+void AttnDispatcher::encode_loop_msg_pre(MetalCommandStream& s, const LoopMsgPreDispatch& p) {
+    if (p.num_rows == 0u) return;
+    attn_abi::AttnResParams ap{};
+    ap.T       = p.num_rows;
+    ap.D       = kHiddenSize;
+    ap.src_eps = kSrcEps;
+    ap.eps     = kRmsNormEps;
+    const BufferView bufs[4] = {
+        safe_view(p.bank0),
+        safe_view(p.bank1),
+        safe_view(p.loop_msg_q),
+        safe_view(p.out_msgs),
+    };
+    s.dispatch_threadgroups(pso_loop_msg_pre_, 12u, ceil_div(p.num_rows, 8u), 1,
+                            256, 1, 1, bufs, 4, &ap, sizeof(ap));
+}
+
+void AttnDispatcher::encode_mix_route_fused(MetalCommandStream& s, const MixRouteFusedDispatch& p) {
+    const uint32_t T = p.num_rows;
+    const uint32_t D = kHiddenSize;
+    if (T == 0u) return;
+
+    const uint32_t slot = next_ring_slot(s);
+    attn_abi::RouterNormParams rp{};
+    rp.T           = T;
+    rp.D           = D;
+    rp.N_blocks    = p.num_blocks;
+    rp.E           = kNumExperts;
+    rp.K_top       = kTopKExperts;
+    rp.pos0        = p.pos0;
+    rp.Rr          = kConvRingRows;
+    rp.grid_y_w13  = ceil_div(kW13Rows, 32u);
+    rp.grid_y_w2   = ceil_div(D, 16u);
+    rp.eps         = kRmsNormEps;
+    rp.src_eps     = kSrcEps;
+    rp.cscale      = kConvScaleStatic;
+    rp.route_scale = kRouteScale;
+
+    const bool ring_in_part = (T <= 16u);
+    const bool loop_nax = p.looped_pass && loop_nax_ok(1u, T, p.exact_rows, &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget);
+    const bool loop_par = p.looped_pass && !loop_nax && loop_par_ok(1u, T, &p.ctrl_down, &p.ctrl_gain, &p.ctrl_forget);
+    const bool fuse_pair_nax = loop_nax && (T <= kLoopNaxChunkRows);
+
+    const bool has_tree_conv = tree_active_ && (T == tree_R_) && (T >= 2u);
+    if (has_tree_conv) {
+        for (uint32_t i = 0; i < 4u; ++i) rp.tree_parent[i] = tree_parent_pk_[i];
+    }
+    rp.flags = (p.is_block_first ? 2u : 0u) |
+               (p.looped_pass ? 4u : 0u) |
+               (ring_in_part ? 16u : 0u) |
+               (fuse_pair_nax ? 256u : 0u) |
+               (has_tree_conv ? 2048u : 0u);
+
+    const uint64_t dest_bytes = p.looped_pass ? align_up(uint64_t(T) * D * sizeof(float)) : 0;
+    const uint64_t pre_pair_bytes = fuse_pair_nax ? align_up(uint64_t(T) * (2u * D) * sizeof(uint16_t)) : 0;
+    const uint64_t loop_chunk_need = (p.looped_pass && !loop_par && !loop_nax)
+        ? (align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t)) +
+           align_up(uint64_t(kLoopBlendChunkRows) * 64u * sizeof(uint16_t)) +
+           2u * align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float)))
+        : 0;
+    const uint64_t rt_need = (!p.exact_rows && T > 16u) ? align_up(uint64_t(T) * kNumExperts * sizeof(float)) : 0;
+    const uint64_t extra_loop = loop_par ? loop_par_need(1u, T) : (loop_nax ? loop_nax_need(1u, T) : 0);
+    uint64_t off = alloc_ws_base(s, dest_bytes + pre_pair_bytes + loop_chunk_need + extra_loop + rt_need, slot);
+
+    BufferView dest_f32 = p.looped_pass ? scratch_slice(off, dest_bytes) : dummy_buf_.view();
+    if (p.looped_pass) off += dest_bytes;
+
+    BufferView pre_pair_buf = fuse_pair_nax ? scratch_slice(off, pre_pair_bytes) : dummy_buf_.view();
+    if (fuse_pair_nax) off += pre_pair_bytes;
+
+    const BufferView bufs[12] = {
+        safe_view(p.attn_proj),
+        safe_view(p.attn_sconv_w),
+        safe_view(p.attn_conv_ring),
+        safe_view(p.blocks),
+        safe_view(p.partial),
+        safe_view(p.mlp_query),
+        safe_view(p.mlp_norm_w),
+        safe_view(p.out_attn_conv),
+        safe_view(p.out_mlp_in),
+        dest_f32,
+        safe_view(p.msg_mlp),
+        pre_pair_buf,
+    };
+    s.dispatch_threadgroups(pso_mix_route_part_, T, 1, 1, 256, 1, 1, bufs, 12, &rp, sizeof(rp));
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    if (!ring_in_part) {
+        attn_abi::ShortConvParams sp{};
+        sp.T = T; sp.C = D; sp.K = kSConvKernel; sp.Rr = kConvRingRows; sp.pos0 = p.pos0;
+        const uint32_t nrows = T - (T > sp.Rr ? T - sp.Rr : 0u);
+        const BufferView rw_bufs[2] = { safe_view(p.attn_proj), safe_view(p.attn_conv_ring) };
+        s.dispatch_threadgroups(pso_sconv_ring_write_, ceil_div(nrows * D, 256u), 1, 1,
+                                256, 1, 1, rw_bufs, 2, &sp, sizeof(sp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+
+    if (loop_nax) {
+        const BufferView nw1[1] = { p.mlp_norm_w };
+        const BufferView ox1[1] = { p.out_mlp_in };
+        encode_loop_blend_nax(s, off, 1u, 1u, T, dest_f32, p.msg_mlp, &p.ctrl_down, &p.ctrl_gain,
+                              &p.ctrl_forget, nw1, ox1, fuse_pair_nax, pre_pair_buf);
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    } else if (loop_par) {
+        const BufferView nw1[1] = { p.mlp_norm_w };
+        const BufferView ox1[1] = { p.out_mlp_in };
+        encode_loop_blend_par(s, off, slot, 1u, 1u, T, dest_f32, p.msg_mlp, &p.ctrl_down, &p.ctrl_gain,
+                              &p.ctrl_forget, nw1, ox1);
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    } else if (p.looped_pass) {
+        const uint32_t G_ctrl = 64u;
+        const uint64_t pair_bytes = align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t));
+        const uint64_t h_bytes    = align_up(uint64_t(kLoopBlendChunkRows) * G_ctrl * sizeof(uint16_t));
+        const uint64_t gf_bytes   = align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float));
+        BufferView pair_buf = scratch_slice(off, pair_bytes); off += pair_bytes;
+        BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+        BufferView gn_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+        BufferView fg_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+
+        for (uint32_t r0 = 0; r0 < T; r0 += kLoopBlendChunkRows) {
+            const uint32_t bt = std::min(kLoopBlendChunkRows, T - r0);
+            BufferView d_sub = dest_f32.slice(uint64_t(r0) * D * sizeof(float), uint64_t(bt) * D * sizeof(float));
+            BufferView m_sub = safe_view(p.msg_mlp).slice(uint64_t(r0) * D * sizeof(float), uint64_t(bt) * D * sizeof(float));
+            BufferView y_sub = safe_view(p.out_mlp_in).slice(uint64_t(r0) * D * sizeof(uint16_t), uint64_t(bt) * D * sizeof(uint16_t));
+
+            attn_abi::AttnResParams lp{};
+            lp.T = bt; lp.D = D; lp.S = 1u; lp.Sd = 1u; lp.G = G_ctrl;
+            lp.q_down   = qk_u32(p.ctrl_down.quant_kind);
+            lp.q_gain   = qk_u32(p.ctrl_gain.quant_kind);
+            lp.q_forget = qk_u32(p.ctrl_forget.quant_kind);
+            lp.n_rows_chunk = bt; lp.eps = kRmsNormEps; lp.src_eps = kSrcEps;
+
+            const BufferView pb[3] = { d_sub, m_sub, pair_buf };
+            s.dispatch_threadgroups(pso_loop_blend_pair_, bt, 1, 1, 256, 1, 1, pb, 3, &lp, sizeof(lp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const BufferView db[4] = { pair_buf, safe_view(p.ctrl_down.data), safe_view(p.ctrl_down.scales), h_buf };
+            s.dispatch_threadgroups(pso_loop_blend_down_, G_ctrl, bt, 1, 256, 1, 1, db, 4, &lp, sizeof(lp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            if (!p.exact_rows && bt >= 16u && lp.q_gain == 0u && lp.q_forget == 0u) {
+                const BufferView gfb[5] = { h_buf, safe_view(p.ctrl_gain.data), safe_view(p.ctrl_forget.data), gn_buf, fg_buf };
+                s.dispatch_threadgroups(pso_loop_blend_gf_nax_, ceil_div(D, 64u), ceil_div(bt, 64u), 1,
+                                        128, 1, 1, gfb, 5, &lp, sizeof(lp));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+                const BufferView ynb[6] = { d_sub, m_sub, gn_buf, fg_buf, safe_view(p.mlp_norm_w), y_sub };
+                s.dispatch_threadgroups(pso_loop_blend_yn_, bt, 1, 1, 256, 1, 1, ynb, 6, &lp, sizeof(lp));
+            } else {
+                const BufferView gnb[9] = {
+                    d_sub, m_sub, h_buf, safe_view(p.ctrl_gain.data), safe_view(p.ctrl_gain.scales),
+                    safe_view(p.ctrl_forget.data), safe_view(p.ctrl_forget.scales), safe_view(p.mlp_norm_w), y_sub,
+                };
+                s.dispatch_threadgroups(pso_loop_blend_gate_norm_, bt, 1, 1, 256, 1, 1, gnb, 9, &lp, sizeof(lp));
+            }
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+    }
+
+    if (T <= 16u) {
+        encode_route_par(s, slot, rp, T, p.out_mlp_in, p.router_w, p.router_bias, p.out_expert_ids,
+                         p.out_expert_wts, BufferView{}, BufferView{}, false);
+    } else if (p.exact_rows) {
+        attn_abi::RouterNormParams rp_rt = rp;
+        rp_rt.flags = 64u;
+        const BufferView r_bufs[7] = {
+            safe_view(p.out_mlp_in),
+            safe_view(p.router_w),
+            safe_view(p.router_bias),
+            safe_view(p.out_expert_ids),
+            safe_view(p.out_expert_wts),
+            dummy_buf_.view(),
+            dummy_buf_.view(),
+        };
+        s.dispatch_threadgroups(pso_route_f32_, T, 1, 1, 256, 1, 1, r_bufs, 7, &rp_rt, sizeof(rp_rt));
+    } else {
+        BufferView logits = scratch_slice(off, align_up(uint64_t(T) * kNumExperts * sizeof(float)));
+        const BufferView lb[3] = { safe_view(p.out_mlp_in), safe_view(p.router_w), logits };
+        const bool use_bm16 = (T < 32u);
+        s.dispatch_threadgroups(use_bm16 ? pso_route_nax_logits_bm16_ : pso_route_nax_logits_,
+                                ceil_div(kNumExperts, 64u), ceil_div(T, use_bm16 ? 16u : 64u), 1,
+                                128, 1, 1, lb, 3, &rp, sizeof(rp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+        const BufferView tb[4] = {
+            logits, safe_view(p.router_bias), safe_view(p.out_expert_ids), safe_view(p.out_expert_wts),
+        };
+        s.dispatch_threadgroups(pso_route_topk_from_logits_, T, 1, 1, 32, 1, 1, tb, 4, &rp, sizeof(rp));
+    }
+}
+
+void AttnDispatcher::encode_conv_next_mix_fused(MetalCommandStream& s, const ConvNextMixFusedDispatch& p) {
+    const uint32_t T = p.num_rows;
+    const uint32_t D = kHiddenSize;
+    if (T == 0u) return;
+
+    const uint32_t slot = next_ring_slot(s);
+    const bool has_next_q = p.next_attn_q.valid();
+    const uint32_t Q_next = !has_next_q ? 0u : ((p.next_is_full && !p.is_final_visit) ? 3u : 1u);
+    const uint32_t S_next = (p.next_is_full || p.next_is_looped) && !p.is_final_visit ? 3u : 1u;
+    const bool ring_in_part = (T <= 16u);
+
+    const bool loop_nax = (p.next_is_looped && Q_next > 0u) &&
+                          loop_nax_ok(S_next, T, p.exact_rows, p.ctrl_down, p.ctrl_gain, p.ctrl_forget);
+    const bool loop_par = (p.next_is_looped && Q_next > 0u) && !loop_nax &&
+                          loop_par_ok(S_next, T, p.ctrl_down, p.ctrl_gain, p.ctrl_forget);
+    const bool fuse_pair_nax = loop_nax && (T <= kLoopNaxChunkRows);
+
+    const bool has_tree_conv = tree_active_ && (T == tree_R_) && (T >= 2u);
+    attn_abi::ConvNextParams cnp{};
+    cnp.cp.T      = T;
+    cnp.cp.C      = D;
+    cnp.cp.K      = kSConvKernel;
+    cnp.cp.Rr     = kConvRingRows;
+    cnp.cp.pos0   = p.pos0;
+    cnp.cp.flags  = (ring_in_part ? 1u : 0u) | (has_tree_conv ? 16u : 0u);
+    cnp.cp.cscale = kConvScaleStatic;
+    if (has_tree_conv) {
+        for (uint32_t i = 0; i < 4u; ++i) cnp.cp.tree_parent[i] = tree_parent_pk_[i];
+    }
+
+    cnp.ap.T        = T;
+    cnp.ap.D        = D;
+    cnp.ap.N_blocks = p.num_blocks;
+    cnp.ap.Q        = Q_next;
+    cnp.ap.S        = S_next;
+    cnp.ap.Sd       = Q_next;
+    cnp.ap.flags    = (p.is_block_first ? 4u : 0u) |
+                      (p.export_tap ? 16u : 0u) |
+                      (fuse_pair_nax ? 32u : 0u) |
+                      (p.next_is_looped ? 128u : 0u) |
+                      (p.is_final_visit ? 512u : 0u);
+    cnp.ap.eps      = kRmsNormEps;
+    cnp.ap.src_eps  = kSrcEps;
+
+    const uint64_t dest_bytes = (p.next_is_looped && Q_next > 0u)
+        ? align_up(uint64_t(Q_next) * T * D * sizeof(float)) : 0;
+    const uint64_t pre_pair_bytes = fuse_pair_nax ? align_up(uint64_t(S_next) * T * (2u * D) * sizeof(uint16_t)) : 0;
+    const uint64_t loop_chunk_need = ((p.next_is_looped && Q_next > 0u) && !loop_par && !loop_nax)
+        ? (align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t)) +
+           align_up(uint64_t(kLoopBlendChunkRows) * 64u * sizeof(uint16_t)) +
+           2u * align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float)))
+        : 0;
+    const uint64_t extra_loop = loop_par ? loop_par_need(S_next, T) : (loop_nax ? loop_nax_need(S_next, T) : 0);
+    uint64_t off = alloc_ws_base(s, dest_bytes + pre_pair_bytes + loop_chunk_need + extra_loop, slot);
+    BufferView dest_f32 = (dest_bytes > 0) ? scratch_slice(off, dest_bytes) : dummy_buf_.view();
+    if (dest_bytes > 0) off += dest_bytes;
+
+    BufferView pre_pair_buf = fuse_pair_nax ? scratch_slice(off, pre_pair_bytes) : dummy_buf_.view();
+    if (fuse_pair_nax) off += pre_pair_bytes;
+
+    const BufferView bufs[17] = {
+        safe_view(p.moe_out),
+        safe_view(p.mlp_sconv_w),
+        safe_view(p.mlp_conv_ring),
+        safe_view(p.attn_out),
+        safe_view(p.blocks),
+        safe_view(p.partial),
+        safe_view(p.next_attn_q),
+        safe_view(p.next_norm_w[0]),
+        safe_view(p.next_norm_w[1]),
+        safe_view(p.next_norm_w[2]),
+        safe_view(p.out_x_q),
+        safe_view(p.out_x_k),
+        safe_view(p.out_x_v),
+        dest_f32,
+        safe_view(p.out_tap),
+        safe_view(p.next_msgs_qkv),
+        pre_pair_buf,
+    };
+    s.dispatch_threadgroups(pso_conv_next_mix_fused_, T, 1, 1, 256, 1, 1, bufs, 17, &cnp, sizeof(cnp));
+
+    const bool has_followup = (!ring_in_part) || loop_par || loop_nax || (p.next_is_looped && Q_next > 0u);
+    if (!has_followup) return;
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+    if (!ring_in_part) {
+        const uint32_t nrows = T - (T > cnp.cp.Rr ? T - cnp.cp.Rr : 0u);
+        const BufferView rw_bufs[2] = { safe_view(p.moe_out), safe_view(p.mlp_conv_ring) };
+        s.dispatch_threadgroups(pso_sconv_ring_write_, ceil_div(nrows * D, 256u), 1, 1,
+                                256, 1, 1, rw_bufs, 2, &cnp.cp, sizeof(cnp.cp));
+        if (loop_par || loop_nax || (p.next_is_looped && Q_next > 0u)) {
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+    }
+
+    if (loop_par) {
+        const BufferView out_streams[3] = { safe_view(p.out_x_q), safe_view(p.out_x_k), safe_view(p.out_x_v) };
+        encode_loop_blend_par(s, off, slot, S_next, Q_next, T, dest_f32, p.next_msgs_qkv, p.ctrl_down, p.ctrl_gain,
+                              p.ctrl_forget, p.next_norm_w, out_streams);
+    } else if (loop_nax) {
+        const BufferView out_streams[3] = { safe_view(p.out_x_q), safe_view(p.out_x_k), safe_view(p.out_x_v) };
+        encode_loop_blend_nax(s, off, S_next, Q_next, T, dest_f32, p.next_msgs_qkv, p.ctrl_down, p.ctrl_gain,
+                              p.ctrl_forget, p.next_norm_w, out_streams, fuse_pair_nax, pre_pair_buf);
+    } else if (p.next_is_looped && Q_next > 0u) {
+        BufferView out_streams[3] = { safe_view(p.out_x_q), safe_view(p.out_x_k), safe_view(p.out_x_v) };
+        const uint32_t G_ctrl = 64u;
+        const uint64_t pair_bytes = align_up(uint64_t(kLoopBlendChunkRows) * (2u * D) * sizeof(uint16_t));
+        const uint64_t h_bytes    = align_up(uint64_t(kLoopBlendChunkRows) * G_ctrl * sizeof(uint16_t));
+        const uint64_t gf_bytes   = align_up(uint64_t(kLoopBlendChunkRows) * D * sizeof(float));
+        BufferView pair_buf = scratch_slice(off, pair_bytes); off += pair_bytes;
+        BufferView h_buf    = scratch_slice(off, h_bytes);    off += h_bytes;
+        BufferView gn_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+        BufferView fg_buf   = scratch_slice(off, gf_bytes);   off += gf_bytes;
+
+        for (uint32_t r0 = 0; r0 < T; r0 += kLoopBlendChunkRows) {
+            const uint32_t bt = std::min(kLoopBlendChunkRows, T - r0);
+            for (uint32_t st = 0; st < S_next; ++st) {
+                if (r0 > 0 || st > 0) s.stage_barrier(StageBarrier::DispatchToDispatch);
+                const uint32_t ds = (Q_next == 1u) ? 0u : st;
+                BufferView d_sub = dest_f32.slice((uint64_t(ds) * T + r0) * D * sizeof(float),
+                                                  uint64_t(bt) * D * sizeof(float));
+                BufferView m_sub = safe_view(p.next_msgs_qkv).slice((uint64_t(st) * T + r0) * D * sizeof(float),
+                                                                    uint64_t(bt) * D * sizeof(float));
+                BufferView x_sub = out_streams[st].slice(uint64_t(r0) * D * sizeof(uint16_t),
+                                                         uint64_t(bt) * D * sizeof(uint16_t));
+
+                attn_abi::AttnResParams lp{};
+                lp.T = bt; lp.D = D; lp.S = 1u; lp.Sd = 1u; lp.G = G_ctrl;
+                lp.q_down   = qk_u32(p.ctrl_down[st].quant_kind);
+                lp.q_gain   = qk_u32(p.ctrl_gain[st].quant_kind);
+                lp.q_forget = qk_u32(p.ctrl_forget[st].quant_kind);
+                lp.n_rows_chunk = bt; lp.eps = kRmsNormEps; lp.src_eps = kSrcEps;
+
+                const BufferView pb[3] = { d_sub, m_sub, pair_buf };
+                s.dispatch_threadgroups(pso_loop_blend_pair_, bt, 1, 1, 256, 1, 1, pb, 3, &lp, sizeof(lp));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                const BufferView db[4] = {
+                    pair_buf, safe_view(p.ctrl_down[st].data), safe_view(p.ctrl_down[st].scales), h_buf,
+                };
+                s.dispatch_threadgroups(pso_loop_blend_down_, G_ctrl, bt, 1, 256, 1, 1, db, 4, &lp, sizeof(lp));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                if (!p.exact_rows && bt >= 16u && lp.q_gain == 0u && lp.q_forget == 0u) {
+                    const BufferView gfb[5] = {
+                        h_buf, safe_view(p.ctrl_gain[st].data), safe_view(p.ctrl_forget[st].data), gn_buf, fg_buf,
+                    };
+                    s.dispatch_threadgroups(pso_loop_blend_gf_nax_, ceil_div(D, 64u), ceil_div(bt, 64u), 1,
+                                            128, 1, 1, gfb, 5, &lp, sizeof(lp));
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    const BufferView ynb[6] = {
+                        d_sub, m_sub, gn_buf, fg_buf, safe_view(p.next_norm_w[st]), x_sub,
+                    };
+                    s.dispatch_threadgroups(pso_loop_blend_yn_, bt, 1, 1, 256, 1, 1, ynb, 6, &lp, sizeof(lp));
+                } else {
+                    const BufferView gnb[9] = {
+                        d_sub, m_sub, h_buf, safe_view(p.ctrl_gain[st].data), safe_view(p.ctrl_gain[st].scales),
+                        safe_view(p.ctrl_forget[st].data), safe_view(p.ctrl_forget[st].scales),
+                        safe_view(p.next_norm_w[st]), x_sub,
+                    };
+                    s.dispatch_threadgroups(pso_loop_blend_gate_norm_, bt, 1, 1, 256, 1, 1, gnb, 9, &lp, sizeof(lp));
+                }
+            }
+        }
+    }
+}
+
+} // namespace dynamo

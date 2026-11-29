@@ -1,0 +1,1765 @@
+// shaders/dense_proj.metal — Rows-Exact IEEE-Strict Dense GEMVs (BF16, P12, FP8_PerRow, NVFP4)
+//
+// Compiled with `-std=metal4.0 -O3 -fno-fast-math` for 100% G0 bitwise rows-exact fidelity:
+//   1. `in_proj` (unified [8600|8664, 2304] & Tier 2a/2b split_sensitive [8192] + wr + sink + kv_taps)
+//   2. `wo_ud` ([2304, 3072], with optional fused sigmoid(gate) pre-mul)
+//   3. `controllers.{down, gain, forget}` (BF16 / P12 / FP8_PerRow, BF16-out & F32-out)
+//   4. `lm_head` & `HeadScreen` Stage-3a `LogitsGather` (BF16 / P12 / FP8_PerRow / NVFP4 -> F32 logits)
+//
+// P12 Twin Guarantee: Every P12 kernel uses the EXACT 256-lane (or 32-lane for lm_head) chunk mapping,
+// `bf_dot8` FMA chain, and reduction tree of its BF16 twin -> 0 differing bits across R=1..16!
+
+#include "common.metal"
+
+// ============================================================================
+// Parameter Structs
+// ============================================================================
+struct DenseGemvParams {
+    uint  num_rows;     // M (1..16+)
+    uint  out_rows;     // N
+    uint  in_cols;      // K (multiple of 8 for BF16/P12/FP8, multiple of 16 for NVFP4)
+    uint  flags;        // bit0: fuse_gate, bit1: x_aligned16, bit2: w_aligned16,
+                        // bit3: g_aligned16, bit4: amax_per_row, bit5: scale_per_row
+    uint  cand_cap;     // >0 enables HeadScreen LogitsGather row indirection on R==1
+    float outer_denom;  // 2688.0f for NVFP4
+    uint  pad[2];
+};
+
+struct InProjParams {
+    uint  num_rows;       // R
+    uint  in_cols;        // 2304
+    uint  total_out_rows; // 8600 (local) or 8664 (full), or 8192 (split main)
+    uint  flags;          // bit0: is_full_layer, bit1: xq_a16, bit2: xk_a16, bit3: xv_a16,
+                          // bit4: w_a16, bit5..6: amax_mode (0=scalar, 1=subtensor4, 2=per_row)
+    float outer_denom;    // 2688.0f
+    uint  pad[3];
+};
+
+// ============================================================================
+// Shared Row Load Helpers (Optional Sigmoid Gate Fusion for `wo_ud`)
+// ============================================================================
+inline uint4 load_x_gated8(device const ushort* xr, device const ushort* gr, uint c,
+                           bool x_a16, bool g_a16, bool fuse_gate) {
+    const uint4 xv = bf_load8(xr + c * 8u, x_a16);
+    if (!fuse_gate) return xv;
+    const uint4 gv = bf_load8(gr + c * 8u, g_a16);
+    uint4 out;
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < 4; ++i) {
+        const float a0 = bf_lo(xv[i]), a1 = bf_hi(xv[i]);
+        const float g0 = bf_lo(gv[i]), g1 = bf_hi(gv[i]);
+        const float s0 = precise::divide(1.0f, 1.0f + precise::exp(-g0));
+        const float s1 = precise::divide(1.0f, 1.0f + precise::exp(-g1));
+        out[i] = bf_pack2(a0 * s0, a1 * s1);
+    }
+    return out;
+}
+
+// ============================================================================
+// Barrier-Free 128-Thread (4 SGs, P=2 rows/SG = 8 rows/TG, 32 lanes/row) Core
+// for BF16 & P12 Dense GEMVs -> 0 TG barriers, 0 idle tail lanes on K=2304/3072,
+// 0-bit difference between P12 & BF16 twins AND 0-bit difference across R=1..16!
+// ============================================================================
+template <int MB, bool IS_P12>
+inline void dense_rows32_bf16_p12(device const uchar* w_bytes,
+                                  device const uint*  p12_aux,
+                                  uint total_nrows,
+                                  uint wrow_base,
+                                  uint seg_row0,
+                                  uint seg_nrows,
+                                  device const ushort* X,
+                                  device const ushort* G,
+                                  uint K,
+                                  bool x_a16,
+                                  bool w_a16,
+                                  bool g_a16,
+                                  bool fuse_gate,
+                                  uint m_valid,
+                                  uint lane,
+                                  thread float* out_totals) {
+    constexpr int P = 2;
+    const uint k8 = K / 8u;
+
+    P12Row pr[P];
+    device const ushort* wr_bf16[P];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        const uint gr = wrow_base + min(seg_row0 + uint(q), seg_nrows - 1u);
+        if constexpr (IS_P12) {
+            pr[q] = p12_row(w_bytes, p12_aux, total_nrows, gr, k8);
+        } else {
+            wr_bf16[q] = ((device const ushort*)w_bytes) + ulong(gr) * K;
+        }
+    }
+
+    float acc[P][MB];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
+    }
+
+    if constexpr (MB == 1) {
+        constexpr uint U     = 4u;
+        constexpr uint BLOCK = 32u * U;
+        const uint nblk      = k8 / BLOCK;
+        uint c = lane;
+        for (uint b = 0u; b < nblk; ++b, c += BLOCK) {
+            uint4 xv[U];
+            _Pragma("clang loop unroll(full)")
+            for (uint u = 0u; u < U; ++u) {
+                xv[u] = load_x_gated8(X, G, c + 32u * u, x_a16, g_a16, fuse_gate);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                _Pragma("clang loop unroll(full)")
+                for (uint u = 0u; u < U; ++u) {
+                    const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], c + 32u * u)
+                                            : bf_load8(wr_bf16[q] + (c + 32u * u) * 8u, w_a16);
+                    acc[q][0] += bf_dot8(wv, xv[u]);
+                }
+            }
+        }
+        for (c = nblk * BLOCK + lane; c < k8; c += 32u) {
+            const uint4 xv = load_x_gated8(X, G, c, x_a16, g_a16, fuse_gate);
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], c)
+                                        : bf_load8(wr_bf16[q] + c * 8u, w_a16);
+                acc[q][0] += bf_dot8(wv, xv);
+            }
+        }
+    } else {
+        for (uint c = lane; c < k8; c += 32u) {
+            uint4 wv[P];
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                if constexpr (IS_P12) wv[q] = p12_load_chunk(pr[q], c);
+                else                  wv[q] = bf_load8(wr_bf16[q] + c * 8u, w_a16);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int m = 0; m < MB; ++m) {
+                if (uint(m) < m_valid) {
+                    const uint4 xv = load_x_gated8(X + ulong(m) * K, G ? (G + ulong(m) * K) : nullptr,
+                                                   c, x_a16, g_a16, fuse_gate);
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < P; ++q) {
+                        acc[q][m] += bf_dot8(wv[q], xv);
+                    }
+                }
+            }
+        }
+    }
+
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) {
+            if (uint(m) < m_valid) {
+                out_totals[q * MB + m] = simd_sum(acc[q][m]);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Barrier-Free 128-Thread (4 SGs, P=2 rows/SG = 8 rows/TG, 32 lanes/row)
+// Per-Row FP8 E4M3FN Core (with branchless 0x7F/0xFF NaN guard!)
+// ============================================================================
+inline float fp8_dot8_fast(uint2 w, uint4 x, thread uint& nan_mask) {
+    nan_mask |= fp8_word_nan_mask(w.x) | fp8_word_nan_mask(w.y);
+    const float2 a0 = mx_e4m3_x2(w.x),      b0 = mx_e4m3_x2(w.x >> 8);
+    const float2 a1 = mx_e4m3_x2(w.y),      b1 = mx_e4m3_x2(w.y >> 8);
+    float a = a0.x * bf_lo(x.x);
+    a = fma(b0.x, bf_hi(x.x), a);
+    a = fma(a0.y, bf_lo(x.y), a);
+    a = fma(b0.y, bf_hi(x.y), a);
+    a = fma(a1.x, bf_lo(x.z), a);
+    a = fma(b1.x, bf_hi(x.z), a);
+    a = fma(a1.y, bf_lo(x.w), a);
+    a = fma(b1.y, bf_hi(x.w), a);
+    return a;
+}
+
+template <int MB>
+inline void dense_rows32_fp8(device const uchar* w_fp8,
+                             device const float* row_scales,
+                             bool scale_per_row,
+                             uint wrow_base,
+                             uint seg_row0,
+                             uint seg_nrows,
+                             device const ushort* X,
+                             device const ushort* G,
+                             uint K,
+                             bool x_a16,
+                             bool w_a16,
+                             bool g_a16,
+                             bool fuse_gate,
+                             uint m_valid,
+                             uint lane,
+                             thread float* out_totals) {
+    constexpr int P = 2;
+    const uint k8 = K / 8u;
+
+    device const uchar* wr[P];
+    float sc[P];
+    uint  nan_m[P];
+    float acc[P][MB];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        const uint gr = wrow_base + min(seg_row0 + uint(q), seg_nrows - 1u);
+        wr[q]    = w_fp8 + ulong(gr) * K;
+        sc[q]    = row_scales[scale_per_row ? gr : 0u] * 256.0f;
+        nan_m[q] = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
+    }
+
+    if constexpr (MB == 1) {
+        constexpr uint U     = 3u;
+        constexpr uint BLOCK = 32u * U; // 96 -> 288 = 3*96, 384 = 4*96 (0 tail iterations!)
+        const uint nblk      = k8 / BLOCK;
+        uint c = lane;
+        for (uint b = 0u; b < nblk; ++b, c += BLOCK) {
+            uint4 xv[U];
+            _Pragma("clang loop unroll(full)")
+            for (uint u = 0u; u < U; ++u) {
+                xv[u] = load_x_gated8(X, G, c + 32u * u, x_a16, g_a16, fuse_gate);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                _Pragma("clang loop unroll(full)")
+                for (uint u = 0u; u < U; ++u) {
+                    device const uchar* wp = wr[q] + (c + 32u * u) * 8u;
+                    const uint2 wv = w_a16 ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+                    acc[q][0] += fp8_dot8_fast(wv, xv[u], nan_m[q]);
+                }
+            }
+        }
+        for (c = nblk * BLOCK + lane; c < k8; c += 32u) {
+            const uint4 xv = load_x_gated8(X, G, c, x_a16, g_a16, fuse_gate);
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                device const uchar* wp = wr[q] + c * 8u;
+                const uint2 wv = w_a16 ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+                acc[q][0] += fp8_dot8_fast(wv, xv, nan_m[q]);
+            }
+        }
+    } else {
+        for (uint c = lane; c < k8; c += 32u) {
+            uint2 wv[P];
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                device const uchar* wp = wr[q] + c * 8u;
+                wv[q] = w_a16 ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+            }
+            _Pragma("clang loop unroll(full)")
+            for (int m = 0; m < MB; ++m) {
+                if (uint(m) < m_valid) {
+                    const uint4 xv = load_x_gated8(X + ulong(m) * K, G ? (G + ulong(m) * K) : nullptr,
+                                                   c, x_a16, g_a16, fuse_gate);
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < P; ++q) {
+                        acc[q][m] += fp8_dot8_fast(wv[q], xv, nan_m[q]);
+                    }
+                }
+            }
+        }
+    }
+
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        const uint any_nan = simd_max(nan_m[q] & 0x80808080u);
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) {
+            if (uint(m) < m_valid) {
+                const float s = simd_sum(acc[q][m]);
+                out_totals[q * MB + m] = (any_nan != 0u) ? as_type<float>(0x7FC00000u) : (s * sc[q]);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Zero-Array Coalesced NVFP4 Dense GEMV Core (8 lanes/row, 128B uint4 loads,
+// 0 idle tail lanes on K=2304 & K=3072, 16 rows per 128-thread TG!)
+// ============================================================================
+inline void nv_dense_unpack8_f4(uint v, thread float4& w0, thread float4& w1) {
+    const float2 c0 = float2(as_type<half2>(((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12)));
+    const float2 c1 = float2(as_type<half2>(((v & 0x00700070u) << 5) | ((v & 0x00800080u) <<  8)));
+    const float2 c2 = float2(as_type<half2>(((v & 0x07000700u) << 1) | ((v & 0x08000800u) <<  4)));
+    const float2 c3 = float2(as_type<half2>(((v & 0x70007000u) >> 3) |  (v & 0x80008000u)));
+    w0 = float4(c0.x, c1.x, c2.x, c3.x);
+    w1 = float4(c0.y, c1.y, c2.y, c3.y);
+}
+
+inline float nv_dense_dot16_u2(uint2 wv, float sb, uint4 x0, uint4 x1, float acc) {
+    float4 w0, w1, w2, w3;
+    nv_dense_unpack8_f4(wv.x, w0, w1);
+    nv_dense_unpack8_f4(wv.y, w2, w3);
+    float4 p = w0 * float4(bf_lo(x0.x), bf_hi(x0.x), bf_lo(x0.y), bf_hi(x0.y));
+    p = fma(w1, float4(bf_lo(x0.z), bf_hi(x0.z), bf_lo(x0.w), bf_hi(x0.w)), p);
+    p = fma(w2, float4(bf_lo(x1.x), bf_hi(x1.x), bf_lo(x1.y), bf_hi(x1.y)), p);
+    p = fma(w3, float4(bf_lo(x1.z), bf_hi(x1.z), bf_lo(x1.w), bf_hi(x1.w)), p);
+    return fma((p.x + p.y) + (p.z + p.w), sb, acc);
+}
+
+template <int MB, typename OutT>
+inline void dense_nvfp4_gemv_impl(device const uchar*  w_nv,
+                                  device const uchar*  s_e4m3,
+                                  device const float*  amax_buf,
+                                  device const ushort* X,
+                                  device const ushort* G,
+                                  device OutT*         Y,
+                                  threadgroup uint4*   s_xg,
+                                  constant DenseGemvParams& p,
+                                  uint2 tg,
+                                  uint  tid,
+                                  uint  sg,
+                                  uint  lane) {
+    constexpr uint LG = 8u; // 8 lanes/row (128B uint4 coalesced loads, 16 rows/TG, 2 KiB TG SRAM -> 100% occupancy!)
+    const uint N   = p.out_rows;
+    const uint K   = p.in_cols;
+    const uint row = tg.x * 16u + sg * 4u + (lane / LG);
+    const uint li  = lane % LG;
+    const uint m0  = tg.y * uint(MB);
+    if (m0 >= p.num_rows) return;
+    const uint rows = min(uint(MB), p.num_rows - m0);
+
+    const bool fuse_gate    = (p.flags & 1u) != 0u;
+    const bool x_a16        = (p.flags & 2u) != 0u;
+    const bool w_a16        = (p.flags & 4u) != 0u;
+    const bool g_a16        = (p.flags & 8u) != 0u;
+    const bool amax_per_row = (p.flags & 16u) != 0u;
+
+    const uint r_clamp      = min(row, N - 1u);
+    device const uchar* wr  = w_nv   + ulong(r_clamp) * (K / 2u);
+    device const uchar* br  = s_e4m3 + ulong(r_clamp) * (K / 16u);
+    const float gs          = nv_global_scale(amax_buf[amax_per_row ? r_clamp : 0u], p.outer_denom) * NV_FOLD;
+
+    float acc[MB];
+    _Pragma("clang loop unroll(full)")
+    for (int m = 0; m < MB; ++m) acc[m] = 0.0f;
+
+    const uint nc32   = K / 32u;
+    const bool wa     = w_a16 && ((K & 31u) == 0u);
+    const bool s_even = ((ulong(s_e4m3) & 1ul) == 0ul) && ((K & 31u) == 0u);
+
+    if constexpr (MB == 1) {
+        if (fuse_gate) {
+            // 2 KiB `s_xg[128]` (32 chunks of 32 = 1024 cols/tile -> ALL 128 threads compute `exp` in parallel = 2x SFU speed,
+            // only 3 tiles on K=3072, U=4 unrolled, 16x SFU reuse across all 16 rows in TG!)
+            for (uint c0 = 0u; c0 < nc32; c0 += 32u) {
+                const uint gq = c0 * 4u + tid;
+                s_xg[tid] = (gq * 8u < K) ? load_x_gated8(X + ulong(m0) * K, G ? (G + ulong(m0) * K) : nullptr,
+                                                          gq, x_a16, g_a16, true)
+                                          : uint4(0u);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                _Pragma("clang loop unroll(full)")
+                for (uint step = 0u; step < 4u; ++step) {
+                    const uint c_local = step * 8u + li;
+                    const uint c       = c0 + c_local;
+                    if (c < nc32 && row < N) {
+                        device const uchar* wp = wr + ulong(c) * 16ul;
+                        uint4 w4;
+                        if (wa) {
+                            w4 = *(device const uint4*)wp;
+                        } else {
+                            const uint2 a = uint2(*(device const packed_uint2*)wp);
+                            const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+                            w4 = uint4(a.x, a.y, b.x, b.y);
+                        }
+                        const ushort s16 = s_even ? *(device const ushort*)(br + 2u * c)
+                                                  : (ushort(br[2u * c]) | (ushort(br[2u * c + 1u]) << 8));
+                        acc[0] = nv_dense_dot16_u2(w4.xy, nv_e4m3_scale(s16 & 0xFFu),
+                                                   s_xg[4u * c_local + 0u], s_xg[4u * c_local + 1u], acc[0]);
+                        acc[0] = nv_dense_dot16_u2(w4.zw, nv_e4m3_scale(s16 >> 8),
+                                                   s_xg[4u * c_local + 2u], s_xg[4u * c_local + 3u], acc[0]);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        } else {
+            if (row >= N) return;
+            for (uint c = li; c < nc32; c += LG) {
+                device const uchar* wp = wr + ulong(c) * 16ul;
+                uint4 w4;
+                if (wa) {
+                    w4 = *(device const uint4*)wp;
+                } else {
+                    const uint2 a = uint2(*(device const packed_uint2*)wp);
+                    const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+                    w4 = uint4(a.x, a.y, b.x, b.y);
+                }
+                const ushort s16 = s_even ? *(device const ushort*)(br + 2u * c)
+                                          : (ushort(br[2u * c]) | (ushort(br[2u * c + 1u]) << 8));
+                device const ushort* xm = X + ulong(m0) * K;
+                const uint4 x0 = bf_load8(xm + (4u * c + 0u) * 8u, x_a16);
+                const uint4 x1 = bf_load8(xm + (4u * c + 1u) * 8u, x_a16);
+                const uint4 x2 = bf_load8(xm + (4u * c + 2u) * 8u, x_a16);
+                const uint4 x3 = bf_load8(xm + (4u * c + 3u) * 8u, x_a16);
+                acc[0] = nv_dense_dot16_u2(w4.xy, nv_e4m3_scale(s16 & 0xFFu), x0, x1, acc[0]);
+                acc[0] = nv_dense_dot16_u2(w4.zw, nv_e4m3_scale(s16 >> 8),    x2, x3, acc[0]);
+            }
+        }
+    } else {
+        if (row >= N) return;
+        for (uint c = li; c < nc32; c += LG) {
+            device const uchar* wp = wr + ulong(c) * 16ul;
+            uint4 w4;
+            if (wa) {
+                w4 = *(device const uint4*)wp;
+            } else {
+                const uint2 a = uint2(*(device const packed_uint2*)wp);
+                const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+                w4 = uint4(a.x, a.y, b.x, b.y);
+            }
+            const ushort s16 = s_even ? *(device const ushort*)(br + 2u * c)
+                                      : (ushort(br[2u * c]) | (ushort(br[2u * c + 1u]) << 8));
+            const float sb0 = nv_e4m3_scale(s16 & 0xFFu);
+            const float sb1 = nv_e4m3_scale(s16 >> 8);
+            _Pragma("clang loop unroll(full)")
+            for (int m = 0; m < MB; ++m) {
+                if (uint(m) < rows) {
+                    const ulong x_off = ulong(m0 + uint(m)) * K;
+                    device const ushort* xm = X + x_off;
+                    device const ushort* gm = G ? (G + x_off) : nullptr;
+                    const uint4 x0 = load_x_gated8(xm, gm, 4u * c + 0u, x_a16, g_a16, fuse_gate);
+                    const uint4 x1 = load_x_gated8(xm, gm, 4u * c + 1u, x_a16, g_a16, fuse_gate);
+                    const uint4 x2 = load_x_gated8(xm, gm, 4u * c + 2u, x_a16, g_a16, fuse_gate);
+                    const uint4 x3 = load_x_gated8(xm, gm, 4u * c + 3u, x_a16, g_a16, fuse_gate);
+                    acc[m] = nv_dense_dot16_u2(w4.xy, sb0, x0, x1, acc[m]);
+                    acc[m] = nv_dense_dot16_u2(w4.zw, sb1, x2, x3, acc[m]);
+                }
+            }
+        }
+    }
+
+    if (row >= N) return;
+    if (((K & 16u) != 0u) && (li == 0u)) {
+        const uint u = nc32 * 2u;
+        const uint2 wv = uint2(*(device const packed_uint2*)(wr + ulong(u) * 8ul));
+        const float sb = nv_e4m3_scale(br[u]);
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) {
+            if (uint(m) < rows) {
+                const ulong x_off = ulong(m0 + uint(m)) * K;
+                const uint4 x0 = load_x_gated8(X + x_off, G ? (G + x_off) : nullptr, 2u * u,      x_a16, g_a16, fuse_gate);
+                const uint4 x1 = load_x_gated8(X + x_off, G ? (G + x_off) : nullptr, 2u * u + 1u, x_a16, g_a16, fuse_gate);
+                acc[m] = nv_dense_dot16_u2(wv, sb, x0, x1, acc[m]);
+            }
+        }
+    }
+
+    _Pragma("clang loop unroll(full)")
+    for (int m = 0; m < MB; ++m) {
+        if (uint(m) < rows) {
+            float s = acc[m];
+            s += simd_shuffle_xor(s, 1);
+            s += simd_shuffle_xor(s, 2);
+            s += simd_shuffle_xor(s, 4);
+            if (li == 0u) {
+                const ulong idx = ulong(m0 + uint(m)) * N + row;
+                if constexpr (is_same_v<OutT, ushort>) Y[idx] = f2bf(s * gs);
+                else                                   Y[idx] = s * gs;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 1. Generic Single-Matrix Dense GEMV Entrypoints (`wo_ud`, `wr`, `sink`, `ctrl`)
+//    4 simdgroups (128 threads) per TG, P = 2 rows/SG -> 8 rows/TG, 2 KiB `s_xg[128]` on `fuse_gate`!
+// ============================================================================
+
+#define DEFINE_DENSE_BF16_P12(NAME, MB, IS_P12, OUT_T)                                           \
+kernel void NAME(device const uchar*       w_bytes [[buffer(0)]],                                \
+                 device const uint*        p12_aux [[buffer(1)]],                                \
+                 device const ushort*      X       [[buffer(2)]],                                \
+                 device const ushort*      G       [[buffer(3)]],                                \
+                 device OUT_T*             Y       [[buffer(4)]],                                \
+                 constant DenseGemvParams& p       [[buffer(5)]],                                \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    threadgroup uint4 s_xg[((MB) == 1) ? 128u : 1u]; /* 2 KiB -> 16 TGs/core = 100% occupancy! */\
+    const uint row0 = (tg.x * 4u + sg) * 2u;                                                     \
+    const uint m0   = tg.y * uint(MB);                                                           \
+    if (m0 >= p.num_rows) return;                                                                \
+    const uint m_valid   = min(uint(MB), p.num_rows - m0);                                       \
+    const bool fuse_gate = (p.flags & 1u) != 0u;                                                 \
+    float totals[2 * (MB)];                                                                      \
+    if (((MB) == 1) && fuse_gate) {                                                              \
+        const uint k8 = p.in_cols / 8u;                                                          \
+        P12Row pr[2];                                                                            \
+        device const ushort* wr_bf16[2];                                                         \
+        for (int q = 0; q < 2; ++q) {                                                            \
+            const uint gr = min(row0 + uint(q), p.out_rows - 1u);                                \
+            if constexpr (IS_P12) pr[q] = p12_row(w_bytes, p12_aux, p.out_rows, gr, k8);         \
+            else                  wr_bf16[q] = ((device const ushort*)w_bytes) + ulong(gr) * p.in_cols; \
+        }                                                                                        \
+        float a0 = 0.0f, a1 = 0.0f;                                                              \
+        const bool w_a16 = (p.flags & 4u) != 0u;                                                 \
+        for (uint c0 = 0u; c0 < k8; c0 += 128u) {                                                \
+            const uint cg = c0 + tid;                                                            \
+            s_xg[tid] = (cg < k8) ? load_x_gated8(X + ulong(m0) * p.in_cols,                     \
+                                                  G ? (G + ulong(m0) * p.in_cols) : nullptr,     \
+                                                  cg, (p.flags & 2u) != 0u, (p.flags & 8u) != 0u, true) \
+                                  : uint4(0u);                                                   \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+            _Pragma("clang loop unroll(full)")                                                   \
+            for (uint step = 0u; step < 4u; ++step) {                                            \
+                const uint cl = step * 32u + lane;                                               \
+                const uint c  = c0 + cl;                                                         \
+                if (c < k8 && row0 < p.out_rows) {                                               \
+                    const uint4 xv = s_xg[cl];                                                   \
+                    const uint4 w0 = IS_P12 ? p12_load_chunk(pr[0], c) : bf_load8(wr_bf16[0] + c * 8u, w_a16); \
+                    const uint4 w1 = IS_P12 ? p12_load_chunk(pr[1], c) : bf_load8(wr_bf16[1] + c * 8u, w_a16); \
+                    a0 += bf_dot8(w0, xv);                                                       \
+                    a1 += bf_dot8(w1, xv);                                                       \
+                }                                                                                \
+            }                                                                                    \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        }                                                                                        \
+        totals[0] = simd_sum(a0);                                                                \
+        totals[1] = simd_sum(a1);                                                                \
+    } else {                                                                                     \
+        if (row0 >= p.out_rows) return;                                                          \
+        dense_rows32_bf16_p12<MB, IS_P12>(                                                       \
+            w_bytes, p12_aux, p.out_rows, 0u, row0, p.out_rows,                                  \
+            X + ulong(m0) * p.in_cols, G ? (G + ulong(m0) * p.in_cols) : nullptr,                \
+            p.in_cols, (p.flags & 2u) != 0u, (p.flags & 4u) != 0u,                               \
+            (p.flags & 8u) != 0u, fuse_gate, m_valid, lane, totals);                             \
+    }                                                                                            \
+    if (lane == 0u && row0 < p.out_rows) {                                                       \
+        for (uint q = 0u; q < 2u; ++q) {                                                         \
+            if (row0 + q < p.out_rows) {                                                         \
+                for (uint m = 0u; m < m_valid; ++m) {                                            \
+                    const ulong idx = ulong(m0 + m) * p.out_rows + row0 + q;                     \
+                    if constexpr (is_same_v<OUT_T, ushort>) Y[idx] = f2bf(totals[q * (MB) + m]); \
+                    else                                    Y[idx] = totals[q * (MB) + m];       \
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_DENSE_BF16_P12(dense_gemv_bf16_bf16_m1, 1, false, ushort)
+DEFINE_DENSE_BF16_P12(dense_gemv_bf16_bf16_m8, 8, false, ushort)
+DEFINE_DENSE_BF16_P12(dense_gemv_bf16_f32_m1,  1, false, float)
+DEFINE_DENSE_BF16_P12(dense_gemv_bf16_f32_m8,  8, false, float)
+
+DEFINE_DENSE_BF16_P12(dense_gemv_p12_bf16_m1,  1, true,  ushort)
+DEFINE_DENSE_BF16_P12(dense_gemv_p12_bf16_m8,  8, true,  ushort)
+DEFINE_DENSE_BF16_P12(dense_gemv_p12_f32_m1,   1, true,  float)
+DEFINE_DENSE_BF16_P12(dense_gemv_p12_f32_m8,   8, true,  float)
+
+#define DEFINE_DENSE_FP8(NAME, MB, OUT_T)                                                        \
+kernel void NAME(device const uchar*       w_fp8   [[buffer(0)]],                                \
+                 device const float*       scales  [[buffer(1)]],                                \
+                 device const ushort*      X       [[buffer(2)]],                                \
+                 device const ushort*      G       [[buffer(3)]],                                \
+                 device OUT_T*             Y       [[buffer(4)]],                                \
+                 constant DenseGemvParams& p       [[buffer(5)]],                                \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    threadgroup uint4 s_xg[((MB) == 1) ? 128u : 1u];                                             \
+    const uint row0 = (tg.x * 4u + sg) * 2u;                                                     \
+    const uint m0   = tg.y * uint(MB);                                                           \
+    if (m0 >= p.num_rows) return;                                                                \
+    const uint m_valid   = min(uint(MB), p.num_rows - m0);                                       \
+    const bool fuse_gate = (p.flags & 1u) != 0u;                                                 \
+    float totals[2 * (MB)];                                                                      \
+    if (((MB) == 1) && fuse_gate) {                                                              \
+        const uint k8 = p.in_cols / 8u;                                                          \
+        const bool scale_per_row = (p.flags & 32u) != 0u;                                        \
+        const bool w_a16         = (p.flags & 4u) != 0u;                                         \
+        const uint gr0 = min(row0 + 0u, p.out_rows - 1u);                                        \
+        const uint gr1 = min(row0 + 1u, p.out_rows - 1u);                                        \
+        device const uchar* wr0 = w_fp8 + ulong(gr0) * p.in_cols;                                \
+        device const uchar* wr1 = w_fp8 + ulong(gr1) * p.in_cols;                                \
+        uint nm0 = 0u, nm1 = 0u;                                                                 \
+        float a0 = 0.0f, a1 = 0.0f;                                                              \
+        for (uint c0 = 0u; c0 < k8; c0 += 128u) {                                                \
+            const uint cg = c0 + tid;                                                            \
+            s_xg[tid] = (cg < k8) ? load_x_gated8(X + ulong(m0) * p.in_cols,                     \
+                                                  G ? (G + ulong(m0) * p.in_cols) : nullptr,     \
+                                                  cg, (p.flags & 2u) != 0u, (p.flags & 8u) != 0u, true) \
+                                  : uint4(0u);                                                   \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+            _Pragma("clang loop unroll(full)")                                                   \
+            for (uint step = 0u; step < 4u; ++step) {                                            \
+                const uint cl = step * 32u + lane;                                               \
+                const uint c  = c0 + cl;                                                         \
+                if (c < k8 && row0 < p.out_rows) {                                               \
+                    const uint4 xv  = s_xg[cl];                                                  \
+                    const uint2 wv0 = w_a16 ? *(device const uint2*)(wr0 + c * 8u) : uint2(*(device const packed_uint2*)(wr0 + c * 8u)); \
+                    const uint2 wv1 = w_a16 ? *(device const uint2*)(wr1 + c * 8u) : uint2(*(device const packed_uint2*)(wr1 + c * 8u)); \
+                    a0 += fp8_dot8_fast(wv0, xv, nm0);                                           \
+                    a1 += fp8_dot8_fast(wv1, xv, nm1);                                           \
+                }                                                                                \
+            }                                                                                    \
+            threadgroup_barrier(mem_flags::mem_threadgroup);                                     \
+        }                                                                                        \
+        totals[0] = (simd_max(nm0 & 0x80808080u) != 0u) ? as_type<float>(0x7FC00000u) : (simd_sum(a0) * (scales[scale_per_row ? gr0 : 0u] * 256.0f)); \
+        totals[1] = (simd_max(nm1 & 0x80808080u) != 0u) ? as_type<float>(0x7FC00000u) : (simd_sum(a1) * (scales[scale_per_row ? gr1 : 0u] * 256.0f)); \
+    } else {                                                                                     \
+        if (row0 >= p.out_rows) return;                                                          \
+        dense_rows32_fp8<MB>(w_fp8, scales, (p.flags & 32u) != 0u, 0u, row0, p.out_rows,         \
+                             X + ulong(m0) * p.in_cols,                                          \
+                             G ? (G + ulong(m0) * p.in_cols) : nullptr,                          \
+                             p.in_cols, (p.flags & 2u) != 0u, (p.flags & 4u) != 0u,              \
+                             (p.flags & 8u) != 0u, fuse_gate,                                    \
+                             m_valid, lane, totals);                                             \
+    }                                                                                            \
+    if (lane == 0u && row0 < p.out_rows) {                                                       \
+        for (uint q = 0u; q < 2u; ++q) {                                                         \
+            if (row0 + q < p.out_rows) {                                                         \
+                for (uint m = 0u; m < m_valid; ++m) {                                            \
+                    const ulong idx = ulong(m0 + m) * p.out_rows + row0 + q;                     \
+                    if constexpr (is_same_v<OUT_T, ushort>) Y[idx] = f2bf(totals[q * (MB) + m]); \
+                    else                                    Y[idx] = totals[q * (MB) + m];       \
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_DENSE_FP8(dense_gemv_fp8_bf16_m1, 1, ushort)
+DEFINE_DENSE_FP8(dense_gemv_fp8_bf16_m8, 8, ushort)
+DEFINE_DENSE_FP8(dense_gemv_fp8_f32_m1,  1, float)
+DEFINE_DENSE_FP8(dense_gemv_fp8_f32_m8,  8, float)
+
+#define DEFINE_DENSE_NVFP4(NAME, MB, OUT_T)                                                      \
+kernel void NAME(device const uchar*       w_nv   [[buffer(0)]],                                 \
+                 device const uchar*       s_e4m3 [[buffer(1)]],                                 \
+                 device const float*       amax_b [[buffer(2)]],                                 \
+                 device const ushort*      X      [[buffer(3)]],                                 \
+                 device const ushort*      G      [[buffer(4)]],                                 \
+                 device OUT_T*             Y      [[buffer(5)]],                                 \
+                 constant DenseGemvParams& p      [[buffer(6)]],                                 \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    threadgroup uint4 s_xg[((MB) == 1) ? 128u : 1u];                                             \
+    dense_nvfp4_gemv_impl<MB, OUT_T>(w_nv, s_e4m3, amax_b, X, G, Y, s_xg, p, tg, tid, sg, lane); \
+}
+
+DEFINE_DENSE_NVFP4(dense_gemv_nvfp4_bf16_m1, 1, ushort)
+DEFINE_DENSE_NVFP4(dense_gemv_nvfp4_bf16_m8, 8, ushort)
+DEFINE_DENSE_NVFP4(dense_gemv_nvfp4_f32_m1,  1, float)
+DEFINE_DENSE_NVFP4(dense_gemv_nvfp4_f32_m8,  8, float)
+
+// ============================================================================
+// 2. Stacked Unified `in_proj` (`[8600 | 8664, 2304]`: BF16, P12, FP8_PerRow)
+//    Slices: q(3072) | r(384) | gate(3072) | sink(24) | k(1024) | v(1024) [| kt(32) | vt(32)]
+// ============================================================================
+inline void map_unified_inproj_row(uint global_row,
+                                   device const ushort* x_q,
+                                   device const ushort* x_k,
+                                   device const ushort* x_v,
+                                   device ushort* out_q,
+                                   device ushort* out_r,
+                                   device ushort* out_gate,
+                                   device ushort* out_sink,
+                                   device ushort* out_k,
+                                   device ushort* out_v,
+                                   device ushort* out_kt,
+                                   device ushort* out_vt,
+                                   uint flags,
+                                   thread uint& wrow_base,
+                                   thread uint& seg_row0,
+                                   thread uint& seg_nrows,
+                                   thread device const ushort*& X_sel,
+                                   thread device ushort*& Y_sel,
+                                   thread bool& x_a16) {
+    const bool xq_a16 = (flags & 2u) != 0u;
+    const bool xk_a16 = (flags & 4u) != 0u;
+    const bool xv_a16 = (flags & 8u) != 0u;
+
+    if (global_row < 3072u) {
+        wrow_base = 0u;    seg_row0 = global_row;         seg_nrows = 3072u; X_sel = x_q; Y_sel = out_q;    x_a16 = xq_a16;
+    } else if (global_row < 3456u) {
+        wrow_base = 3072u; seg_row0 = global_row - 3072u; seg_nrows = 384u;  X_sel = x_q; Y_sel = out_r;    x_a16 = xq_a16;
+    } else if (global_row < 6528u) {
+        wrow_base = 3456u; seg_row0 = global_row - 3456u; seg_nrows = 3072u; X_sel = x_q; Y_sel = out_gate; x_a16 = xq_a16;
+    } else if (global_row < 6552u) {
+        wrow_base = 6528u; seg_row0 = global_row - 6528u; seg_nrows = 24u;   X_sel = x_q; Y_sel = out_sink; x_a16 = xq_a16;
+    } else if (global_row < 7576u) {
+        wrow_base = 6552u; seg_row0 = global_row - 6552u; seg_nrows = 1024u; X_sel = x_k; Y_sel = out_k;    x_a16 = xk_a16;
+    } else if (global_row < 8600u) {
+        wrow_base = 7576u; seg_row0 = global_row - 7576u; seg_nrows = 1024u; X_sel = x_v; Y_sel = out_v;    x_a16 = xv_a16;
+    } else if (global_row < 8632u) {
+        wrow_base = 8600u; seg_row0 = global_row - 8600u; seg_nrows = 32u;   X_sel = x_k; Y_sel = out_kt;   x_a16 = xk_a16;
+    } else {
+        wrow_base = 8632u; seg_row0 = global_row - 8632u; seg_nrows = 32u;   X_sel = x_v; Y_sel = out_vt;   x_a16 = xv_a16;
+    }
+}
+
+#define DEFINE_INPROJ_UNIFIED_BF16_P12(NAME, MB, IS_P12)                                         \
+kernel void NAME(device const uchar*  w_bytes  [[buffer(0)]],                                    \
+                 device const uint*   p12_aux  [[buffer(1)]],                                    \
+                 device const ushort* x_q      [[buffer(2)]],                                    \
+                 device const ushort* x_k      [[buffer(3)]],                                    \
+                 device const ushort* x_v      [[buffer(4)]],                                    \
+                 device ushort*       out_q    [[buffer(5)]],                                    \
+                 device ushort*       out_r    [[buffer(6)]],                                    \
+                 device ushort*       out_gate [[buffer(7)]],                                    \
+                 device ushort*       out_sink [[buffer(8)]],                                    \
+                 device ushort*       out_k    [[buffer(9)]],                                    \
+                 device ushort*       out_v    [[buffer(10)]],                                   \
+                 device ushort*       out_kt   [[buffer(11)]],                                   \
+                 device ushort*       out_vt   [[buffer(12)]],                                   \
+                 constant InProjParams& p      [[buffer(13)]],                                   \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    const uint global_row = (tg.x * 4u + sg) * 2u;                                               \
+    const uint m0         = tg.y * uint(MB);                                                     \
+    if (global_row >= p.total_out_rows || m0 >= p.num_rows) return;                              \
+    const uint m_valid = min(uint(MB), p.num_rows - m0);                                         \
+    uint wrow_base, seg_row0, seg_nrows;                                                         \
+    device const ushort* X_sel;                                                                  \
+    device ushort* Y_sel;                                                                        \
+    bool x_a16;                                                                                  \
+    map_unified_inproj_row(global_row, x_q, x_k, x_v, out_q, out_r, out_gate, out_sink,          \
+                           out_k, out_v, out_kt, out_vt, p.flags,                                \
+                           wrow_base, seg_row0, seg_nrows, X_sel, Y_sel, x_a16);                 \
+    float totals[2 * (MB)];                                                                      \
+    dense_rows32_bf16_p12<MB, IS_P12>(                                                           \
+        w_bytes, p12_aux, p.total_out_rows, wrow_base, seg_row0, seg_nrows,                      \
+        X_sel + ulong(m0) * p.in_cols, nullptr, p.in_cols,                                       \
+        x_a16, (p.flags & 16u) != 0u, false, false, m_valid, lane, totals);                      \
+    if (lane == 0u) {                                                                            \
+        for (uint q = 0u; q < 2u; ++q) {                                                         \
+            if (seg_row0 + q < seg_nrows) {                                                      \
+                for (uint m = 0u; m < m_valid; ++m) {                                            \
+                    Y_sel[ulong(m0 + m) * seg_nrows + seg_row0 + q] = f2bf(totals[q * (MB) + m]);\
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_INPROJ_UNIFIED_BF16_P12(ink_inproj_unified_bf16_m1, 1, false)
+DEFINE_INPROJ_UNIFIED_BF16_P12(ink_inproj_unified_bf16_m8, 8, false)
+DEFINE_INPROJ_UNIFIED_BF16_P12(ink_inproj_unified_p12_m1,  1, true)
+DEFINE_INPROJ_UNIFIED_BF16_P12(ink_inproj_unified_p12_m8,  8, true)
+
+#define DEFINE_INPROJ_UNIFIED_FP8(NAME, MB)                                                      \
+kernel void NAME(device const uchar*  w_fp8    [[buffer(0)]],                                    \
+                 device const float*  scales   [[buffer(1)]],                                    \
+                 device const ushort* x_q      [[buffer(2)]],                                    \
+                 device const ushort* x_k      [[buffer(3)]],                                    \
+                 device const ushort* x_v      [[buffer(4)]],                                    \
+                 device ushort*       out_q    [[buffer(5)]],                                    \
+                 device ushort*       out_r    [[buffer(6)]],                                    \
+                 device ushort*       out_gate [[buffer(7)]],                                    \
+                 device ushort*       out_sink [[buffer(8)]],                                    \
+                 device ushort*       out_k    [[buffer(9)]],                                    \
+                 device ushort*       out_v    [[buffer(10)]],                                   \
+                 device ushort*       out_kt   [[buffer(11)]],                                   \
+                 device ushort*       out_vt   [[buffer(12)]],                                   \
+                 constant InProjParams& p      [[buffer(13)]],                                   \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    const uint global_row = (tg.x * 4u + sg) * 2u;                                               \
+    const uint m0         = tg.y * uint(MB);                                                     \
+    if (global_row >= p.total_out_rows || m0 >= p.num_rows) return;                              \
+    const uint m_valid = min(uint(MB), p.num_rows - m0);                                         \
+    uint wrow_base, seg_row0, seg_nrows;                                                         \
+    device const ushort* X_sel;                                                                  \
+    device ushort* Y_sel;                                                                        \
+    bool x_a16;                                                                                  \
+    map_unified_inproj_row(global_row, x_q, x_k, x_v, out_q, out_r, out_gate, out_sink,          \
+                           out_k, out_v, out_kt, out_vt, p.flags,                                \
+                           wrow_base, seg_row0, seg_nrows, X_sel, Y_sel, x_a16);                 \
+    float totals[2 * (MB)];                                                                      \
+    dense_rows32_fp8<MB>(w_fp8, scales, true, wrow_base, seg_row0, seg_nrows,                    \
+                         X_sel + ulong(m0) * p.in_cols, nullptr, p.in_cols,                      \
+                         x_a16, (p.flags & 16u) != 0u, false, false, m_valid, lane, totals);     \
+    if (lane == 0u) {                                                                            \
+        for (uint q = 0u; q < 2u; ++q) {                                                         \
+            if (seg_row0 + q < seg_nrows) {                                                      \
+                for (uint m = 0u; m < m_valid; ++m) {                                            \
+                    Y_sel[ulong(m0 + m) * seg_nrows + seg_row0 + q] = f2bf(totals[q * (MB) + m]);\
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_INPROJ_UNIFIED_FP8(ink_inproj_unified_fp8_m1, 1)
+DEFINE_INPROJ_UNIFIED_FP8(ink_inproj_unified_fp8_m8, 8)
+
+// ============================================================================
+// 3. Tier 2a/2b Split `in_proj_main` (`[8192, 2304]`: q(3072)|gate(3072)|k(1024)|v(1024))
+//    + `kv_taps` (`[64, 2304]`: k_taps(32)|v_taps(32))
+// ============================================================================
+inline void map_main_inproj_row(uint global_row,
+                                device const ushort* x_q,
+                                device const ushort* x_k,
+                                device const ushort* x_v,
+                                device ushort* out_q,
+                                device ushort* out_gate,
+                                device ushort* out_k,
+                                device ushort* out_v,
+                                uint flags,
+                                thread uint& sub_idx,
+                                thread uint& wrow_base,
+                                thread uint& seg_row0,
+                                thread uint& seg_nrows,
+                                thread device const ushort*& X_sel,
+                                thread device ushort*& Y_sel,
+                                thread bool& x_a16) {
+    if (global_row < 3072u) {
+        sub_idx = 0u; wrow_base = 0u;    seg_row0 = global_row;         seg_nrows = 3072u; X_sel = x_q; Y_sel = out_q;    x_a16 = (flags & 2u) != 0u;
+    } else if (global_row < 6144u) {
+        sub_idx = 1u; wrow_base = 3072u; seg_row0 = global_row - 3072u; seg_nrows = 3072u; X_sel = x_q; Y_sel = out_gate; x_a16 = (flags & 2u) != 0u;
+    } else if (global_row < 7168u) {
+        sub_idx = 2u; wrow_base = 6144u; seg_row0 = global_row - 6144u; seg_nrows = 1024u; X_sel = x_k; Y_sel = out_k;    x_a16 = (flags & 4u) != 0u;
+    } else {
+        sub_idx = 3u; wrow_base = 7168u; seg_row0 = global_row - 7168u; seg_nrows = 1024u; X_sel = x_v; Y_sel = out_v;    x_a16 = (flags & 8u) != 0u;
+    }
+}
+
+#define DEFINE_INPROJ_MAIN_FP8(NAME, MB)                                                         \
+kernel void NAME(device const uchar*  w_fp8    [[buffer(0)]],                                    \
+                 device const float*  scales   [[buffer(1)]],                                    \
+                 device const ushort* x_q      [[buffer(2)]],                                    \
+                 device const ushort* x_k      [[buffer(3)]],                                    \
+                 device const ushort* x_v      [[buffer(4)]],                                    \
+                 device ushort*       out_q    [[buffer(5)]],                                    \
+                 device ushort*       out_gate [[buffer(6)]],                                    \
+                 device ushort*       out_k    [[buffer(7)]],                                    \
+                 device ushort*       out_v    [[buffer(8)]],                                    \
+                 constant InProjParams& p      [[buffer(9)]],                                    \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    const uint global_row = (tg.x * 4u + sg) * 2u;                                               \
+    const uint m0         = tg.y * uint(MB);                                                     \
+    if (global_row >= 8192u || m0 >= p.num_rows) return;                                         \
+    const uint m_valid = min(uint(MB), p.num_rows - m0);                                         \
+    uint sub_idx, wrow_base, seg_row0, seg_nrows;                                                \
+    device const ushort* X_sel;                                                                  \
+    device ushort* Y_sel;                                                                        \
+    bool x_a16;                                                                                  \
+    map_main_inproj_row(global_row, x_q, x_k, x_v, out_q, out_gate, out_k, out_v, p.flags,       \
+                        sub_idx, wrow_base, seg_row0, seg_nrows, X_sel, Y_sel, x_a16);           \
+    float totals[2 * (MB)];                                                                      \
+    dense_rows32_fp8<MB>(w_fp8, scales, true, wrow_base, seg_row0, seg_nrows,                    \
+                         X_sel + ulong(m0) * p.in_cols, nullptr, p.in_cols,                      \
+                         x_a16, (p.flags & 16u) != 0u, false, false, m_valid, lane, totals);     \
+    if (lane == 0u) {                                                                            \
+        for (uint q = 0u; q < 2u; ++q) {                                                         \
+            if (seg_row0 + q < seg_nrows) {                                                      \
+                for (uint m = 0u; m < m_valid; ++m) {                                            \
+                    Y_sel[ulong(m0 + m) * seg_nrows + seg_row0 + q] = f2bf(totals[q * (MB) + m]);\
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_INPROJ_MAIN_FP8(ink_inproj_main_fp8_m1, 1)
+DEFINE_INPROJ_MAIN_FP8(ink_inproj_main_fp8_m8, 8)
+
+template <int MB>
+inline void inproj_main_nvfp4_impl(device const uchar*  w_nv,
+                                   device const uchar*  s_e4m3,
+                                   device const float*  amax_b,
+                                   device const ushort* x_q,
+                                   device const ushort* x_k,
+                                   device const ushort* x_v,
+                                   device ushort*       out_q,
+                                   device ushort*       out_gate,
+                                   device ushort*       out_k,
+                                   device ushort*       out_v,
+                                   constant InProjParams& p,
+                                   uint2 tg,
+                                   uint  sg,
+                                   uint  lane) {
+    constexpr uint LG = 8u; // 8 lanes/row -> 4 rows/SG -> 16 rows per 128-thread TG
+    const uint K   = p.in_cols;
+    const uint gr  = tg.x * 16u + sg * 4u + (lane / LG);
+    const uint li  = lane % LG;
+    const uint m0  = tg.y * uint(MB);
+    if (gr >= 8192u || m0 >= p.num_rows) return;
+    const uint rows = min(uint(MB), p.num_rows - m0);
+
+    uint sub_idx, wrow_base, seg_row0, seg_nrows;
+    device const ushort* X_sel;
+    device ushort* Y_sel;
+    bool x_a16;
+    map_main_inproj_row(gr, x_q, x_k, x_v, out_q, out_gate, out_k, out_v, p.flags,
+                        sub_idx, wrow_base, seg_row0, seg_nrows, X_sel, Y_sel, x_a16);
+
+    const bool w_a16     = (p.flags & 16u) != 0u;
+    const uint amax_mode = (p.flags >> 5) & 3u;
+    const uint ai = (amax_mode == 2u) ? gr : ((amax_mode == 1u) ? sub_idx : 0u);
+    const float gs = nv_global_scale(amax_b[ai], p.outer_denom) * NV_FOLD;
+
+    device const uchar* wr = w_nv   + ulong(gr) * (K / 2u);
+    device const uchar* br = s_e4m3 + ulong(gr) * (K / 16u);
+
+    float acc[MB];
+    _Pragma("clang loop unroll(full)")
+    for (int m = 0; m < MB; ++m) acc[m] = 0.0f;
+
+    const uint nc32   = K / 32u;
+    const bool s_even = ((ulong(s_e4m3) & 1ul) == 0ul) && ((K & 31u) == 0u);
+    for (uint c = li; c < nc32; c += LG) {
+        device const uchar* wp = wr + ulong(c) * 16ul;
+        uint4 w4;
+        if (w_a16 && ((K & 31u) == 0u)) {
+            w4 = *(device const uint4*)wp;
+        } else {
+            const uint2 a = uint2(*(device const packed_uint2*)wp);
+            const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+            w4 = uint4(a.x, a.y, b.x, b.y);
+        }
+        const ushort s16 = s_even ? *(device const ushort*)(br + 2u * c)
+                                  : (ushort(br[2u * c]) | (ushort(br[2u * c + 1u]) << 8));
+        const float sb0 = nv_e4m3_scale(s16 & 0xFFu);
+        const float sb1 = nv_e4m3_scale(s16 >> 8);
+
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) {
+            if (uint(m) < rows) {
+                device const ushort* xm = X_sel + ulong(m0 + uint(m)) * K + c * 32u;
+                const uint4 x0 = bf_load8(xm +  0u, x_a16);
+                const uint4 x1 = bf_load8(xm +  8u, x_a16);
+                const uint4 x2 = bf_load8(xm + 16u, x_a16);
+                const uint4 x3 = bf_load8(xm + 24u, x_a16);
+                acc[m] = nv_dense_dot16_u2(w4.xy, sb0, x0, x1, acc[m]);
+                acc[m] = nv_dense_dot16_u2(w4.zw, sb1, x2, x3, acc[m]);
+            }
+        }
+    }
+
+    _Pragma("clang loop unroll(full)")
+    for (int m = 0; m < MB; ++m) {
+        if (uint(m) < rows) {
+            float s = acc[m];
+            s += simd_shuffle_xor(s, 1);
+            s += simd_shuffle_xor(s, 2);
+            s += simd_shuffle_xor(s, 4);
+            if (li == 0u && seg_row0 < seg_nrows) {
+                Y_sel[ulong(m0 + uint(m)) * seg_nrows + seg_row0] = f2bf(s * gs);
+            }
+        }
+    }
+}
+
+#define DEFINE_INPROJ_MAIN_NVFP4(NAME, MB)                                                       \
+kernel void NAME(device const uchar*  w_nv     [[buffer(0)]],                                    \
+                 device const uchar*  s_e4m3   [[buffer(1)]],                                    \
+                 device const float*  amax_b   [[buffer(2)]],                                    \
+                 device const ushort* x_q      [[buffer(3)]],                                    \
+                 device const ushort* x_k      [[buffer(4)]],                                    \
+                 device const ushort* x_v      [[buffer(5)]],                                    \
+                 device ushort*       out_q    [[buffer(6)]],                                    \
+                 device ushort*       out_gate [[buffer(7)]],                                    \
+                 device ushort*       out_k    [[buffer(8)]],                                    \
+                 device ushort*       out_v    [[buffer(9)]],                                    \
+                 constant InProjParams& p      [[buffer(10)]],                                   \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    inproj_main_nvfp4_impl<MB>(w_nv, s_e4m3, amax_b, x_q, x_k, x_v,                              \
+                               out_q, out_gate, out_k, out_v, p, tg, sg, lane);                  \
+}
+
+DEFINE_INPROJ_MAIN_NVFP4(ink_inproj_main_nvfp4_m1, 1)
+DEFINE_INPROJ_MAIN_NVFP4(ink_inproj_main_nvfp4_m8, 8)
+
+// Split `kv_taps` (`[64, 2304]`: rows 0..31 read x_k -> out_kt, rows 32..63 read x_v -> out_vt)
+#define DEFINE_KV_TAPS_BF16_P12(NAME, MB, IS_P12)                                                \
+kernel void NAME(device const uchar*  w_bytes [[buffer(0)]],                                     \
+                 device const uint*   p12_aux [[buffer(1)]],                                     \
+                 device const ushort* x_k     [[buffer(2)]],                                     \
+                 device const ushort* x_v     [[buffer(3)]],                                     \
+                 device ushort*       out_kt  [[buffer(4)]],                                     \
+                 device ushort*       out_vt  [[buffer(5)]],                                     \
+                 constant InProjParams& p     [[buffer(6)]],                                     \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    const uint global_row = (tg.x * 4u + sg) * 2u;                                               \
+    const uint m0         = tg.y * uint(MB);                                                     \
+    if (global_row >= 64u || m0 >= p.num_rows) return;                                           \
+    const uint m_valid = min(uint(MB), p.num_rows - m0);                                         \
+    const bool second  = (global_row >= 32u);                                                    \
+    const uint wbase   = second ? 32u : 0u;                                                      \
+    const uint srow    = second ? (global_row - 32u) : global_row;                               \
+    device const ushort* X_sel = second ? x_v : x_k;                                             \
+    device ushort*       Y_sel = second ? out_vt : out_kt;                                       \
+    const bool x_a16   = second ? ((p.flags & 8u) != 0u) : ((p.flags & 4u) != 0u);               \
+    float totals[2 * (MB)];                                                                      \
+    dense_rows32_bf16_p12<MB, IS_P12>(                                                           \
+        w_bytes, p12_aux, 64u, wbase, srow, 32u,                                                 \
+        X_sel + ulong(m0) * p.in_cols, nullptr, p.in_cols,                                       \
+        x_a16, (p.flags & 16u) != 0u, false, false, m_valid, lane, totals);                      \
+    if (lane == 0u) {                                                                            \
+        for (uint q = 0u; q < 2u; ++q) {                                                         \
+            if (srow + q < 32u) {                                                                \
+                for (uint m = 0u; m < m_valid; ++m) {                                            \
+                    Y_sel[ulong(m0 + m) * 32ul + srow + q] = f2bf(totals[q * (MB) + m]);         \
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_KV_TAPS_BF16_P12(ink_kv_taps_bf16_m1, 1, false)
+DEFINE_KV_TAPS_BF16_P12(ink_kv_taps_bf16_m8, 8, false)
+DEFINE_KV_TAPS_BF16_P12(ink_kv_taps_p12_m1,  1, true)
+DEFINE_KV_TAPS_BF16_P12(ink_kv_taps_p12_m8,  8, true)
+
+#define DEFINE_KV_TAPS_FP8(NAME, MB)                                                             \
+kernel void NAME(device const uchar*  w_fp8   [[buffer(0)]],                                     \
+                 device const float*  scales  [[buffer(1)]],                                     \
+                 device const ushort* x_k     [[buffer(2)]],                                     \
+                 device const ushort* x_v     [[buffer(3)]],                                     \
+                 device ushort*       out_kt  [[buffer(4)]],                                     \
+                 device ushort*       out_vt  [[buffer(5)]],                                     \
+                 constant InProjParams& p     [[buffer(6)]],                                     \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    const uint global_row = (tg.x * 4u + sg) * 2u;                                               \
+    const uint m0         = tg.y * uint(MB);                                                     \
+    if (global_row >= 64u || m0 >= p.num_rows) return;                                           \
+    const uint m_valid = min(uint(MB), p.num_rows - m0);                                         \
+    const bool second  = (global_row >= 32u);                                                    \
+    const uint wbase   = second ? 32u : 0u;                                                      \
+    const uint srow    = second ? (global_row - 32u) : global_row;                               \
+    device const ushort* X_sel = second ? x_v : x_k;                                             \
+    device ushort*       Y_sel = second ? out_vt : out_kt;                                       \
+    const bool x_a16   = second ? ((p.flags & 8u) != 0u) : ((p.flags & 4u) != 0u);               \
+    float totals[2 * (MB)];                                                                      \
+    dense_rows32_fp8<MB>(w_fp8, scales, true, wbase, srow, 32u,                                  \
+                         X_sel + ulong(m0) * p.in_cols, nullptr, p.in_cols,                      \
+                         x_a16, (p.flags & 16u) != 0u, false, false, m_valid, lane, totals);     \
+    if (lane == 0u) {                                                                            \
+        for (uint q = 0u; q < 2u; ++q) {                                                         \
+            if (srow + q < 32u) {                                                                \
+                for (uint m = 0u; m < m_valid; ++m) {                                            \
+                    Y_sel[ulong(m0 + m) * 32ul + srow + q] = f2bf(totals[q * (MB) + m]);         \
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_KV_TAPS_FP8(ink_kv_taps_fp8_m1, 1)
+DEFINE_KV_TAPS_FP8(ink_kv_taps_fp8_m8, 8)
+
+// ============================================================================
+// 4. Barrier-Free `lm_head` & `HeadScreen` Stage-3a `LogitsGather` (F32 Out)
+//    4 simdgroups (128 threads) per TG, P = 2 rows per simdgroup (8 rows/TG).
+//    When `p.cand_cap > 0` (R==1), `1 <= cnt[0] <= cand_cap` gathers ONLY candidate rows
+//    using the EXACT SAME instructions as `lm_head_full` -> 0-bit difference by construction!
+// ============================================================================
+template <int MB, bool IS_P12>
+inline void lm_head_bf16_p12_impl(device const uchar*  w_bytes,
+                                  device const uint*   p12_aux,
+                                  device const ushort* X,
+                                  device float*        Y,
+                                  device const int*    cand,
+                                  device const int*    cnt,
+                                  threadgroup uint4*   s_x,
+                                  constant DenseGemvParams& p,
+                                  uint2 tg,
+                                  uint  tid,
+                                  uint  sg,
+                                  uint  lane) {
+    constexpr int P = 2;
+    const uint k8   = p.in_cols / 8u;
+    const uint row0 = (tg.x * 4u + sg) * uint(P);
+    const uint m0   = tg.y * uint(MB);
+    if (m0 >= p.num_rows) return;
+    const uint m_valid = min(uint(MB), p.num_rows - m0);
+
+    uint lim = p.out_rows;
+    int  ind = 0;
+    if constexpr (MB == 1) {
+        if (p.cand_cap > 0u) {
+            const int ct = cnt[0];
+            if (ct >= 1 && uint(ct) <= p.cand_cap) {
+                if (row0 >= uint(ct)) return;
+                lim = uint(ct);
+                ind = ct;
+            }
+        }
+        if (row0 >= lim) return;
+    }
+
+    const bool x_a16 = (p.flags & 2u) != 0u;
+    const bool w_a16 = (p.flags & 4u) != 0u;
+
+    P12Row pr[P];
+    device const ushort* wr_bf16[P];
+    for (int q = 0; q < P; ++q) {
+        const uint r = (ind > 0) ? uint(cand[min(row0 + uint(q), uint(ind) - 1u)])
+                                 : min(row0 + uint(q), p.out_rows - 1u);
+        if constexpr (IS_P12) {
+            pr[q] = p12_row(w_bytes, p12_aux, p.out_rows, r, k8);
+        } else {
+            wr_bf16[q] = ((device const ushort*)w_bytes) + ulong(r) * p.in_cols;
+        }
+    }
+
+    float acc[P][MB];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
+    }
+
+    if constexpr (MB == 1) {
+        constexpr uint U     = 4u;
+        constexpr uint BLOCK = 32u * U;
+        const uint nblk      = k8 / BLOCK;
+        uint i = lane;
+        for (uint b = 0u; b < nblk; ++b, i += BLOCK) {
+            uint4 xv[U];
+            _Pragma("clang loop unroll(full)")
+            for (uint u = 0u; u < U; ++u) xv[u] = bf_load8(X + (i + 32u * u) * 8u, x_a16);
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                _Pragma("clang loop unroll(full)")
+                for (uint u = 0u; u < U; ++u) {
+                    const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], i + 32u * u)
+                                            : bf_load8(wr_bf16[q] + (i + 32u * u) * 8u, w_a16);
+                    acc[q][0] += bf_dot8(wv, xv[u]);
+                }
+            }
+        }
+        for (i = nblk * BLOCK + lane; i < k8; i += 32u) {
+            const uint4 xv = bf_load8(X + i * 8u, x_a16);
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], i)
+                                        : bf_load8(wr_bf16[q] + i * 8u, w_a16);
+                acc[q][0] += bf_dot8(wv, xv);
+            }
+        }
+    } else {
+        // Multi-row verify/batch path (`MB=8, P=4` = 16 vocab rows/TG in 4 KiB `s_x[256]`, or `MB=16, P=2` in 8 KiB `s_x[512]`):
+        // Streams 691 MB `unembed` ONCE across all 1..16 rows with 100% 32-lane utilization and 0 bit diffs vs R=1!
+        const uint total_u4 = m_valid * 32u;
+        for (uint i0 = 0u; i0 < k8; i0 += 32u) {
+            for (uint idx = tid; idx < total_u4; idx += 128u) {
+                const uint m = idx >> 5;
+                const uint c = i0 + (idx & 31u);
+                s_x[idx] = (c < k8) ? bf_load8(X + ulong(m0 + m) * p.in_cols + c * 8u, x_a16) : uint4(0u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint i = i0 + lane;
+            if (i < k8 && row0 < lim) {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < P; ++q) {
+                    const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], i)
+                                            : bf_load8(wr_bf16[q] + i * 8u, w_a16);
+                    _Pragma("clang loop unroll(full)")
+                    for (int m = 0; m < MB; ++m) {
+                        if (uint(m) < m_valid) {
+                            acc[q][m] += bf_dot8(wv, s_x[uint(m) * 32u + lane]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (row0 >= lim) return;
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) {
+            if (uint(m) < m_valid) {
+                const float s = simd_sum(acc[q][m]);
+                if (lane == 0u && (row0 + uint(q)) < lim) {
+                    Y[ulong(m0 + uint(m)) * p.out_rows + row0 + uint(q)] = s;
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_LM_HEAD_BF16_P12(NAME, MB, IS_P12)                                                \
+kernel void NAME(device const uchar*       w_bytes [[buffer(0)]],                                \
+                 device const uint*        p12_aux [[buffer(1)]],                                \
+                 device const ushort*      X       [[buffer(2)]],                                \
+                 device float*             Y       [[buffer(3)]],                                \
+                 device const int*         cand    [[buffer(4)]],                                \
+                 device const int*         cnt     [[buffer(5)]],                                \
+                 constant DenseGemvParams& p       [[buffer(6)]],                                \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    threadgroup uint4 s_x[((MB) == 1) ? 1u : (uint(MB) * 32u)];                                  \
+    lm_head_bf16_p12_impl<MB, IS_P12>(w_bytes, p12_aux, X, Y, cand, cnt, s_x, p, tg, tid, sg, lane); \
+}
+
+DEFINE_LM_HEAD_BF16_P12(lm_head_bf16_m1,  1,  false)
+DEFINE_LM_HEAD_BF16_P12(lm_head_bf16_m8,  8,  false)
+DEFINE_LM_HEAD_BF16_P12(lm_head_bf16_m16, 16, false)
+DEFINE_LM_HEAD_BF16_P12(lm_head_p12_m1,   1,  true)
+DEFINE_LM_HEAD_BF16_P12(lm_head_p12_m8,   8,  true)
+DEFINE_LM_HEAD_BF16_P12(lm_head_p12_m16,  16, true)
+
+// Per-row FP8 `lm_head` & `LogitsGather` (4 SGs/TG, P = 2 rows/SG, TG-staged `s_x` on `MB > 1`)
+template <int MB>
+inline void lm_head_fp8_impl(device const uchar*  w_fp8,
+                             device const float*  scales,
+                             device const ushort* X,
+                             device float*        Y,
+                             device const int*    cand,
+                             device const int*    cnt,
+                             threadgroup uint4*   s_x,
+                             constant DenseGemvParams& p,
+                             uint2 tg,
+                             uint  tid,
+                             uint  sg,
+                             uint  lane) {
+    constexpr int P = 2;
+    const uint k8   = p.in_cols / 8u;
+    const uint row0 = (tg.x * 4u + sg) * uint(P);
+    const uint m0   = tg.y * uint(MB);
+    if (m0 >= p.num_rows) return;
+    const uint m_valid = min(uint(MB), p.num_rows - m0);
+
+    uint lim = p.out_rows;
+    int  ind = 0;
+    if constexpr (MB == 1) {
+        if (p.cand_cap > 0u) {
+            const int ct = cnt[0];
+            if (ct >= 1 && uint(ct) <= p.cand_cap) {
+                if (row0 >= uint(ct)) return;
+                lim = uint(ct);
+                ind = ct;
+            }
+        }
+        if (row0 >= lim) return;
+    }
+
+    const bool x_a16         = (p.flags & 2u) != 0u;
+    const bool w_a16         = (p.flags & 4u) != 0u;
+    const bool scale_per_row = (p.flags & 32u) != 0u;
+
+    device const uchar* wr[P];
+    float sc[P];
+    uint  nan_m[P];
+    float acc[P][MB];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        const uint r = (ind > 0) ? uint(cand[min(row0 + uint(q), uint(ind) - 1u)])
+                                 : min(row0 + uint(q), p.out_rows - 1u);
+        wr[q]    = w_fp8 + ulong(r) * p.in_cols;
+        sc[q]    = scales[scale_per_row ? r : 0u] * 256.0f;
+        nan_m[q] = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
+    }
+
+    if constexpr (MB == 1) {
+        for (uint i = lane; i < k8; i += 32u) {
+            const uint4 xv = bf_load8(X + ulong(m0) * p.in_cols + i * 8u, x_a16);
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                device const uchar* wp = wr[q] + i * 8u;
+                const uint2 wv = w_a16 ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+                acc[q][0] += fp8_dot8_fast(wv, xv, nan_m[q]);
+            }
+        }
+    } else {
+        const uint total_u4 = m_valid * 32u;
+        for (uint i0 = 0u; i0 < k8; i0 += 32u) {
+            for (uint idx = tid; idx < total_u4; idx += 128u) {
+                const uint m = idx >> 5;
+                const uint c = i0 + (idx & 31u);
+                s_x[idx] = (c < k8) ? bf_load8(X + ulong(m0 + m) * p.in_cols + c * 8u, x_a16) : uint4(0u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint i = i0 + lane;
+            if (i < k8 && row0 < lim) {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < P; ++q) {
+                    device const uchar* wp = wr[q] + i * 8u;
+                    const uint2 wv = w_a16 ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+                    _Pragma("clang loop unroll(full)")
+                    for (int m = 0; m < MB; ++m) {
+                        if (uint(m) < m_valid) {
+                            acc[q][m] += fp8_dot8_fast(wv, s_x[uint(m) * 32u + lane], nan_m[q]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (row0 >= lim) return;
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        const uint any_nan = simd_max(nan_m[q] & 0x80808080u);
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) {
+            if (uint(m) < m_valid) {
+                const float s = (any_nan != 0u) ? as_type<float>(0x7FC00000u) : (simd_sum(acc[q][m]) * sc[q]);
+                if (lane == 0u && (row0 + uint(q)) < lim) {
+                    Y[ulong(m0 + uint(m)) * p.out_rows + row0 + uint(q)] = s;
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_LM_HEAD_FP8(NAME, MB)                                                             \
+kernel void NAME(device const uchar*       w_fp8  [[buffer(0)]],                                 \
+                 device const float*       scales [[buffer(1)]],                                 \
+                 device const ushort*      X      [[buffer(2)]],                                 \
+                 device float*             Y      [[buffer(3)]],                                 \
+                 device const int*         cand   [[buffer(4)]],                                 \
+                 device const int*         cnt    [[buffer(5)]],                                 \
+                 constant DenseGemvParams& p      [[buffer(6)]],                                 \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    threadgroup uint4 s_x[((MB) == 1) ? 1u : (uint(MB) * 32u)];                                  \
+    lm_head_fp8_impl<MB>(w_fp8, scales, X, Y, cand, cnt, s_x, p, tg, tid, sg, lane);             \
+}
+
+DEFINE_LM_HEAD_FP8(lm_head_fp8_m1,  1)
+DEFINE_LM_HEAD_FP8(lm_head_fp8_m8,  8)
+DEFINE_LM_HEAD_FP8(lm_head_fp8_m16, 16)
+
+// NVFP4 `lm_head` & `LogitsGather` (4 SGs/TG, P = 2 rows/SG, TG-staged `s_x` on `MB > 1`)
+template <int MB>
+inline void lm_head_nvfp4_impl(device const uchar*  w_nv,
+                               device const uchar*  s_e4m3,
+                               device const float*  amax_b,
+                               device const ushort* X,
+                               device float*        Y,
+                               device const int*    cand,
+                               device const int*    cnt,
+                               threadgroup uint4*   s_x,
+                               constant DenseGemvParams& p,
+                               uint2 tg,
+                               uint  tid,
+                               uint  sg,
+                               uint  lane) {
+    constexpr int P = 2;
+    const uint K    = p.in_cols;
+    const uint row0 = (tg.x * 4u + sg) * uint(P);
+    const uint m0   = tg.y * uint(MB);
+    if (m0 >= p.num_rows) return;
+    const uint m_valid = min(uint(MB), p.num_rows - m0);
+
+    uint lim = p.out_rows;
+    int  ind = 0;
+    if constexpr (MB == 1) {
+        if (p.cand_cap > 0u) {
+            const int ct = cnt[0];
+            if (ct >= 1 && uint(ct) <= p.cand_cap) {
+                if (row0 >= uint(ct)) return;
+                lim = uint(ct);
+                ind = ct;
+            }
+        }
+        if (row0 >= lim) return;
+    }
+
+    const bool x_a16        = (p.flags & 2u) != 0u;
+    const bool w_a16        = (p.flags & 4u) != 0u;
+    const bool amax_per_row = (p.flags & 16u) != 0u;
+
+    device const uchar* wr[P];
+    device const uchar* br[P];
+    float gs[P];
+    float acc[P][MB];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        const uint r = (ind > 0) ? uint(cand[min(row0 + uint(q), uint(ind) - 1u)])
+                                 : min(row0 + uint(q), p.out_rows - 1u);
+        wr[q] = w_nv   + ulong(r) * (K / 2u);
+        br[q] = s_e4m3 + ulong(r) * (K / 16u);
+        gs[q] = nv_global_scale(amax_b[amax_per_row ? r : 0u], p.outer_denom) * NV_FOLD;
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
+    }
+
+    const uint nblk = K / 16u;
+    if constexpr (MB == 1) {
+        for (uint u = lane; u < nblk; u += 32u) {
+            const uint4 x0 = bf_load8(X + ulong(m0) * K + u * 16u,      x_a16);
+            const uint4 x1 = bf_load8(X + ulong(m0) * K + u * 16u + 8u, x_a16);
+            _Pragma("clang loop unroll(full)")
+            for (int q = 0; q < P; ++q) {
+                device const uchar* wp = wr[q] + ulong(u) * 8ul;
+                const uint2 wv = w_a16 ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+                acc[q][0] = nv_dense_dot16_u2(wv, nv_e4m3_scale(br[q][u]), x0, x1, acc[q][0]);
+            }
+        }
+    } else {
+        const uint total_u4 = m_valid * 64u;
+        for (uint u0 = 0u; u0 < nblk; u0 += 32u) {
+            for (uint idx = tid; idx < total_u4; idx += 128u) {
+                const uint m = idx >> 6;
+                const uint c = u0 * 2u + (idx & 63u);
+                s_x[idx] = (c * 8u < K) ? bf_load8(X + ulong(m0 + m) * K + c * 8u, x_a16) : uint4(0u);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const uint u = u0 + lane;
+            if (u < nblk && row0 < lim) {
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < P; ++q) {
+                    device const uchar* wp = wr[q] + ulong(u) * 8ul;
+                    const uint2 wv = w_a16 ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+                    const float sb = nv_e4m3_scale(br[q][u]);
+                    _Pragma("clang loop unroll(full)")
+                    for (int m = 0; m < MB; ++m) {
+                        if (uint(m) < m_valid) {
+                            threadgroup const uint4* xp = s_x + uint(m) * 64u + lane * 2u;
+                            acc[q][m] = nv_dense_dot16_u2(wv, sb, xp[0], xp[1], acc[q][m]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (row0 >= lim) return;
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < P; ++q) {
+        _Pragma("clang loop unroll(full)")
+        for (int m = 0; m < MB; ++m) {
+            if (uint(m) < m_valid) {
+                const float s = simd_sum(acc[q][m]) * gs[q];
+                if (lane == 0u && (row0 + uint(q)) < lim) {
+                    Y[ulong(m0 + uint(m)) * p.out_rows + row0 + uint(q)] = s;
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_LM_HEAD_NVFP4(NAME, MB)                                                           \
+kernel void NAME(device const uchar*       w_nv   [[buffer(0)]],                                 \
+                 device const uchar*       s_e4m3 [[buffer(1)]],                                 \
+                 device const float*       amax_b [[buffer(2)]],                                 \
+                 device const ushort*      X      [[buffer(3)]],                                 \
+                 device float*             Y      [[buffer(4)]],                                 \
+                 device const int*         cand   [[buffer(5)]],                                 \
+                 device const int*         cnt    [[buffer(6)]],                                 \
+                 constant DenseGemvParams& p      [[buffer(7)]],                                 \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    threadgroup uint4 s_x[((MB) == 1) ? 1u : (uint(MB) * 64u)];                                  \
+    lm_head_nvfp4_impl<MB>(w_nv, s_e4m3, amax_b, X, Y, cand, cnt, s_x, p, tg, tid, sg, lane);    \
+}
+
+DEFINE_LM_HEAD_NVFP4(lm_head_nvfp4_m1,  1)
+DEFINE_LM_HEAD_NVFP4(lm_head_nvfp4_m8,  8)
+DEFINE_LM_HEAD_NVFP4(lm_head_nvfp4_m16, 16)
+
+// ============================================================================
+// 4b. Fused IEEE-Strict `HeadScreen` Stage 3a+3b (`LogitsGather` + `Argmax` in 1 Launch!)
+//     Zero global atomics when `n_tgs == 1` (`1 <= cnt <= 8`, 99%+ of greedy steps!),
+//     and self-resetting `ink_moe_rt_last` combine when `n_tgs > 1` (including full-V fallback)!
+// ============================================================================
+inline void hs_finish_argmax_epilogue(coherent(device) device uint* y_bits,
+                                      device const int*             cand,
+                                      device const int*             cnt,
+                                      device atomic_uint*           ctr_u32,
+                                      device int*                   out_token_id,
+                                      device uint*                  out_max_logit,
+                                      constant DenseGemvParams&     p,
+                                      threadgroup uint*             s_last,
+                                      threadgroup float             s_val[4],
+                                      threadgroup uint              s_idx[4],
+                                      uint row0, float y0, float y1,
+                                      uint tid, uint sg, uint lane) {
+    const int  ct    = cnt[0];
+    const bool fast  = (ct >= 1) && (uint(ct) <= p.cand_cap);
+    const uint neff  = fast ? uint(ct) : p.out_rows;
+    const uint n_tgs = (neff + 7u) / 8u;
+
+    if (n_tgs <= 1u) {
+        if (lane == 0u && row0 < neff) {
+            y_bits[row0] = as_type<uint>(y0);
+            if (row0 + 1u < neff) y_bits[row0 + 1u] = as_type<uint>(y1);
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    } else {
+        if (lane == 0u && row0 < neff) {
+            y_bits[row0] = as_type<uint>(y0);
+            if (row0 + 1u < neff) y_bits[row0 + 1u] = as_type<uint>(y1);
+        }
+        if (!ink_moe_rt_last(ctr_u32, n_tgs, tid, s_last)) return;
+    }
+
+    float bv = 0.0f;
+    uint  bi = 0xFFFFFFFFu;
+    for (uint j = tid; j < neff; j += 128u) {
+        const float x  = as_type<float>(y_bits[j]);
+        const uint  id = fast ? uint(cand[j]) : j;
+        if (ink_argmax_better(x, id, bv, bi)) {
+            bv = x;
+            bi = id;
+        }
+    }
+
+    for (ushort off = 16; off > 0; off >>= 1) {
+        const float ov = as_type<float>(simd_shuffle_xor(as_type<uint>(bv), off));
+        const uint  oi = simd_shuffle_xor(bi, off);
+        if (ink_argmax_better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (lane == 0u) {
+        s_val[sg] = bv;
+        s_idx[sg] = bi;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float gm = 0.0f;
+        uint  gi = 0xFFFFFFFFu;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (ink_argmax_better(s_val[j], s_idx[j], gm, gi)) {
+                gm = s_val[j];
+                gi = s_idx[j];
+            }
+        }
+        if (gi == 0xFFFFFFFFu) {
+            out_token_id[0] = fast ? cand[0] : 0;
+            if ((p.flags & 64u) != 0u) out_max_logit[0] = (neff > 0u) ? y_bits[0] : 0x7FC00000u;
+        } else {
+            out_token_id[0] = int(gi);
+            if ((p.flags & 64u) != 0u) out_max_logit[0] = as_type<uint>(gm);
+        }
+    }
+}
+
+template <bool IS_P12>
+inline void hs_gather_bf16_p12_pair(device const uchar*       w_bytes,
+                                    device const uint*        p12_aux,
+                                    device const ushort*      X,
+                                    device const int*         cand,
+                                    device const int*         cnt,
+                                    constant DenseGemvParams& p,
+                                    uint row0, uint lane,
+                                    thread float& out_y0, thread float& out_y1) {
+    out_y0 = 0.0f;
+    out_y1 = 0.0f;
+    const int  ct   = cnt[0];
+    const bool fast = (ct >= 1) && (uint(ct) <= p.cand_cap);
+    const uint lim  = fast ? uint(ct) : p.out_rows;
+    if (row0 >= lim) return;
+
+    const uint k8    = p.in_cols / 8u;
+    const bool x_a16 = (p.flags & 2u) != 0u;
+    const bool w_a16 = (p.flags & 4u) != 0u;
+
+    P12Row pr[2];
+    device const ushort* wr_bf16[2];
+    for (int q = 0; q < 2; ++q) {
+        const uint r = fast ? uint(cand[min(row0 + uint(q), lim - 1u)])
+                            : min(row0 + uint(q), p.out_rows - 1u);
+        if constexpr (IS_P12) pr[q] = p12_row(w_bytes, p12_aux, p.out_rows, r, k8);
+        else                  wr_bf16[q] = ((device const ushort*)w_bytes) + ulong(r) * p.in_cols;
+    }
+
+    float a0 = 0.0f, a1 = 0.0f;
+    constexpr uint U = 4u, BLOCK = 32u * U;
+    const uint nblk = k8 / BLOCK;
+    uint i = lane;
+    for (uint b = 0u; b < nblk; ++b, i += BLOCK) {
+        uint4 xv[U];
+        _Pragma("clang loop unroll(full)")
+        for (uint u = 0u; u < U; ++u) xv[u] = bf_load8(X + (i + 32u * u) * 8u, x_a16);
+        _Pragma("clang loop unroll(full)")
+        for (uint u = 0u; u < U; ++u) {
+            const uint4 w0 = IS_P12 ? p12_load_chunk(pr[0], i + 32u * u) : bf_load8(wr_bf16[0] + (i + 32u * u) * 8u, w_a16);
+            const uint4 w1 = IS_P12 ? p12_load_chunk(pr[1], i + 32u * u) : bf_load8(wr_bf16[1] + (i + 32u * u) * 8u, w_a16);
+            a0 += bf_dot8(w0, xv[u]);
+            a1 += bf_dot8(w1, xv[u]);
+        }
+    }
+    for (i = nblk * BLOCK + lane; i < k8; i += 32u) {
+        const uint4 xv = bf_load8(X + i * 8u, x_a16);
+        const uint4 w0 = IS_P12 ? p12_load_chunk(pr[0], i) : bf_load8(wr_bf16[0] + i * 8u, w_a16);
+        const uint4 w1 = IS_P12 ? p12_load_chunk(pr[1], i) : bf_load8(wr_bf16[1] + i * 8u, w_a16);
+        a0 += bf_dot8(w0, xv);
+        a1 += bf_dot8(w1, xv);
+    }
+    out_y0 = simd_sum(a0);
+    out_y1 = simd_sum(a1);
+}
+
+#define DEFINE_HS_GATHER_ARGMAX_BF16_P12(NAME, IS_P12)                                           \
+kernel void NAME(device const uchar*           w_bytes       [[buffer(0)]],                      \
+                 device const uint*            p12_aux       [[buffer(1)]],                      \
+                 device const ushort*          X             [[buffer(2)]],                      \
+                 coherent(device) device uint* y_bits        [[buffer(3)]],                      \
+                 device const int*             cand          [[buffer(4)]],                      \
+                 device const int*             cnt           [[buffer(5)]],                      \
+                 device atomic_uint*           ctr_u32       [[buffer(6)]],                      \
+                 device int*                   out_token_id  [[buffer(7)]],                      \
+                 device uint*                  out_max_logit [[buffer(8)]],                      \
+                 constant DenseGemvParams&     p             [[buffer(9)]],                      \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    threadgroup uint  s_last;                                                                    \
+    threadgroup float s_val[4];                                                                  \
+    threadgroup uint  s_idx[4];                                                                  \
+    const uint row0 = (tg.x * 4u + sg) * 2u;                                                     \
+    float y0 = 0.0f, y1 = 0.0f;                                                                  \
+    hs_gather_bf16_p12_pair<IS_P12>(w_bytes, p12_aux, X, cand, cnt, p, row0, lane, y0, y1);      \
+    hs_finish_argmax_epilogue(y_bits, cand, cnt, ctr_u32, out_token_id, out_max_logit, p,        \
+                              &s_last, s_val, s_idx, row0, y0, y1, tid, sg, lane);               \
+}
+
+DEFINE_HS_GATHER_ARGMAX_BF16_P12(head_screen_gather_argmax_bf16, false)
+DEFINE_HS_GATHER_ARGMAX_BF16_P12(head_screen_gather_argmax_p12,  true)
+
+kernel void head_screen_gather_argmax_fp8(device const uchar*           w_fp8         [[buffer(0)]],
+                                          device const float*           scales        [[buffer(1)]],
+                                          device const ushort*          X             [[buffer(2)]],
+                                          coherent(device) device uint* y_bits        [[buffer(3)]],
+                                          device const int*             cand          [[buffer(4)]],
+                                          device const int*             cnt           [[buffer(5)]],
+                                          device atomic_uint*           ctr_u32       [[buffer(6)]],
+                                          device int*                   out_token_id  [[buffer(7)]],
+                                          device uint*                  out_max_logit [[buffer(8)]],
+                                          constant DenseGemvParams&     p             [[buffer(9)]],
+                                          uint2 tg   [[threadgroup_position_in_grid]],
+                                          uint  tid  [[thread_index_in_threadgroup]],
+                                          uint  sg   [[simdgroup_index_in_threadgroup]],
+                                          uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint  s_last;
+    threadgroup float s_val[4];
+    threadgroup uint  s_idx[4];
+    const uint row0 = (tg.x * 4u + sg) * 2u;
+    const int  ct   = cnt[0];
+    const bool fast = (ct >= 1) && (uint(ct) <= p.cand_cap);
+    const uint lim  = fast ? uint(ct) : p.out_rows;
+    float y0 = 0.0f, y1 = 0.0f;
+    if (row0 < lim) {
+        const uint k8            = p.in_cols / 8u;
+        const bool x_a16         = (p.flags & 2u) != 0u;
+        const bool w_a16         = (p.flags & 4u) != 0u;
+        const bool scale_per_row = (p.flags & 32u) != 0u;
+        const uint r0 = fast ? uint(cand[min(row0 + 0u, lim - 1u)]) : min(row0 + 0u, p.out_rows - 1u);
+        const uint r1 = fast ? uint(cand[min(row0 + 1u, lim - 1u)]) : min(row0 + 1u, p.out_rows - 1u);
+        device const uchar* wr0 = w_fp8 + ulong(r0) * p.in_cols;
+        device const uchar* wr1 = w_fp8 + ulong(r1) * p.in_cols;
+        const float sc0 = scales[scale_per_row ? r0 : 0u] * 256.0f;
+        const float sc1 = scales[scale_per_row ? r1 : 0u] * 256.0f;
+        uint nm0 = 0u, nm1 = 0u;
+        float a0 = 0.0f, a1 = 0.0f;
+        for (uint i = lane; i < k8; i += 32u) {
+            const uint4 xv  = bf_load8(X + i * 8u, x_a16);
+            const uint2 wv0 = w_a16 ? *(device const uint2*)(wr0 + i * 8u) : uint2(*(device const packed_uint2*)(wr0 + i * 8u));
+            const uint2 wv1 = w_a16 ? *(device const uint2*)(wr1 + i * 8u) : uint2(*(device const packed_uint2*)(wr1 + i * 8u));
+            a0 += fp8_dot8_fast(wv0, xv, nm0);
+            a1 += fp8_dot8_fast(wv1, xv, nm1);
+        }
+        y0 = (simd_max(nm0 & 0x80808080u) != 0u) ? as_type<float>(0x7FC00000u) : (simd_sum(a0) * sc0);
+        y1 = (simd_max(nm1 & 0x80808080u) != 0u) ? as_type<float>(0x7FC00000u) : (simd_sum(a1) * sc1);
+    }
+    hs_finish_argmax_epilogue(y_bits, cand, cnt, ctr_u32, out_token_id, out_max_logit, p,
+                              &s_last, s_val, s_idx, row0, y0, y1, tid, sg, lane);
+}
+
+kernel void head_screen_gather_argmax_nvfp4(device const uchar*           w_nv          [[buffer(0)]],
+                                            device const uchar*           s_e4m3        [[buffer(1)]],
+                                            device const float*           amax_b        [[buffer(2)]],
+                                            device const ushort*          X             [[buffer(3)]],
+                                            coherent(device) device uint* y_bits        [[buffer(4)]],
+                                            device const int*             cand          [[buffer(5)]],
+                                            device const int*             cnt           [[buffer(6)]],
+                                            device atomic_uint*           ctr_u32       [[buffer(7)]],
+                                            device int*                   out_token_id  [[buffer(8)]],
+                                            device uint*                  out_max_logit [[buffer(9)]],
+                                            constant DenseGemvParams&     p             [[buffer(10)]],
+                                            uint2 tg   [[threadgroup_position_in_grid]],
+                                            uint  tid  [[thread_index_in_threadgroup]],
+                                            uint  sg   [[simdgroup_index_in_threadgroup]],
+                                            uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint  s_last;
+    threadgroup float s_val[4];
+    threadgroup uint  s_idx[4];
+    const uint row0 = (tg.x * 4u + sg) * 2u;
+    const int  ct   = cnt[0];
+    const bool fast = (ct >= 1) && (uint(ct) <= p.cand_cap);
+    const uint lim  = fast ? uint(ct) : p.out_rows;
+    float y0 = 0.0f, y1 = 0.0f;
+    if (row0 < lim) {
+        const uint K            = p.in_cols;
+        const bool x_a16        = (p.flags & 2u) != 0u;
+        const bool w_a16        = (p.flags & 4u) != 0u;
+        const bool amax_per_row = (p.flags & 16u) != 0u;
+        const uint r0 = fast ? uint(cand[min(row0 + 0u, lim - 1u)]) : min(row0 + 0u, p.out_rows - 1u);
+        const uint r1 = fast ? uint(cand[min(row0 + 1u, lim - 1u)]) : min(row0 + 1u, p.out_rows - 1u);
+        device const uchar* wr0 = w_nv   + ulong(r0) * (K / 2u);
+        device const uchar* wr1 = w_nv   + ulong(r1) * (K / 2u);
+        device const uchar* br0 = s_e4m3 + ulong(r0) * (K / 16u);
+        device const uchar* br1 = s_e4m3 + ulong(r1) * (K / 16u);
+        const float gs0 = nv_global_scale(amax_b[amax_per_row ? r0 : 0u], p.outer_denom) * NV_FOLD;
+        const float gs1 = nv_global_scale(amax_b[amax_per_row ? r1 : 0u], p.outer_denom) * NV_FOLD;
+        float a0 = 0.0f, a1 = 0.0f;
+        const uint nblk = K / 16u;
+        for (uint u = lane; u < nblk; u += 32u) {
+            const uint4 x0 = bf_load8(X + u * 16u,      x_a16);
+            const uint4 x1 = bf_load8(X + u * 16u + 8u, x_a16);
+            const uint2 wv0 = w_a16 ? *(device const uint2*)(wr0 + ulong(u) * 8ul) : uint2(*(device const packed_uint2*)(wr0 + ulong(u) * 8ul));
+            const uint2 wv1 = w_a16 ? *(device const uint2*)(wr1 + ulong(u) * 8ul) : uint2(*(device const packed_uint2*)(wr1 + ulong(u) * 8ul));
+            a0 = nv_dense_dot16_u2(wv0, nv_e4m3_scale(br0[u]), x0, x1, a0);
+            a1 = nv_dense_dot16_u2(wv1, nv_e4m3_scale(br1[u]), x0, x1, a1);
+        }
+        y0 = simd_sum(a0) * gs0;
+        y1 = simd_sum(a1) * gs1;
+    }
+    hs_finish_argmax_epilogue(y_bits, cand, cnt, ctr_u32, out_token_id, out_max_logit, p,
+                              &s_last, s_val, s_idx, row0, y0, y1, tid, sg, lane);
+}
+
+// ============================================================================
+// 5. WHT-128 Head Rotation Helper Kernel (`ink_wht128_heads_f32` — 1 SG per 128-dim head)
+// ============================================================================
+kernel void ink_wht128_heads_f32(device const float* x_in       [[buffer(0)]],
+                                 device float*       y_out      [[buffer(1)]],
+                                 constant uint&      num_heads  [[buffer(2)]],
+                                 uint tg   [[threadgroup_position_in_grid]],
+                                 uint sg   [[simdgroup_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint nsg  [[simdgroups_per_threadgroup]]) {
+    const uint h = tg * nsg + sg;
+    if (h >= num_heads) return;
+    device const float4* xp = (device const float4*)(x_in  + ulong(h) * 128ul);
+    device float4*       yp = (device float4*)(y_out + ulong(h) * 128ul);
+    yp[lane] = ink_wht128_lane4(xp[lane], lane);
+}
