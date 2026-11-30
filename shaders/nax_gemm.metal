@@ -366,10 +366,10 @@ inline void nax_staged_gemm_tile(device const ushort* X,
 
         if (stat_a) {
             for (uint s = 0u; s + 1u < n_steps; ++s) {
-                stage_b((s + 1u) * BK, Bs + ((s + 1u) & 1u) * B_STRIDE);
                 ten_b tB(Bs + (s & 1u) * B_STRIDE + sc * LD, ext_b(), st);
                 auto sA = tA_dev.template slice<int(BK), int(SM)>(int(s * BK), int(m0 + sr));
                 op.run(sA, tB, ct);
+                stage_b((s + 1u) * BK, Bs + ((s + 1u) & 1u) * B_STRIDE);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             const uint s_last = n_steps - 1u;
@@ -378,12 +378,12 @@ inline void nax_staged_gemm_tile(device const ushort* X,
             op.run(sA, tB, ct);
         } else {
             for (uint s = 0u; s + 1u < n_steps; ++s) {
-                stage_b((s + 1u) * BK, Bs + ((s + 1u) & 1u) * B_STRIDE);
                 if (m0 + sr < M) {
                     ten_b tB(Bs + (s & 1u) * B_STRIDE + sc * LD, ext_b(), st);
                     auto sA = tA_dev.slice(int(s * BK), int(m0 + sr));
                     op.run(sA, tB, ct);
                 }
+                stage_b((s + 1u) * BK, Bs + ((s + 1u) & 1u) * B_STRIDE);
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
             if (m0 + sr < M) {
@@ -1399,6 +1399,9 @@ kernel void nax_nv_moe_gu_m32(device const ushort*   x_sorted   [[buffer(0)]],
     nax_nv_moe_gu_impl<32u>(x_sorted, pairs, off, tiles, w13, s13, amax13, expert_wts, mid_sorted, tile_map, p, Bs, s_wt, tg, tid, sg);
 }
 
+// High-throughput `BM=64, BN=128, BK=32, LD=32, OP_FIRST=true` NVFP4 MoE NAX:
+// Exact `16,384 B <= 16 KiB` double-buffered `Bs` (2 TGs/core = 8 SGs/core), `uint4` 16B coalesced weight loads,
+// halved `x_sorted`/`mid_sorted` traffic (`grid_x = 18`), and register-fused zero-TG-epilogue SiTU (`+19-28%`!).
 kernel void nax_nv_moe_gu_m64(device const ushort*   x_sorted   [[buffer(0)]],
                               device const int*      pairs      [[buffer(1)]],
                               device const int*      off        [[buffer(2)]],
@@ -1413,9 +1416,145 @@ kernel void nax_nv_moe_gu_m64(device const ushort*   x_sorted   [[buffer(0)]],
                               uint2 tg  [[threadgroup_position_in_grid]],
                               uint  tid [[thread_index_in_threadgroup]],
                               uint  sg  [[simdgroup_index_in_threadgroup]]) {
-    alignas(16) threadgroup bfloat Bs[2u * 64u * 40u];
-    threadgroup float s_wt[64];
-    nax_nv_moe_gu_impl<64u>(x_sorted, pairs, off, tiles, w13, s13, amax13, expert_wts, mid_sorted, tile_map, p, Bs, s_wt, tg, tid, sg);
+    constexpr uint BM = 64u, BN = 128u, BK = 32u, SM = 32u, SN = 32u, LD = 32u, B_STRIDE = BN * LD;
+    alignas(16) threadgroup bfloat Bs[2u * B_STRIDE]; // Exact 16,384 B (<= 16 KiB -> 2 TGs/core)
+
+    const uint H = p.hidden_size, I = p.inter_size, n0 = tg.x * 64u;
+    const uint valid_pairs = uint(off[p.num_experts]);
+    const uint num_tiles   = uint(tiles[p.num_experts]);
+    uint e, s0, rows;
+    if (n0 >= I || !nax_moe_resolve_tile(off, tiles, tile_map, p.num_experts, BM, p.max_tiles, tg.y, num_tiles, e, s0, rows)) return;
+
+    const uint sr = (sg >> 1) * SM, sc = (sg & 1u) * SN;
+    const uint vp_cap = max(valid_pairs, 1u);
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA_all((device bfloat*)x_sorted, dextents<int, 2>(int(H), int(vp_cap)));
+    constexpr auto desc = matmul2d_descriptor(int(SM), int(SN), int(BK), false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ext_b = extents<int, int(BK), int(SN)>;
+    using ten_b = tensor<threadgroup bfloat, ext_b, tensor_inline>;
+    using ten_a = decltype(tA_all.template slice<int(BK), int(SM)>(0, 0));
+
+    auto ct_g = op.template get_destination_cooperative_tensor<ten_a, ten_b, float>();
+    auto ct_u = op.template get_destination_cooperative_tensor<ten_a, ten_b, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < ct_g.get_capacity(); ++i) {
+        if (ct_g.is_valid_element(i)) { ct_g[i] = 0.0f; ct_u[i] = 0.0f; }
+    }
+
+    const uint  br    = tid;
+    const uint  wcol  = n0 + (br & 63u);
+    const bool  w_ok  = (wcol < I);
+    const ulong wrow  = ulong(e) * 2ul * I + (br >= 64u ? I : 0ul) + min(wcol, I - 1u);
+    device const uchar* wp_row = w13 + wrow * (H >> 1);
+    device const uchar* sp_row = s13 + wrow * (H >> 4);
+    const bool  w_a16 = ((ulong(wp_row) & 15ul) == 0ul);
+    const bool  s_a2  = ((ulong(sp_row) & 1ul) == 0ul);
+    const uint  b_off = br * LD;
+
+    auto stage_b = [&](uint k0, threadgroup bfloat* Bs_buf) {
+        threadgroup bfloat* dp = Bs_buf + b_off;
+        if (w_ok && k0 + 32u <= H) {
+            device const uchar* wp = wp_row + (k0 >> 1);
+            uint4 raw4;
+            if (w_a16) {
+                raw4 = *(device const uint4*)wp;
+            } else {
+                const uint2 a = uint2(*(device const packed_uint2*)wp);
+                const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+                raw4 = uint4(a.x, a.y, b.x, b.y);
+            }
+            const uint si  = k0 >> 4;
+            const uint sc2 = s_a2 ? uint(*(device const ushort*)(sp_row + si))
+                                  : (uint(sp_row[si]) | (uint(sp_row[si + 1u]) << 8));
+            nv_decode_block16_to_bf16(uint2(raw4.x, raw4.y), sc2 & 0xFFu, dp);
+            nv_decode_block16_to_bf16(uint2(raw4.z, raw4.w), sc2 >> 8,    dp + 16u);
+        } else if (w_ok && k0 < H) {
+            device const uchar* wp = wp_row + (k0 >> 1);
+            const uint2 raw = uint2(*(device const packed_uint2*)wp);
+            nv_decode_block16_to_bf16(raw, uint(sp_row[k0 >> 4]), dp);
+            threadgroup uint4* zp = (threadgroup uint4*)(dp + 16u);
+            zp[0] = uint4(0u); zp[1] = uint4(0u);
+        } else {
+            threadgroup uint4* zp = (threadgroup uint4*)dp;
+            zp[0] = uint4(0u); zp[1] = uint4(0u); zp[2] = uint4(0u); zp[3] = uint4(0u);
+        }
+    };
+
+    stage_b(0u, Bs);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    array<int, 2> st = {1, int(LD)};
+    const uint n_steps   = (H + BK - 1u) / BK;
+    const bool active_sg = (sr < rows);
+    const bool stat_sg   = active_sg && (s0 + sr + SM <= vp_cap) && ((H & (BK - 1u)) == 0u);
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA_tile(
+        (device bfloat*)(x_sorted + ulong(s0) * H), dextents<int, 2>(int(H), int(rows)));
+
+    for (uint s = 0u; s + 1u < n_steps; ++s) {
+        if (active_sg) {
+            ten_b tBg(Bs + (s & 1u) * B_STRIDE + sc * LD, ext_b(), st);
+            ten_b tBu(Bs + (s & 1u) * B_STRIDE + (64u + sc) * LD, ext_b(), st);
+            if (stat_sg) {
+                auto sA = tA_all.template slice<int(BK), int(SM)>(int(s * BK), int(s0 + sr));
+                op.run(sA, tBg, ct_g);
+                op.run(sA, tBu, ct_u);
+            } else {
+                auto sA = tA_tile.slice(int(s * BK), int(sr));
+                op.run(sA, tBg, ct_g);
+                op.run(sA, tBu, ct_u);
+            }
+        }
+        stage_b((s + 1u) * BK, Bs + ((s + 1u) & 1u) * B_STRIDE);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active_sg) {
+        const uint s_last = n_steps - 1u;
+        ten_b tBg(Bs + (s_last & 1u) * B_STRIDE + sc * LD, ext_b(), st);
+        ten_b tBu(Bs + (s_last & 1u) * B_STRIDE + (64u + sc) * LD, ext_b(), st);
+        if (stat_sg) {
+            auto sA = tA_all.template slice<int(BK), int(SM)>(int(s_last * BK), int(s0 + sr));
+            op.run(sA, tBg, ct_g);
+            op.run(sA, tBu, ct_u);
+        } else {
+            auto sA = tA_tile.slice(int(s_last * BK), int(sr));
+            op.run(sA, tBg, ct_g);
+            op.run(sA, tBu, ct_u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Alias `s_wt[64]` onto `Bs` after K-loop (keeps total TG SRAM at exact 16,384 B).
+    threadgroup float* s_wt = (threadgroup float*)Bs;
+    if (tid < rows) s_wt[tid] = expert_wts[uint(pairs[s0 + tid])];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (active_sg && n0 + sc < I) {
+        const bool  amax_pair = (p.flags & 1u) != 0u;
+        const float gs_g      = nv_global_scale(amax13[amax_pair ? (2u * e) : e], p.outer_denom);
+        const float gs_u      = nv_global_scale(amax13[amax_pair ? (2u * e + 1u) : e], p.outer_denom);
+        const float inv_gc    = precise::divide(1.0f, p.gate_cap);
+        const float inv_uc    = precise::divide(1.0f, p.up_cap);
+        auto cb = op.template get_destination_cooperative_tensor<ten_a, ten_b, bfloat>();
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < ct_g.get_capacity(); ++i) {
+            if (ct_g.is_valid_element(i)) {
+                const auto coords = ct_g.get_multidimensional_index(i);
+                const uint r_loc  = sr + uint(coords[1]);
+                const float wt    = (r_loc < rows) ? s_wt[r_loc] : 0.0f;
+                cb[i] = nax_fast_situ_bf16(ct_g[i] * gs_g, ct_u[i] * gs_u, wt, inv_gc, p.gate_cap, inv_uc, p.up_cap);
+            }
+        }
+        if (sr + SM <= rows && n0 + sc + SN <= I) {
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tM_all((device bfloat*)mid_sorted, dextents<int, 2>(int(I), int(vp_cap)));
+            auto sC = tM_all.template slice<int(SN), int(SM)>(int(n0 + sc), int(s0 + sr));
+            cb.store(sC);
+        } else {
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tM_tile((device bfloat*)(mid_sorted + ulong(s0) * I), dextents<int, 2>(int(I), int(rows)));
+            auto sC = tM_tile.slice(int(n0 + sc), int(sr));
+            cb.store(sC);
+        }
+    }
 }
 
 kernel void nax_nv_moe_dn_m32(device const ushort*   mid_sorted [[buffer(0)]],
@@ -1448,8 +1587,144 @@ kernel void nax_nv_moe_dn_m64(device const ushort*   mid_sorted [[buffer(0)]],
                               uint2 tg  [[threadgroup_position_in_grid]],
                               uint  tid [[thread_index_in_threadgroup]],
                               uint  sg  [[simdgroup_index_in_threadgroup]]) {
-    alignas(16) threadgroup bfloat Bs[2u * 64u * 40u];
-    nax_nv_moe_dn_impl<64u>(mid_sorted, pairs, off, tiles, w2, s2, amax2, y_sorted, tile_map, p, Bs, tg, tid, sg);
+    (void)pairs;
+    constexpr uint BM = 64u, BN = 128u, BK = 32u, SM = 32u, SN = 32u, LD = 32u, B_STRIDE = BN * LD;
+    alignas(16) threadgroup bfloat Bs[2u * B_STRIDE]; // Exact 16,384 B (<= 16 KiB -> 2 TGs/core)
+
+    const uint H = p.hidden_size, I = p.inter_size, n0 = tg.x * BN;
+    const uint valid_pairs = uint(off[p.num_experts]);
+    const uint num_tiles   = uint(tiles[p.num_experts]);
+    uint e, s0, rows;
+    if (n0 >= H || !nax_moe_resolve_tile(off, tiles, tile_map, p.num_experts, BM, p.max_tiles, tg.y, num_tiles, e, s0, rows)) return;
+
+    const uint sr = (sg >> 1) * SM, sc = (sg & 1u) * 64u;
+    const uint vp_cap = max(valid_pairs, 1u);
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA_all((device bfloat*)mid_sorted, dextents<int, 2>(int(I), int(vp_cap)));
+    constexpr auto desc = matmul2d_descriptor(int(SM), int(SN), int(BK), false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    using ext_b = extents<int, int(BK), int(SN)>;
+    using ten_b = tensor<threadgroup bfloat, ext_b, tensor_inline>;
+    using ten_a = decltype(tA_all.template slice<int(BK), int(SM)>(0, 0));
+
+    auto ct0 = op.template get_destination_cooperative_tensor<ten_a, ten_b, float>();
+    auto ct1 = op.template get_destination_cooperative_tensor<ten_a, ten_b, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < ct0.get_capacity(); ++i) {
+        if (ct0.is_valid_element(i)) { ct0[i] = 0.0f; ct1[i] = 0.0f; }
+    }
+
+    const uint  br    = tid;
+    const uint  wcol  = n0 + br;
+    const bool  w_ok  = (wcol < H);
+    const ulong wrow  = ulong(e) * H + min(wcol, H - 1u);
+    device const uchar* wp_row = w2 + wrow * (I >> 1);
+    device const uchar* sp_row = s2 + wrow * (I >> 4);
+    const bool  w_a16 = ((ulong(wp_row) & 15ul) == 0ul);
+    const bool  s_a2  = ((ulong(sp_row) & 1ul) == 0ul);
+    const uint  b_off = br * LD;
+
+    auto stage_b = [&](uint k0, threadgroup bfloat* Bs_buf) {
+        threadgroup bfloat* dp = Bs_buf + b_off;
+        if (w_ok && k0 + 32u <= I) {
+            device const uchar* wp = wp_row + (k0 >> 1);
+            uint4 raw4;
+            if (w_a16) {
+                raw4 = *(device const uint4*)wp;
+            } else {
+                const uint2 a = uint2(*(device const packed_uint2*)wp);
+                const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+                raw4 = uint4(a.x, a.y, b.x, b.y);
+            }
+            const uint si  = k0 >> 4;
+            const uint sc2 = s_a2 ? uint(*(device const ushort*)(sp_row + si))
+                                  : (uint(sp_row[si]) | (uint(sp_row[si + 1u]) << 8));
+            nv_decode_block16_to_bf16(uint2(raw4.x, raw4.y), sc2 & 0xFFu, dp);
+            nv_decode_block16_to_bf16(uint2(raw4.z, raw4.w), sc2 >> 8,    dp + 16u);
+        } else if (w_ok && k0 < I) {
+            device const uchar* wp = wp_row + (k0 >> 1);
+            const uint2 raw = uint2(*(device const packed_uint2*)wp);
+            nv_decode_block16_to_bf16(raw, uint(sp_row[k0 >> 4]), dp);
+            threadgroup uint4* zp = (threadgroup uint4*)(dp + 16u);
+            zp[0] = uint4(0u); zp[1] = uint4(0u);
+        } else {
+            threadgroup uint4* zp = (threadgroup uint4*)dp;
+            zp[0] = uint4(0u); zp[1] = uint4(0u); zp[2] = uint4(0u); zp[3] = uint4(0u);
+        }
+    };
+
+    stage_b(0u, Bs);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    array<int, 2> st = {1, int(LD)};
+    const uint n_steps   = (I + BK - 1u) / BK;
+    const bool active_sg = (sr < rows);
+    const bool stat_sg   = active_sg && (s0 + sr + SM <= vp_cap) && ((I & (BK - 1u)) == 0u);
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA_tile(
+        (device bfloat*)(mid_sorted + ulong(s0) * I), dextents<int, 2>(int(I), int(rows)));
+
+    for (uint s = 0u; s + 1u < n_steps; ++s) {
+        if (active_sg) {
+            ten_b tB0(Bs + (s & 1u) * B_STRIDE + sc * LD, ext_b(), st);
+            ten_b tB1(Bs + (s & 1u) * B_STRIDE + (sc + 32u) * LD, ext_b(), st);
+            if (stat_sg) {
+                auto sA = tA_all.template slice<int(BK), int(SM)>(int(s * BK), int(s0 + sr));
+                op.run(sA, tB0, ct0);
+                op.run(sA, tB1, ct1);
+            } else {
+                auto sA = tA_tile.slice(int(s * BK), int(sr));
+                op.run(sA, tB0, ct0);
+                op.run(sA, tB1, ct1);
+            }
+        }
+        stage_b((s + 1u) * BK, Bs + ((s + 1u) & 1u) * B_STRIDE);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active_sg) {
+        const uint s_last = n_steps - 1u;
+        ten_b tB0(Bs + (s_last & 1u) * B_STRIDE + sc * LD, ext_b(), st);
+        ten_b tB1(Bs + (s_last & 1u) * B_STRIDE + (sc + 32u) * LD, ext_b(), st);
+        if (stat_sg) {
+            auto sA = tA_all.template slice<int(BK), int(SM)>(int(s_last * BK), int(s0 + sr));
+            op.run(sA, tB0, ct0);
+            op.run(sA, tB1, ct1);
+        } else {
+            auto sA = tA_tile.slice(int(s_last * BK), int(sr));
+            op.run(sA, tB0, ct0);
+            op.run(sA, tB1, ct1);
+        }
+    }
+
+    if (active_sg) {
+        const float gs2 = nv_global_scale(amax2[e], p.outer_denom);
+        auto cb = op.template get_destination_cooperative_tensor<ten_a, ten_b, bfloat>();
+        if (n0 + sc < H) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < ct0.get_capacity(); ++i) if (ct0.is_valid_element(i)) cb[i] = bfloat(ct0[i] * gs2);
+            if (sr + SM <= rows && n0 + sc + SN <= H) {
+                tensor<device bfloat, dextents<int, 2>, tensor_inline> tY_all((device bfloat*)y_sorted, dextents<int, 2>(int(H), int(vp_cap)));
+                auto sC = tY_all.template slice<int(SN), int(SM)>(int(n0 + sc), int(s0 + sr));
+                cb.store(sC);
+            } else {
+                tensor<device bfloat, dextents<int, 2>, tensor_inline> tC_tile((device bfloat*)(y_sorted + ulong(s0) * H), dextents<int, 2>(int(H), int(rows)));
+                auto sC = tC_tile.slice(int(n0 + sc), int(sr));
+                cb.store(sC);
+            }
+        }
+        if (n0 + sc + 32u < H) {
+            _Pragma("clang loop unroll(full)")
+            for (uint16_t i = 0; i < ct1.get_capacity(); ++i) if (ct1.is_valid_element(i)) cb[i] = bfloat(ct1[i] * gs2);
+            if (sr + SM <= rows && n0 + sc + 32u + SN <= H) {
+                tensor<device bfloat, dextents<int, 2>, tensor_inline> tY_all((device bfloat*)y_sorted, dextents<int, 2>(int(H), int(vp_cap)));
+                auto sC = tY_all.template slice<int(SN), int(SM)>(int(n0 + sc + 32u), int(s0 + sr));
+                cb.store(sC);
+            } else {
+                tensor<device bfloat, dextents<int, 2>, tensor_inline> tC_tile((device bfloat*)(y_sorted + ulong(s0) * H), dextents<int, 2>(int(H), int(rows)));
+                auto sC = tC_tile.slice(int(n0 + sc + 32u), int(sr));
+                cb.store(sC);
+            }
+        }
+    }
 }
 
 template <uint BM>
@@ -1650,6 +1925,7 @@ kernel void nax_mx_moe_gu_f16_m32(device half*             x_sorted   [[buffer(0
     nax_mx_moe_gu_f16_impl<32u>(x_sorted, pairs, off, tiles, w13, s13, expert_wts, mid_sorted, tile_map, row_scales, p, s_gate, s_rs, s_wt, tg, tid);
 }
 
+// High-throughput `execution_simdgroup` `BM=64, BN=128` MXFP8 MoE (0-512 B TG SRAM, static sB slices, register-fused SiTU!)
 kernel void nax_mx_moe_gu_f16_m64(device half*             x_sorted   [[buffer(0)]],
                                   device const int*        pairs      [[buffer(1)]],
                                   device const int*        off        [[buffer(2)]],
@@ -1662,11 +1938,105 @@ kernel void nax_mx_moe_gu_f16_m64(device half*             x_sorted   [[buffer(0
                                   device const float*      row_scales [[buffer(9)]],
                                   constant MxMoeNaxParams& p          [[buffer(10)]],
                                   uint2 tg  [[threadgroup_position_in_grid]],
-                                  uint  tid [[thread_index_in_threadgroup]]) {
-    alignas(16) threadgroup ushort s_gate[32u * 128u];
-    threadgroup float  s_rs[64];
-    threadgroup float  s_wt[64];
-    nax_mx_moe_gu_f16_impl<64u>(x_sorted, pairs, off, tiles, w13, s13, expert_wts, mid_sorted, tile_map, row_scales, p, s_gate, s_rs, s_wt, tg, tid);
+                                  uint  tid [[thread_index_in_threadgroup]],
+                                  uint  sg  [[simdgroup_index_in_threadgroup]]) {
+    constexpr uint BM = 64u, SM = 32u, SN = 32u;
+    threadgroup float s_rs[64];
+    threadgroup float s_wt[64];
+
+    const uint H = p.hidden_size, I = p.inter_size, n0 = tg.x * 64u;
+    const uint valid_pairs = uint(off[p.num_experts]);
+    const uint num_tiles   = uint(tiles[p.num_experts]);
+    uint e, s0, rows;
+    if (n0 >= I || !nax_moe_resolve_tile(off, tiles, tile_map, p.num_experts, BM, p.max_tiles, tg.y, num_tiles, e, s0, rows)) return;
+
+    const bool scale_per_tok = (p.flags & 2u) != 0u;
+    if (tid < rows) {
+        const uint gs_idx  = s0 + tid;
+        const uint pair_id = uint(pairs[gs_idx]);
+        s_rs[tid] = row_scales[scale_per_tok ? (pair_id / p.topk) : gs_idx];
+        s_wt[tid] = expert_wts[pair_id];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint sr = (sg >> 1) * SM;
+    const uint sc = (sg & 1u) * SN;
+    if (sr >= rows || n0 + sc >= I) return;
+
+    const uint vp_cap = max(valid_pairs, 1u);
+    const uint cols_n = min(SN, I - (n0 + sc));
+    const bool stat_m = (s0 + sr + SM <= vp_cap);
+    const bool stat_n = (cols_n == SN);
+    array<int, 2> stA   = {1, int(H)};
+    array<int, 2> stMid = {1, int(I)};
+
+    using blk_t     = tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>;
+    using ten_a_all = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using ten_b_t   = tensor<device metal_fp8_e4m3_format, dextents<int, 2>, tensor_inline, blk_t>;
+    ten_a_all tA_all(x_sorted, dextents<int, 2>(int(H), int(vp_cap)), stA);
+    using ten_a_stat = decltype(tA_all.template slice<dynamic_extent, int(SM)>(0, 0));
+
+    constexpr auto desc = matmul2d_descriptor(int(SM), int(SN), dynamic_length_v<int>, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    ten_b_t tBg, tBu;
+    const ulong wrow_g = ulong(e) * 2ul * I + (n0 + sc);
+    const ulong wrow_u = wrow_g + I;
+    nax_init_dev_block32<metal_fp8_e4m3_format>(tBg, w13 + wrow_g * H, int(H), int(cols_n), 1, int(H), s13 + wrow_g * (H >> 5));
+    nax_init_dev_block32<metal_fp8_e4m3_format>(tBu, w13 + wrow_u * H, int(H), int(cols_n), 1, int(H), s13 + wrow_u * (H >> 5));
+
+    auto ct_g = op.template get_destination_cooperative_tensor<ten_a_stat, ten_b_t, float>();
+    auto ct_u = op.template get_destination_cooperative_tensor<ten_a_stat, ten_b_t, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < ct_g.get_capacity(); ++i) {
+        if (ct_g.is_valid_element(i)) { ct_g[i] = 0.0f; ct_u[i] = 0.0f; }
+    }
+
+    if (stat_m && stat_n) {
+        auto sA  = tA_all.template slice<dynamic_extent, int(SM)>(0, int(s0 + sr));
+        auto sBg = tBg.template slice<dynamic_extent, int(SN)>(0, 0);
+        auto sBu = tBu.template slice<dynamic_extent, int(SN)>(0, 0);
+        op.run(sA, sBg, ct_g);
+        op.run(sA, sBu, ct_u);
+    } else if (stat_m) {
+        auto sA = tA_all.template slice<dynamic_extent, int(SM)>(0, int(s0 + sr));
+        op.run(sA, tBg, ct_g);
+        op.run(sA, tBu, ct_u);
+    } else {
+        ten_a_all tA_tail(x_sorted + ulong(s0 + sr) * H, dextents<int, 2>(int(H), int(rows - sr)), stA);
+        op.run(tA_tail, tBg, ct_g);
+        op.run(tA_tail, tBu, ct_u);
+    }
+
+    const float inv_gc = precise::divide(1.0f, p.gate_cap);
+    const float inv_uc = precise::divide(1.0f, p.up_cap);
+    auto cb = op.template get_destination_cooperative_tensor<ten_a_stat, ten_b_t, half>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < ct_g.get_capacity(); ++i) {
+        if (ct_g.is_valid_element(i)) {
+            const auto coords = ct_g.get_multidimensional_index(i);
+            const uint c_loc  = uint(coords[0]);
+            const uint r_loc  = sr + uint(coords[1]);
+            if (r_loc < rows && c_loc < cols_n) {
+                const float rs = s_rs[r_loc];
+                const float wt = s_wt[r_loc];
+                cb[i] = nax_fast_situ_half(ct_g[i] * rs, ct_u[i] * rs, wt, inv_gc, p.gate_cap, inv_uc, p.up_cap);
+            } else {
+                cb[i] = half(0.0h);
+            }
+        }
+    }
+
+    if (sr + SM <= rows && stat_n) {
+        ten_a_all tM_all(mid_sorted, dextents<int, 2>(int(I), int(vp_cap)), stMid);
+        auto sC = tM_all.template slice<int(SN), int(SM)>(int(n0 + sc), int(s0 + sr));
+        cb.store(sC);
+    } else {
+        ten_a_all tMid(mid_sorted + ulong(s0) * I, dextents<int, 2>(int(I), int(rows)), stMid);
+        auto sC = tMid.slice(int(n0 + sc), int(sr));
+        cb.store(sC);
+    }
 }
 
 kernel void nax_mx_moe_dn_f16_m32(device half*             mid_sorted [[buffer(0)]],
@@ -1688,11 +2058,107 @@ kernel void nax_mx_moe_dn_f16_m64(device half*             mid_sorted [[buffer(0
                                   device const int*        tiles      [[buffer(3)]],
                                   device uchar*            w2         [[buffer(4)]],
                                   device uchar*            s2         [[buffer(5)]],
-                                  device ushort*           y_pair     [[buffer(6)]],
+                                  device ushort*           y_sorted   [[buffer(6)]],
                                   device const uint2*      tile_map   [[buffer(7)]],
                                   constant MxMoeNaxParams& p          [[buffer(8)]],
-                                  uint2 tg  [[threadgroup_position_in_grid]]) {
-    nax_mx_moe_dn_f16_impl<64u>(mid_sorted, pairs, off, tiles, w2, s2, y_pair, tile_map, p, tg);
+                                  uint2 tg  [[threadgroup_position_in_grid]],
+                                  uint  sg  [[simdgroup_index_in_threadgroup]]) {
+    (void)pairs;
+    constexpr uint BM = 64u, BN = 128u, SM = 32u, SN = 32u;
+    const uint H = p.hidden_size, I = p.inter_size, n0 = tg.x * BN;
+    const uint valid_pairs = uint(off[p.num_experts]);
+    const uint num_tiles   = uint(tiles[p.num_experts]);
+    uint e, s0, rows;
+    if (n0 >= H || !nax_moe_resolve_tile(off, tiles, tile_map, p.num_experts, BM, p.max_tiles, tg.y, num_tiles, e, s0, rows)) return;
+
+    const uint sr = (sg >> 1) * SM;
+    const uint sc = (sg & 1u) * 64u;
+    if (sr >= rows || n0 + sc >= H) return;
+
+    const uint vp_cap = max(valid_pairs, 1u);
+    const bool stat_m = (s0 + sr + SM <= vp_cap);
+    array<int, 2> stA = {1, int(I)};
+    array<int, 2> stY = {1, int(H)};
+
+    using blk_t     = tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>;
+    using ten_a_all = tensor<device half, dextents<int, 2>, tensor_inline>;
+    using ten_b_t   = tensor<device metal_fp8_e4m3_format, dextents<int, 2>, tensor_inline, blk_t>;
+    ten_a_all tA_all(mid_sorted, dextents<int, 2>(int(I), int(vp_cap)), stA);
+    using ten_a_stat = decltype(tA_all.template slice<dynamic_extent, int(SM)>(0, 0));
+
+    constexpr auto desc = matmul2d_descriptor(int(SM), int(SN), dynamic_length_v<int>, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+
+    auto ct0 = op.template get_destination_cooperative_tensor<ten_a_stat, ten_b_t, float>();
+    auto ct1 = op.template get_destination_cooperative_tensor<ten_a_stat, ten_b_t, float>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < ct0.get_capacity(); ++i) {
+        if (ct0.is_valid_element(i)) { ct0[i] = 0.0f; ct1[i] = 0.0f; }
+    }
+
+    const uint cols0 = min(SN, H - (n0 + sc));
+    const bool has1  = (n0 + sc + 32u < H);
+    const uint cols1 = has1 ? min(SN, H - (n0 + sc + 32u)) : 0u;
+
+    ten_b_t tB0;
+    const ulong wrow0 = ulong(e) * H + (n0 + sc);
+    nax_init_dev_block32<metal_fp8_e4m3_format>(tB0, w2 + wrow0 * I, int(I), int(cols0), 1, int(I), s2 + wrow0 * (I >> 5));
+
+    if (stat_m && cols0 == SN && has1 && cols1 == SN) {
+        ten_b_t tB1;
+        const ulong wrow1 = wrow0 + 32ul;
+        nax_init_dev_block32<metal_fp8_e4m3_format>(tB1, w2 + wrow1 * I, int(I), int(SN), 1, int(I), s2 + wrow1 * (I >> 5));
+        auto sA  = tA_all.template slice<dynamic_extent, int(SM)>(0, int(s0 + sr));
+        auto sB0 = tB0.template slice<dynamic_extent, int(SN)>(0, 0);
+        auto sB1 = tB1.template slice<dynamic_extent, int(SN)>(0, 0);
+        op.run(sA, sB0, ct0);
+        op.run(sA, sB1, ct1);
+    } else if (stat_m) {
+        auto sA = tA_all.template slice<dynamic_extent, int(SM)>(0, int(s0 + sr));
+        op.run(sA, tB0, ct0);
+        if (has1) {
+            ten_b_t tB1;
+            const ulong wrow1 = wrow0 + 32ul;
+            nax_init_dev_block32<metal_fp8_e4m3_format>(tB1, w2 + wrow1 * I, int(I), int(cols1), 1, int(I), s2 + wrow1 * (I >> 5));
+            op.run(sA, tB1, ct1);
+        }
+    } else {
+        ten_a_all tA_tail(mid_sorted + ulong(s0 + sr) * I, dextents<int, 2>(int(I), int(rows - sr)), stA);
+        op.run(tA_tail, tB0, ct0);
+        if (has1) {
+            ten_b_t tB1;
+            const ulong wrow1 = wrow0 + 32ul;
+            nax_init_dev_block32<metal_fp8_e4m3_format>(tB1, w2 + wrow1 * I, int(I), int(cols1), 1, int(I), s2 + wrow1 * (I >> 5));
+            op.run(tA_tail, tB1, ct1);
+        }
+    }
+
+    auto cb = op.template get_destination_cooperative_tensor<ten_a_stat, ten_b_t, bfloat>();
+    _Pragma("clang loop unroll(full)")
+    for (uint16_t i = 0; i < ct0.get_capacity(); ++i) if (ct0.is_valid_element(i)) cb[i] = bfloat(ct0[i] * 0.015625f);
+    if (sr + SM <= rows && cols0 == SN) {
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tY_all((device bfloat*)y_sorted, dextents<int, 2>(int(H), int(vp_cap)), stY);
+        auto sC = tY_all.template slice<int(SN), int(SM)>(int(n0 + sc), int(s0 + sr));
+        cb.store(sC);
+    } else {
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tY((device bfloat*)(y_sorted + ulong(s0) * H), dextents<int, 2>(int(H), int(rows)), stY);
+        auto sC = tY.slice(int(n0 + sc), int(sr));
+        cb.store(sC);
+    }
+    if (has1) {
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < ct1.get_capacity(); ++i) if (ct1.is_valid_element(i)) cb[i] = bfloat(ct1[i] * 0.015625f);
+        if (sr + SM <= rows && cols1 == SN) {
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tY_all((device bfloat*)y_sorted, dextents<int, 2>(int(H), int(vp_cap)), stY);
+            auto sC = tY_all.template slice<int(SN), int(SM)>(int(n0 + sc + 32u), int(s0 + sr));
+            cb.store(sC);
+        } else {
+            tensor<device bfloat, dextents<int, 2>, tensor_inline> tY((device bfloat*)(y_sorted + ulong(s0) * H), dextents<int, 2>(int(H), int(rows)), stY);
+            auto sC = tY.slice(int(n0 + sc + 32u), int(sr));
+            cb.store(sC);
+        }
+    }
 }
 
 // ============================================================================

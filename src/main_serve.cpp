@@ -42,7 +42,7 @@ void print_usage(const char* argv0) {
         "  --quant <tier>              Weight tier label: native|p12|fp8-attn|turbo (default: p12)\n"
         "  --max-model-len <N>         Maximum context length in tokens (default: 65536)\n"
         "  --max-batch <N>             Max concurrent sequences / --max-num-seqs (default: 16)\n"
-        "  --prefill-chunk <N>         Prefill chunk size (default: 2048)\n"
+        "  --prefill-chunk <N>         Prefill chunk size (default: 4096)\n"
         "  --busy-chunk <N>            Prefill chunk size while decode active (default: 2048)\n"
         "  --kv-dtype <dtype>          KV cache dtype: bf16|q8|wht-q8|wht-q4 (default: bf16)\n"
         "  --kv-page-tokens <N>        Tokens per paged full-attn KV block (default: 256)\n"
@@ -111,6 +111,7 @@ bool parse_f32(std::string_view sv, float* out) {
 
 int main(int argc, char** argv) {
     dynamo::EngineConfig engine_cfg;
+    engine_cfg.prefill_chunk = 4096u;
     dynamo::server::HttpServerConfig http_cfg;
     dynamo::server::ServerLaunchMeta launch_meta;
     bool dflash_requested = false;

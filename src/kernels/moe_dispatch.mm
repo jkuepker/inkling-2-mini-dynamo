@@ -388,7 +388,7 @@ Status MoeDispatcher::init(MetalDevice& device) {
     if (!st.ok()) return st;
     st = device.alloc_shared(4ULL * 1024ULL * 1024ULL, kDynamoTensorAlign, &moe_aux_buf_);
     if (!st.ok()) return st;
-    st = device.alloc_shared(32ULL * 1024ULL * 1024ULL, kDynamoTensorAlign, &nax_x_buf_);
+    st = device.alloc_shared(64ULL * 1024ULL * 1024ULL, kDynamoTensorAlign, &nax_x_buf_);
     if (!st.ok()) return st;
     st = device.alloc_shared(1ULL * 1024ULL * 1024ULL, kDynamoTensorAlign, &nax_scale_buf_);
     if (!st.ok()) return st;
@@ -1210,8 +1210,10 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                     use_nv_f16 = !is_mx;
                 }
             }
-            const uint32_t grid_x_gu = ceil_div(I, use_mx_f16 ? 64u : 32u);
-            const uint32_t grid_x_dn = ceil_div(H, 64u);
+            const bool nv_bn128      = (!is_mx && allow_fast_nv_nax_ && !use_nv_f16 && use_bm64);
+            const bool mx_bn128_dn   = (use_mx_f16 && use_bm64);
+            const uint32_t grid_x_gu = ceil_div(I, (use_mx_f16 || nv_bn128) ? 64u : 32u);
+            const uint32_t grid_x_dn = ceil_div(H, (nv_bn128 || mx_bn128_dn) ? 128u : 64u);
 
             const bool ring_fit  = (max_tiles <= 508u);
             const uint32_t nslot = ring_fit ? ((aux_ring_idx_++) & 3u) : 0u;

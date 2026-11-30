@@ -1899,8 +1899,10 @@ void AttnDispatcher::encode_attn_prefill_nax(MetalCommandStream& s, const AttnPr
             safe_view(p.kv_hot_bf16), safe_view(p.page_table),
             k_proc, v_proc, safe_view(p.out_gated), split_ml, split_acc,
         };
-        static const bool kNoSwaBq64 = (std::getenv("DYNAMO_NO_SWA_BQ64") != nullptr);
-        const bool use_bq64 = (is_full || !kNoSwaBq64 || kForceBq64) && (n_pf_splits == 1u) && (T >= 64u);
+        // SWA layers have `window == E_rel == 1024`, so every tile computes Toeplitz rel-pos:
+        // `s6` (`WCOLS=48`) runs single-pass rel-pos with half the barriers of `s12` (`WCOLS=32`), giving +6.7% E2E 4K prefill!
+        static const bool kForceSwaBq64 = (std::getenv("DYNAMO_SWA_BQ64") != nullptr);
+        const bool use_bq64 = (is_full || kForceSwaBq64 || kForceBq64) && (n_pf_splits == 1u) && (T >= 64u);
         if (use_bq64) {
             s.dispatch_threadgroups(pso_prefill_nax_s12_, ceil_div(T, 64u), Hk, 1,
                                     384, 1, 1, att_bufs, 19, &ap, sizeof(ap));

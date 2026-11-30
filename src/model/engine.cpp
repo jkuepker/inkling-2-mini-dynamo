@@ -32,9 +32,10 @@ Status Engine::create(const EngineConfig& cfg, std::unique_ptr<Engine>* out) {
         }
         return 0u;
     }();
-    const uint64_t arena_bytes = (env_chunk_rows > 2080u)
-        ? (3072ULL * 1024ULL * 1024ULL)
-        : ((cfg.prefill_chunk >= 2048u) ? (2048ULL * 1024ULL * 1024ULL) : (1536ULL * 1024ULL * 1024ULL));
+    const uint32_t eff_chunk = std::max(env_chunk_rows, cfg.prefill_chunk);
+    const uint64_t arena_bytes = (eff_chunk > 2080u)
+        ? (3584ULL * 1024ULL * 1024ULL)
+        : ((eff_chunk >= 2048u) ? (2048ULL * 1024ULL * 1024ULL) : (1536ULL * 1024ULL * 1024ULL));
     st = MemoryArena::create(*deps.device, arena_bytes, &deps.arena);
     if (!st.ok()) return st;
 
