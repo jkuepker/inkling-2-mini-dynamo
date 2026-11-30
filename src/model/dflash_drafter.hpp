@@ -151,6 +151,8 @@ public:
     }
     bool has_int4_head() const noexcept { return int4_head_w_.view().valid() && int4_head_sc_.view().valid(); }
     bool use_embed_norm() const noexcept { return use_embed_norm_; }
+    uint32_t shortlist_vocab() const noexcept { return shortlist_vocab_; }
+    bool loaded_nvfp4_qat() const noexcept { return loaded_nvfp4_qat_; }
 
     // Set target unembed options (FP8 Screen/PerRow & NVFP4 draft sidecar) once loaded.
     void bind_target_heads(const QuantWeightView& fp8_unembed,
@@ -291,9 +293,20 @@ private:
     MetalBuffer sel_succ_cb_;     // [vocab_padded, rank] BF16
     std::vector<LayerWeights> layers_;
 
-    MetalBuffer int4_head_w_;     // [vocab_real, H/2] INT4 (G64 / G128_H / per-row)
+    MetalBuffer int4_head_w_;     // [int4_head_rows_, H/2] INT4 (G64 / G128_H / per-row)
     MetalBuffer int4_head_sc_;    // scales for int4_head_w_
     uint32_t    int4_head_mode_ = 0u; // 0=off, 1=g64_f32, 2=g128_h, 3=perrow_f32
+    uint32_t    int4_head_rows_ = 0u; // active row count (shortlist_vocab_ or vocab_size_real)
+
+    // Optional vocab shortlist (`df2-vocab-32k.u32`) + gathered FP8 unembed rows
+    uint32_t              shortlist_vocab_  = 0u;
+    bool                  has_shortlist_fp8_= false;
+    bool                  loaded_nvfp4_qat_ = false;
+    std::vector<uint32_t> shortlist_host_;
+    MetalBuffer           shortlist_ids_;     // [shortlist_vocab_] U32 LUT -> global token ID
+    MetalBuffer           shortlist_fp8_w_;   // [shortlist_vocab_, H] FP8 E4M3
+    MetalBuffer           shortlist_fp8_sc_;  // [shortlist_vocab_] F32 (when per-row scaled)
+    QuantWeightView       shortlist_fp8_head_{};
 
     QuantWeightView target_fp8_head_{};
     QuantWeightView target_nvfp4_head_{};
@@ -386,6 +399,7 @@ private:
     MetalPipeline pl_cand_select_probs_;
     MetalPipeline pl_tree_build_;
     MetalPipeline pl_compact_taps_;
+    MetalPipeline pl_remap_shortlist_;
     bool          has_cand_probs_   = false;
     bool          has_tree_build_   = false;
     bool          has_compact_taps_ = false;

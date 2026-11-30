@@ -10079,4 +10079,18 @@ kernel void dflash_compact_taps(
     }
 }
 
+// Remap Top-16 shortlist indices [0, shortlist_vocab) -> global target token IDs in-place.
+kernel void dflash_remap_shortlist_ids(
+    device int*        cand_ids      [[buffer(0)]],
+    device const uint* shortlist_lut [[buffer(1)]],
+    constant uint2&    p             [[buffer(2)]], // x = count (M_prop * top_k), y = shortlist_vocab
+    uint               gid           [[thread_position_in_grid]]) {
+    if (gid >= p.x) return;
+    const int idx = cand_ids[gid];
+    if (idx >= 0 && uint(idx) < p.y) {
+        cand_ids[gid] = int(shortlist_lut[uint(idx)]);
+    }
+}
+
+
 

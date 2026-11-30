@@ -57,6 +57,7 @@ const char* weight_tier_name(uint8_t t) {
         case dynamo::WeightTier::P12: return "p12";
         case dynamo::WeightTier::FP8Attn: return "fp8_attn";
         case dynamo::WeightTier::Turbo: return "turbo";
+        case dynamo::WeightTier::EXL3: return "exl3";
     }
     return "unknown";
 }

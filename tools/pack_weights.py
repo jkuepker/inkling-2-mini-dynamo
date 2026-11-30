@@ -33,6 +33,7 @@ from .dspark_pack import fold_markov_head
 from .dtypes import (
     bf16_u16_to_f32,
     f32_to_bf16_u16,
+    fp8_e4m3_to_f32,
     quantize_fp8_per_row,
     quantize_nvfp4,
     quantize_nvfp4_bf16_u16,
@@ -87,6 +88,7 @@ class WeightTier(IntEnum):
     P12 = 1
     FP8_ATTN = 2
     TURBO = 3
+    EXL3 = 4
 
 
 class DraftWeightTier(IntEnum):
@@ -105,6 +107,8 @@ class QuantKind(IntEnum):
     NVFP4_AWQ_GPTQ = 6
     AFFINE4_G64 = 7
     AFFINE8_G64 = 8
+    EXL3_MCG_K2 = 9
+    EXL3_MCG_K3 = 10
 
 
 class BundleFlags:
@@ -136,6 +140,7 @@ TIER_MAP = {
     "p12": WeightTier.P12,
     "fp8_attn": WeightTier.FP8_ATTN,
     "turbo": WeightTier.TURBO,
+    "exl3": WeightTier.EXL3,
 }
 
 DRAFT_TIER_MAP = {
@@ -451,6 +456,7 @@ _SAFETENSORS_RAW_DTYPE = {
     "F16": np.dtype("<f2"),
     "BF16": np.dtype("<u2"),      # raw uint16 bits -> interpreted via dtypes.bf16_u16_to_f32
     "U16": np.dtype("<u2"),
+    "I16": np.dtype("<i2"),
     "F8_E4M3": np.dtype("u1"),    # raw E4M3fn byte -> interpreted via dtypes.fp8_e4m3_to_f32
     "F8_E5M2": np.dtype("u1"),
     "U8": np.dtype("u1"),
@@ -583,6 +589,284 @@ def pack_checkpoint_to_dynamo(
         spool_path.unlink(missing_ok=True)
 
 
+def _load_block_fp8_or_bf16_f32(f: SafeTensorReader, name: str, keys: set[str]) -> np.ndarray:
+    """Load a dense matrix as F32 from either Block-FP8 (`weight_scale_inv`) or BF16."""
+    sc_name = f"{name}_scale_inv"
+    if sc_name in keys:
+        w_q = f.get_tensor(name)
+        sc = f.get_tensor(sc_name).astype(np.float32)
+        rows, cols = w_q.shape
+        if sc.shape[0] == rows:
+            sc_exp = np.repeat(sc, 128, axis=1)[:, :cols]
+        else:
+            sc_exp = np.repeat(np.repeat(sc, 128, axis=0), 128, axis=1)[:rows, :cols]
+        return fp8_e4m3_to_f32(w_q) * sc_exp
+    return bf16_u16_to_f32(_load_u16_view(f, name))
+
+
+def _pack_exl3_checkpoint_with_plan(
+    *,
+    plan: DynamoWriterPlan,
+    model_dir: Path,
+    output_path: Path,
+    draft_tier: str,
+    unpadded_vocab: int | None,
+) -> Path:
+    """Pack a `grant-ai/Inkling-2-Mini-EXL3` (2.5 bpw EXL3 + Block-FP8) checkpoint into `.dynamo`."""
+    dt = DRAFT_TIER_MAP[draft_tier]
+    cfg = json.loads((model_dir / "config.json").read_text())
+    tc = cfg["text_config"]
+    d = int(tc["hidden_size"])
+    inter = int(tc["intermediate_size"])
+    n_layers = int(tc["num_hidden_layers"])
+    n_exp = int(tc["n_routed_experts"])
+    v_real = min(REAL_VOCAB, int(tc["vocab_size"])) if unpadded_vocab is None else int(unpadded_vocab)
+    local_ids = set(tc["local_layer_ids"])
+    inv_sqrt_d = np.float32(1.0 / math.sqrt(float(d)))
+
+    flags = (
+        BundleFlags.DEINTERLEAVED_W13
+        | BundleFlags.TRANSPOSED_REL_PROJ
+        | BundleFlags.PRE_SCALED_QUERIES
+        | BundleFlags.LAG_MAJOR_SCONV
+        | BundleFlags.SPLIT_SENSITIVE_ATTN
+    )
+
+    dense_st = model_dir / "dense-00001.safetensors"
+    if not dense_st.exists():
+        raise FileNotFoundError(f"Missing EXL3 dense shard: {dense_st}")
+
+    with SafeTensorReader(dense_st) as f:
+        keys = set(f.keys())
+
+        # 1. Embed (`1x128` Block-FP8 -> BF16 `[v_real, d]`, chunked for low peak RAM)
+        if "model.llm.embed.weight_scale_inv" in keys:
+            emb_q = f.get_tensor("model.llm.embed.weight")[:v_real]
+            emb_sc = f.get_tensor("model.llm.embed.weight_scale_inv")[:v_real].astype(np.float32)
+            emb_u16 = np.empty((v_real, d), dtype="<u2")
+            chunk = 32768
+            for r0 in range(0, v_real, chunk):
+                r1 = min(v_real, r0 + chunk)
+                w_f = fp8_e4m3_to_f32(emb_q[r0:r1]) * np.repeat(emb_sc[r0:r1], 128, axis=1)[:, :d]
+                emb_u16[r0:r1] = f32_to_bf16_u16(w_f)
+            del emb_q, emb_sc
+        else:
+            emb_u16 = _load_u16_view(f, "model.llm.embed.weight")[:v_real]
+        plan.add("embed.weight", DTypeId.BF16, QuantKind.NONE, emb_u16.shape, emb_u16)
+        del emb_u16
+
+        for src_k, dst_k in [
+            ("model.llm.embed_norm.weight", "embed_norm.weight"),
+            ("model.llm.norm.weight", "norm.weight"),
+        ]:
+            arr = _load_u16_view(f, src_k)
+            plan.add(dst_k, DTypeId.BF16, QuantKind.NONE, arr.shape, arr)
+
+        # 2. Unembed (`128x128` Block-FP8 -> FP8_PerRow `[v_real, d]`, 461 MB)
+        if "model.llm.unembed.weight_scale_inv" in keys:
+            u_q_in = f.get_tensor("model.llm.unembed.weight")[:v_real]
+            u_sc_in = f.get_tensor("model.llm.unembed.weight_scale_inv").astype(np.float32)
+            q_u = np.empty((v_real, d), dtype=np.uint8)
+            sc_u = np.empty((v_real,), dtype=np.float32)
+            chunk = 16384  # Exact multiple of 128!
+            for r0 in range(0, v_real, chunk):
+                r1 = min(v_real, r0 + chunk)
+                b0, b1 = r0 // 128, (r1 + 127) // 128
+                sc_blk = np.repeat(np.repeat(u_sc_in[b0:b1], 128, axis=0), 128, axis=1)[: (r1 - r0), :d]
+                w_f = fp8_e4m3_to_f32(u_q_in[r0:r1]) * sc_blk
+                qc, scc = quantize_fp8_per_row(w_f)
+                q_u[r0:r1] = qc
+                sc_u[r0:r1] = scc
+            del u_q_in, u_sc_in
+        else:
+            q_u, sc_u = quantize_fp8_per_row(bf16_u16_to_f32(_load_u16_view(f, "model.llm.unembed.weight")[:v_real]))
+        plan.add("unembed.weight", DTypeId.FP8_E4M3, QuantKind.FP8_PER_ROW, q_u.shape, q_u, aux=sc_u)
+        del q_u, sc_u
+        gc.collect()
+
+        # 3. AttnRes & cross-pass queries (pre-scaled by D^-0.5)
+        for idx in range(n_layers - 1):
+            arr = f.get_tensor(f"model.llm.attn_res.attn_queries.{idx}").astype(np.float32) * inv_sqrt_d
+            plan.add(f"attn_res.attn_queries.{idx}", DTypeId.F32, QuantKind.NONE, arr.shape, arr)
+        for idx in range(n_layers):
+            arr = f.get_tensor(f"model.llm.attn_res.mlp_queries.{idx}").astype(np.float32) * inv_sqrt_d
+            plan.add(f"attn_res.mlp_queries.{idx}", DTypeId.F32, QuantKind.NONE, arr.shape, arr)
+        out_q = f.get_tensor("model.llm.attn_res.output_query").astype(np.float32) * inv_sqrt_d
+        plan.add("attn_res.output_query", DTypeId.F32, QuantKind.NONE, out_q.shape, out_q)
+
+        mcq = f.get_tensor("model.llm.middle_cycle_cross_pass_queries").astype(np.float32) * inv_sqrt_d
+        mckv = f.get_tensor("model.llm.middle_cycle_cross_pass_kv_queries").astype(np.float32) * inv_sqrt_d
+
+        # 4. Per-layer dense projections + EXL3 MoE experts
+        exl3_layer_bits: list[dict[str, int]] = []
+        for li in range(n_layers):
+            lp = f"model.llm.layers.{li}"
+            is_local = li in local_ids
+
+            main_parts = [
+                _load_block_fp8_or_bf16_f32(f, f"{lp}.attn.wq_du.weight", keys),
+                _load_block_fp8_or_bf16_f32(f, f"{lp}.attn.gate_attn.weight", keys),
+                _load_block_fp8_or_bf16_f32(f, f"{lp}.attn.wk_dv.weight", keys),
+                _load_block_fp8_or_bf16_f32(f, f"{lp}.attn.wv_dv.weight", keys),
+            ]
+            qm, scm = quantize_fp8_per_row(np.concatenate(main_parts, axis=0))
+            plan.add(f"layers.{li}.attn.in_proj_main.weight", DTypeId.FP8_E4M3, QuantKind.FP8_PER_ROW, qm.shape, qm)
+            plan.add(f"layers.{li}.attn.in_proj_main.scale", DTypeId.F32, QuantKind.NONE, scm.shape, scm)
+
+            for dst_k, src_k in [
+                (f"layers.{li}.attn.wr_du.weight", f"{lp}.attn.wr_du.weight"),
+                (f"layers.{li}.attn.sink_proj.weight", f"{lp}.attn.attn_sink_proj.weight"),
+            ]:
+                qs, ss = quantize_fp8_per_row(_load_block_fp8_or_bf16_f32(f, src_k, keys))
+                plan.add(dst_k, DTypeId.FP8_E4M3, QuantKind.FP8_PER_ROW, qs.shape, qs, aux=ss)
+
+            if not is_local:
+                taps_f = np.concatenate(
+                    [
+                        _load_block_fp8_or_bf16_f32(f, f"{lp}.attn.k_sconv.weight_proj", keys),
+                        _load_block_fp8_or_bf16_f32(f, f"{lp}.attn.v_sconv.weight_proj", keys),
+                    ],
+                    axis=0,
+                )
+                qt, st = quantize_fp8_per_row(taps_f)
+                plan.add(f"layers.{li}.attn.kv_taps.weight", DTypeId.FP8_E4M3, QuantKind.FP8_PER_ROW, qt.shape, qt, aux=st)
+
+            qw, scw = quantize_fp8_per_row(_load_block_fp8_or_bf16_f32(f, f"{lp}.attn.wo_ud.weight", keys))
+            plan.add(f"layers.{li}.attn.wo_ud.weight", DTypeId.FP8_E4M3, QuantKind.FP8_PER_ROW, qw.shape, qw)
+            plan.add(f"layers.{li}.attn.wo_ud.scale", DTypeId.F32, QuantKind.NONE, scw.shape, scw)
+
+            for src_s, dst_s in [("attn.q_l2_clip.scale", "attn.q_l2_clip"), ("attn.rel_l2_clip.scale", "attn.rel_l2_clip")]:
+                arr = _load_u16_view(f, f"{lp}.{src_s}")
+                plan.add(f"layers.{li}.{dst_s}", DTypeId.BF16, QuantKind.NONE, arr.shape, arr)
+
+            rel_t = repack_relproj(_load_u16_view(f, f"{lp}.attn.rel_logits_proj.proj"), align_d_rel=16)
+            plan.add(f"layers.{li}.attn.rel_proj_t", DTypeId.BF16, QuantKind.NONE, rel_t.shape, rel_t, layout_flags=LayoutFlags.TRANSPOSED)
+
+            if is_local:
+                plan.add(f"layers.{li}.attn.norm", DTypeId.BF16, QuantKind.NONE, (d,), _load_u16_view(f, f"{lp}.attn_norm.weight"))
+                for kv_s in ("k_sconv", "v_sconv"):
+                    sc_arr = pack_sconv_lag_major(_load_u16_view(f, f"{lp}.attn.{kv_s}.weight"))
+                    plan.add(f"layers.{li}.attn.{kv_s}", DTypeId.BF16, QuantKind.NONE, sc_arr.shape, sc_arr)
+            else:
+                for qkv in ("q", "k", "v"):
+                    plan.add(f"layers.{li}.attn.{qkv}_norm", DTypeId.BF16, QuantKind.NONE, (d,), _load_u16_view(f, f"{lp}.{qkv}_input_norm.weight"))
+                for kv_s in ("k_sconv", "v_sconv"):
+                    sc_arr = _load_u16_view(f, f"{lp}.attn.{kv_s}.static_w")
+                    plan.add(f"layers.{li}.attn.{kv_s}_static", DTypeId.BF16, QuantKind.NONE, sc_arr.shape, sc_arr)
+
+            for conv_name in ("attn_sconv", "mlp_sconv"):
+                arr = pack_sconv_lag_major(_load_u16_view(f, f"{lp}.{conv_name}.weight"))
+                plan.add(f"layers.{li}.{conv_name}", DTypeId.BF16, QuantKind.NONE, arr.shape, arr)
+            plan.add(f"layers.{li}.mlp_norm", DTypeId.BF16, QuantKind.NONE, (d,), _load_u16_view(f, f"{lp}.mlp_norm.weight"))
+
+            if int(tc["loop_config"]["core_start"]) <= li < int(tc["loop_config"]["core_end"]):
+                j = li - int(tc["loop_config"]["core_start"])
+                q4 = np.ascontiguousarray(np.stack([mcq[2 * j], mckv[2 * j], mckv[2 * j + 1], mcq[2 * j + 1]], axis=0))
+                plan.add(f"layers.{li}.loop_msg_queries", DTypeId.F32, QuantKind.NONE, q4.shape, q4)
+                for sname in ("attn", "k", "v", "mlp"):
+                    for leaf, cname in (("down_weight", "down"), ("gain_weight", "gain"), ("forget_weight", "forget")):
+                        pc = pack_p12(_load_u16_view(f, f"{lp}.controllers.{sname}.{leaf}"))
+                        plan.add(
+                            f"layers.{li}.ctrl.{sname}.{cname}",
+                            DTypeId.P12_CODES,
+                            QuantKind.P12_LOSSLESS,
+                            pc.codes.shape,
+                            pc.codes,
+                            layout_flags=LayoutFlags.P12_PLANE_AB,
+                            aux=pc.aux,
+                        )
+
+            rw = _load_u16_view(f, f"{lp}.mlp.gate.weight")
+            rb = f.get_tensor(f"{lp}.mlp.gate.bias").astype(np.float32)
+            plan.add(f"layers.{li}.mlp.router.weight", DTypeId.BF16, QuantKind.NONE, rw.shape, rw)
+            plan.add(f"layers.{li}.mlp.router.bias", DTypeId.F32, QuantKind.NONE, rb.shape, rb)
+
+            # Stream EXL3 MoE shard for layer `li`:
+            exl3_st = model_dir / f"exl3-layer-{li:02d}.safetensors"
+            if not exl3_st.exists():
+                raise FileNotFoundError(f"Missing EXL3 expert shard: {exl3_st}")
+            kt_gu, nt_gu = d // 16, inter // 16       # 144, 72
+            nb_gu = inter // 128                       # 9
+            kt_dn, nt_dn = inter // 16, d // 16       # 72, 144
+            nb_dn = d // 128                           # 18
+            with SafeTensorReader(exl3_st) as ef:
+                t_g0 = ef.get_tensor(f"{lp}.mlp.experts.0.gate_proj.trellis")
+                t_u0 = ef.get_tensor(f"{lp}.mlp.experts.0.up_proj.trellis")
+                t_d0 = ef.get_tensor(f"{lp}.mlp.experts.0.down_proj.trellis")
+                k_gu = t_g0.shape[2] // 16
+                k_dn = t_d0.shape[2] // 16
+                assert t_u0.shape[2] // 16 == k_gu and k_gu in (2, 3), f"L{li}: unsupported gate/up bits"
+                assert k_dn in (2, 3), f"L{li}: unsupported down bits {k_dn}"
+                exl3_layer_bits.append({"layer": li, "k_gu": k_gu, "k_dn": k_dn})
+
+                # Sequential TG-streaming layout:
+                #   w13: [E, nb_gu(9), 2(gate/up), kt_gu(144), 8, 16*k_gu] int16
+                #   w2:  [E, nb_dn(18), kt_dn(72), 8, 16*k_dn] int16
+                w13_packed = np.empty((n_exp, nb_gu, 2, kt_gu, 8, 16 * k_gu), dtype="<i2")
+                svh_13 = np.empty((n_exp, 2, inter), dtype="<f2")
+                w2_packed = np.empty((n_exp, nb_dn, kt_dn, 8, 16 * k_dn), dtype="<i2")
+                svh_2 = np.empty((n_exp, d), dtype="<f2")
+                suh_2 = np.empty((n_exp, inter), dtype="<f2")
+
+                suh_g0 = ef.get_tensor(f"{lp}.mlp.experts.0.gate_proj.suh").astype("<f2")
+                suh_u0 = ef.get_tensor(f"{lp}.mlp.experts.0.up_proj.suh").astype("<f2")
+                suh_13 = np.ascontiguousarray(np.stack([suh_g0, suh_u0], axis=0))
+
+                for e in range(n_exp):
+                    ep = f"{lp}.mlp.experts.{e}"
+                    tg = ef.get_tensor(f"{ep}.gate_proj.trellis")
+                    tu = ef.get_tensor(f"{ep}.up_proj.trellis")
+                    td = ef.get_tensor(f"{ep}.down_proj.trellis")
+                    if e > 0:
+                        assert np.array_equal(ef.get_tensor(f"{ep}.gate_proj.suh"), suh_g0), f"L{li} E{e} gate suh mismatch"
+                        assert np.array_equal(ef.get_tensor(f"{ep}.up_proj.suh"), suh_u0), f"L{li} E{e} up suh mismatch"
+                    w13_packed[e, :, 0] = tg.reshape(kt_gu, nb_gu, 8, 16 * k_gu).transpose(1, 0, 2, 3)
+                    w13_packed[e, :, 1] = tu.reshape(kt_gu, nb_gu, 8, 16 * k_gu).transpose(1, 0, 2, 3)
+                    svh_13[e, 0] = ef.get_tensor(f"{ep}.gate_proj.svh").astype("<f2")
+                    svh_13[e, 1] = ef.get_tensor(f"{ep}.up_proj.svh").astype("<f2")
+
+                    w2_packed[e] = td.reshape(kt_dn, nb_dn, 8, 16 * k_dn).transpose(1, 0, 2, 3)
+                    svh_2[e] = ef.get_tensor(f"{ep}.down_proj.svh").astype("<f2")
+                    suh_2[e] = ef.get_tensor(f"{ep}.down_proj.suh").astype("<f2")
+
+                qk_gu = QuantKind.EXL3_MCG_K2 if k_gu == 2 else QuantKind.EXL3_MCG_K3
+                qk_dn = QuantKind.EXL3_MCG_K2 if k_dn == 2 else QuantKind.EXL3_MCG_K3
+                plan.add(
+                    f"layers.{li}.mlp.w13.weight",
+                    DTypeId.U8,
+                    qk_gu,
+                    (n_exp, 2 * inter, d),
+                    w13_packed,
+                    layout_flags=LayoutFlags.DEINTERLEAVED_GU,
+                    group_size=k_gu,
+                )
+                plan.add(f"layers.{li}.mlp.w13.scale", DTypeId.F16, QuantKind.NONE, svh_13.shape, svh_13)
+                plan.add(f"layers.{li}.mlp.w13.amax", DTypeId.F16, QuantKind.NONE, suh_13.shape, suh_13)
+
+                plan.add(
+                    f"layers.{li}.mlp.w2.weight",
+                    DTypeId.U8,
+                    qk_dn,
+                    (n_exp, d, inter),
+                    w2_packed,
+                    group_size=k_dn,
+                )
+                plan.add(f"layers.{li}.mlp.w2.scale", DTypeId.F16, QuantKind.NONE, svh_2.shape, svh_2)
+                plan.add(f"layers.{li}.mlp.w2.amax", DTypeId.F16, QuantKind.NONE, suh_2.shape, suh_2)
+                del w13_packed, svh_13, suh_13, w2_packed, svh_2, suh_2
+
+    write_dynamo_bundle(
+        output_path,
+        cfg=cfg,
+        weight_tier=WeightTier.EXL3,
+        draft_tier=dt,
+        flags=flags,
+        plan=plan,
+        metadata_json={"source": str(model_dir), "tier": "exl3", "exl3_layers": exl3_layer_bits},
+    )
+    return output_path
+
+
 def _pack_checkpoint_with_plan(
     *,
     plan: DynamoWriterPlan,
@@ -600,6 +884,14 @@ def _pack_checkpoint_with_plan(
     gptq_compensate: bool | None = None,
 ) -> Path:
     wt = TIER_MAP[tier]
+    if wt == WeightTier.EXL3:
+        return _pack_exl3_checkpoint_with_plan(
+            plan=plan,
+            model_dir=model_dir,
+            output_path=output_path,
+            draft_tier=draft_tier,
+            unpadded_vocab=unpadded_vocab,
+        )
     dt = DRAFT_TIER_MAP[draft_tier]
     cfg = json.loads((model_dir / "config.json").read_text())
     tc = cfg["text_config"]

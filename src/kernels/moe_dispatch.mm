@@ -94,6 +94,42 @@ struct MxMoeNaxParams {
     uint32_t pad[3];
 };
 
+struct Exl3HadInParams {
+    uint32_t num_rows;
+    uint32_t hidden_size;
+    uint32_t pad[2];
+};
+static_assert(sizeof(Exl3HadInParams) == 16);
+
+struct Exl3SimtParams {
+    uint32_t num_rows;
+    uint32_t num_experts;
+    uint32_t topk;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+    uint32_t pos0;
+    uint32_t ring_rows;
+    uint32_t num_blocks;
+    uint32_t flags;
+    float    outer_denom;
+    float    gate_cap;
+    float    up_cap;
+    uint32_t tree_parent[4];
+};
+static_assert(sizeof(Exl3SimtParams) == 64);
+
+struct Exl3NaxParams {
+    uint32_t num_rows;
+    uint32_t num_experts;
+    uint32_t topk;
+    uint32_t hidden_size;
+    uint32_t inter_size;
+    uint32_t max_tiles;
+    float    gate_cap;
+    float    up_cap;
+};
+static_assert(sizeof(Exl3NaxParams) == 32);
+
 struct DenseGemvParams {
     uint32_t num_rows;
     uint32_t out_rows;
@@ -164,6 +200,10 @@ inline bool is_nvfp4(QuantKind q) noexcept {
     return q == QuantKind::NVFP4_G16 || q == QuantKind::NVFP4_AWQ_GPTQ;
 }
 
+inline bool is_exl3(QuantKind q) noexcept {
+    return q == QuantKind::EXL3_MCG_K2 || q == QuantKind::EXL3_MCG_K3;
+}
+
 } // namespace
 
 Status MoeDispatcher::init(MetalDevice& device) {
@@ -216,6 +256,24 @@ Status MoeDispatcher::init(MetalDevice& device) {
     TRY_PIPE("mx_moe_nax_gu_f16_m64",         p_mx_nax_gu_f16_64_);
     TRY_PIPE("mx_moe_nax_dn_f16_m32",         p_mx_nax_dn_f16_32_);
     TRY_PIPE("mx_moe_nax_dn_f16_m64",         p_mx_nax_dn_f16_64_);
+
+    TRY_PIPE("exl3_had128_in_dual",           p_exl3_had128_in_dual_);
+    TRY_PIPE("exl3_moe_w13_r1_k2",            p_exl3_w13_r1_k2_);
+    TRY_PIPE("exl3_moe_w13_r1_k3",            p_exl3_w13_r1_k3_);
+    TRY_PIPE("exl3_moe_w2_r1_k2",             p_exl3_w2_r1_k2_);
+    TRY_PIPE("exl3_moe_w2_r1_k3",             p_exl3_w2_r1_k3_);
+    TRY_PIPE("exl3_moe_w13_union_k2_r4",      p_exl3_w13_union_k2_r4_);
+    TRY_PIPE("exl3_moe_w13_union_k2_r8",      p_exl3_w13_union_k2_r8_);
+    TRY_PIPE("exl3_moe_w13_union_k3_r4",      p_exl3_w13_union_k3_r4_);
+    TRY_PIPE("exl3_moe_w13_union_k3_r8",      p_exl3_w13_union_k3_r8_);
+    TRY_PIPE("exl3_moe_w2_union_k2_r4",       p_exl3_w2_union_k2_r4_);
+    TRY_PIPE("exl3_moe_w2_union_k2_r8",       p_exl3_w2_union_k2_r8_);
+    TRY_PIPE("exl3_moe_w2_union_k3_r4",       p_exl3_w2_union_k3_r4_);
+    TRY_PIPE("exl3_moe_w2_union_k3_r8",       p_exl3_w2_union_k3_r8_);
+    TRY_PIPE("exl3_moe_nax_gu_k2",            p_exl3_nax_gu_k2_);
+    TRY_PIPE("exl3_moe_nax_gu_k3",            p_exl3_nax_gu_k3_);
+    TRY_PIPE("exl3_moe_nax_dn_k2",            p_exl3_nax_dn_k2_);
+    TRY_PIPE("exl3_moe_nax_dn_k3",            p_exl3_nax_dn_k3_);
 
     TRY_PIPE("dense_gemv_bf16_bf16_m1",       p_dense_bf16_bf16_m1_);
     TRY_PIPE("dense_gemv_bf16_bf16_m8",       p_dense_bf16_bf16_m8_);
@@ -726,7 +784,7 @@ void MoeDispatcher::encode_in_proj(MetalCommandStream& s, const InProjDispatch& 
         // Casts RMSNorm `x_q` ONCE and shares `(xq_h, sq_v)` across `w_main`, `w_r`, AND `w_sink` concurrently!
         const bool same_k = (xk.gpu_addr == p.x_q.gpu_addr);
         const bool same_v = (xv.gpu_addr == p.x_q.gpu_addr) || (xv.gpu_addr == xk.gpu_addr);
-        if ((allow_dense_half_fp8_ || (allow_turbo_half_fp8_ && (is_turbo_model_ || allow_fp8_pass0_half_) && same_k && same_v)) &&
+        if ((allow_dense_half_fp8_ || (allow_turbo_half_fp8_ && (is_turbo_model_ || is_exl3_model_ || allow_fp8_pass0_half_) && same_k && same_v)) &&
             !is_nv && p.num_rows >= 64u && (in_cols & 7u) == 0u) {
             const uint32_t n_uniq = 1u + (same_k ? 0u : 1u) + (same_v ? 0u : 1u);
             const uint64_t one_x  = uint64_t(p.num_rows) * in_cols * 2ULL;
@@ -933,6 +991,187 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
     const uint64_t ypair_bytes = uint64_t(p.num_rows) * K * H * sizeof(uint16_t);
     const bool has_ypair_space = (p.scratch_mid.size >= mid_bytes + ypair_bytes);
     const BufferView mid_view  = p.scratch_mid.slice(0, std::min(p.scratch_mid.size, mid_bytes));
+
+    // EXL3 2.5 bpw single-codebook `mcg` MoE path (independent w13 / w2 bitwidths for L06 K2/K3!)
+    if (is_exl3(p.w13.quant_kind)) {
+        is_exl3_model_ = true;
+        const bool w13_k3 = (p.w13.quant_kind == QuantKind::EXL3_MCG_K3);
+        const bool w2_k3  = (p.w2.quant_kind  == QuantKind::EXL3_MCG_K3);
+
+        // A. Grouped Prefill NAX (`T >= 17`, `!exact_rows`, `has_ypair_space`):
+        if (!p.exact_rows && p.num_rows >= 17u && has_ypair_space && is_aligned16(mid_view)) {
+            const uint32_t P = p.num_rows * K;
+            const uint64_t pairs_bytes = ((uint64_t(P) * sizeof(int32_t)) + 15ULL) & ~15ULL;
+            const uint64_t meta_bytes  = uint64_t(E + 1u) * sizeof(int32_t) * 2ULL;
+            const uint64_t need_grp    = 2ULL * pairs_bytes + meta_bytes;
+            const BufferView grp_pool  = (p.scratch_union.size >= need_grp)
+                                       ? p.scratch_union
+                                       : moe_aux_buf_.view(655360ULL, 1441792ULL);
+            BufferView ypair_v = p.scratch_mid.slice(mid_bytes, ypair_bytes);
+            BufferView x_rot_v{};
+            if (grp_pool.size >= need_grp && is_aligned16(ypair_v) &&
+                alloc_nax_scratch(s, 2ULL * uint64_t(p.num_rows) * H * sizeof(uint16_t), 0ULL, &x_rot_v, nullptr)) {
+                BufferView pairs_v = grp_pool.slice(0, uint64_t(P) * sizeof(int32_t));
+                BufferView inv_v   = grp_pool.slice(pairs_bytes, uint64_t(P) * sizeof(int32_t));
+                BufferView off_v   = grp_pool.slice(2ULL * pairs_bytes, uint64_t(E + 1u) * sizeof(int32_t));
+                BufferView tiles_v = grp_pool.slice(2ULL * pairs_bytes + uint64_t(E + 1u) * sizeof(int32_t),
+                                                    uint64_t(E + 1u) * sizeof(int32_t));
+
+                const uint32_t tile_m    = 32u;
+                const uint32_t max_tiles = std::min(P, ceil_div(P, tile_m) + E);
+                const bool ring_fit      = (max_tiles <= 508u);
+                const uint32_t nslot     = ring_fit ? ((aux_ring_idx_++) & 3u) : 0u;
+                const uint64_t tbase     = 49152ULL + uint64_t(nslot) * 4096ULL;
+                const uint32_t tcap      = ring_fit ? 508u : 2044u;
+                BufferView nax_ind       = moe_aux_buf_.view(tbase, 32ULL);
+                BufferView tile_map      = moe_aux_buf_.view(tbase + 32ULL, uint64_t(tcap) * 8ULL);
+
+                MoeGroupParams gp{p.num_rows, E, K, tile_m, I / 128u, H / 128u, tcap, 0u};
+                BufferView gbufs[7] = {p.expert_ids, pairs_v, off_v, tiles_v, tile_map, nax_ind, inv_v};
+                s.dispatch_threadgroups(p_moe_group_pairs_, 1u, 1u, 1u, 256u, 1u, 1u, gbufs, 7u, &gp, sizeof(gp));
+
+                Exl3HadInParams hp{p.num_rows, H, {0u, 0u}};
+                BufferView hbufs[3] = {p.mlp_in, p.w13.amax, x_rot_v};
+                s.dispatch_threadgroups(p_exl3_had128_in_dual_, H / 128u, p.num_rows, 2u,
+                                        32u, 1u, 1u, hbufs, 3u, &hp, sizeof(hp));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                Exl3NaxParams np{p.num_rows, E, K, H, I, tcap, kMlpGateSoftcap, kMlpUpSoftcap};
+                BufferView gu_bufs[10] = {
+                    x_rot_v, pairs_v, off_v, tiles_v,
+                    p.w13.data, p.w13.scales, p.w2.amax,
+                    p.expert_wts, mid_view, tile_map
+                };
+                s.dispatch_threadgroups_indirect(w13_k3 ? p_exl3_nax_gu_k3_ : p_exl3_nax_gu_k2_,
+                                                 nax_ind.gpu_addr, 256u, 1u, 1u,
+                                                 gu_bufs, 10u, &np, sizeof(np));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                BufferView dn_bufs[7] = {
+                    mid_view, off_v, tiles_v,
+                    p.w2.data, p.w2.scales, ypair_v, tile_map
+                };
+                s.dispatch_threadgroups_indirect(w2_k3 ? p_exl3_nax_dn_k3_ : p_exl3_nax_dn_k2_,
+                                                 nax_ind.gpu_addr + 16ULL, 256u, 1u, 1u,
+                                                 dn_bufs, 7u, &np, sizeof(np));
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                const bool vec8 = ((H & 7u) == 0u) && is_aligned16(ypair_v) && is_aligned16(p.out_moe);
+                MoeNaxParams cp{};
+                cp.num_rows    = p.num_rows;
+                cp.num_experts = E;
+                cp.topk        = K;
+                cp.hidden_size = H;
+                cp.flags       = vec8 ? 4u : 0u;
+                BufferView cb_bufs[4] = {ypair_v, p.expert_ids, p.out_moe, inv_v};
+                const uint32_t cb_elems = vec8 ? (p.num_rows * (H >> 3)) : (p.num_rows * H);
+                s.dispatch_threadgroups(p_moe_combine_prefill_, ceil_div(cb_elems, 256u), 1u, 1u,
+                                        256u, 1u, 1u, cb_bufs, 4u, &cp, sizeof(cp));
+                return;
+            }
+        }
+
+        // B. 1-Row Plain Decode (`R == 1`, 16 SGs = 512 threads + fused last-TG combine):
+        if (p.num_rows == 1u) {
+            BufferView x_rot_v{};
+            if (!alloc_nax_scratch(s, 2ULL * H * sizeof(uint16_t), 0ULL, &x_rot_v, nullptr)) return;
+            Exl3HadInParams hp{1u, H, {0u, 0u}};
+            BufferView hbufs[3] = {p.mlp_in, p.w13.amax, x_rot_v};
+            s.dispatch_threadgroups(p_exl3_had128_in_dual_, H / 128u, 1u, 2u,
+                                    32u, 1u, 1u, hbufs, 3u, &hp, sizeof(hp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            Exl3SimtParams ep{};
+            ep.num_rows    = 1u;
+            ep.num_experts = E;
+            ep.topk        = K;
+            ep.hidden_size = H;
+            ep.inter_size  = I;
+            ep.gate_cap    = kMlpGateSoftcap;
+            ep.up_cap      = kMlpUpSoftcap;
+            BufferView gu_bufs[7] = {
+                x_rot_v, p.expert_ids, p.expert_wts,
+                p.w13.data, p.w13.scales, p.w2.amax, mid_view
+            };
+            s.dispatch_threadgroups(w13_k3 ? p_exl3_w13_r1_k3_ : p_exl3_w13_r1_k2_,
+                                    K, I / 128u, 1u, 512u, 1u, 1u, gu_bufs, 7u, &ep, sizeof(ep));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const uint32_t r1_slot = (aux_ring_idx_++) & 7u;
+            BufferView yp_r1  = moe_aux_buf_.view(65536ULL + uint64_t(r1_slot) * 40960ULL,
+                                                  uint64_t(K) * H * sizeof(uint16_t));
+            BufferView ctr_r1 = moe_aux_buf_.view(32768ULL + uint64_t(r1_slot) * 1024ULL, 1024ULL);
+            BufferView dn_bufs[12] = {
+                mid_view, p.expert_ids, p.w2.data, p.w2.scales,
+                yp_r1, ctr_r1, p.out_moe, dummy, dummy, dummy, dummy, dummy
+            };
+            s.dispatch_threadgroups(w2_k3 ? p_exl3_w2_r1_k3_ : p_exl3_w2_r1_k2_,
+                                    K, H / 128u, 1u, 256u, 1u, 1u, dn_bufs, 12u, &ep, sizeof(ep));
+            return;
+        }
+
+        // C. Multi-Row Rows-Exact Union Decode/Verify/Batch (`R = 2..16`, MAX_W=4 zero-spill + fused combine):
+        for (uint32_t r0 = 0u; r0 < p.num_rows; r0 += 16u) {
+            const uint32_t r_chunk  = std::min(16u, p.num_rows - r0);
+            const uint32_t u_slot   = (aux_ring_idx_++) & 7u;
+            const uint64_t ring_off = uint64_t(u_slot) * 4096ULL;
+            const BufferView u_pool = moe_aux_buf_.view(ring_off, 4096ULL);
+            BufferView union_tbl    = u_pool.slice(0, 3088ULL);
+            BufferView ind_args     = u_pool.slice(3104ULL, 32ULL);
+            BufferView ctr_u        = moe_aux_buf_.view(40960ULL + uint64_t(u_slot) * 1024ULL, 1024ULL);
+
+            BufferView x_sub   = p.mlp_in.slice(uint64_t(r0) * H * sizeof(uint16_t), uint64_t(r_chunk) * H * sizeof(uint16_t));
+            BufferView ids_sub = p.expert_ids.slice(uint64_t(r0) * K * sizeof(int32_t), uint64_t(r_chunk) * K * sizeof(int32_t));
+            BufferView wts_sub = p.expert_wts.slice(uint64_t(r0) * K * sizeof(float), uint64_t(r_chunk) * K * sizeof(float));
+            BufferView mid_sub = p.scratch_mid.slice(uint64_t(r0) * K * I * sizeof(uint16_t), uint64_t(r_chunk) * K * I * sizeof(uint16_t));
+            BufferView out_sub = p.out_moe.slice(uint64_t(r0) * H * sizeof(uint16_t), uint64_t(r_chunk) * H * sizeof(uint16_t));
+
+            BufferView x_rot_v{};
+            if (!alloc_nax_scratch(s, 2ULL * uint64_t(r_chunk) * H * sizeof(uint16_t), 0ULL, &x_rot_v, nullptr)) return;
+
+            Exl3HadInParams hp{r_chunk, H, {0u, 0u}};
+            BufferView hbufs[3] = {x_sub, p.w13.amax, x_rot_v};
+            s.dispatch_threadgroups(p_exl3_had128_in_dual_, H / 128u, r_chunk, 2u,
+                                    32u, 1u, 1u, hbufs, 3u, &hp, sizeof(hp));
+
+            MoeBuildUnionParams bp{r_chunk, E, K, I / 128u, H / 128u, {0u, 0u, 0u}};
+            BufferView ubufs[3] = {ids_sub, union_tbl, ind_args};
+            s.dispatch_threadgroups(p_moe_build_union_, 1u, 1u, 1u, 128u, 1u, 1u, ubufs, 3u, &bp, sizeof(bp));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const MetalPipeline& w13_p = w13_k3 ? p_exl3_w13_union_k3_r4_ : p_exl3_w13_union_k2_r4_;
+            const MetalPipeline& w2_p  = w2_k3  ? p_exl3_w2_union_k3_r4_  : p_exl3_w2_union_k2_r4_;
+
+            Exl3SimtParams ep{};
+            ep.num_rows    = r_chunk;
+            ep.num_experts = E;
+            ep.topk        = K;
+            ep.hidden_size = H;
+            ep.inter_size  = I;
+            ep.gate_cap    = kMlpGateSoftcap;
+            ep.up_cap      = kMlpUpSoftcap;
+            BufferView gu_bufs[7] = {x_rot_v, wts_sub, union_tbl, p.w13.data, p.w13.scales, p.w2.amax, mid_sub};
+            s.dispatch_threadgroups_indirect(w13_p, ind_args.gpu_addr, 512u, 1u, 1u, gu_bufs, 7u, &ep, sizeof(ep));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            BufferView yp_sub{};
+            const uint64_t yp_chunk_bytes = uint64_t(r_chunk) * K * H * sizeof(uint16_t);
+            if (has_ypair_space) {
+                yp_sub = p.scratch_mid.slice(mid_bytes + uint64_t(r0) * K * H * sizeof(uint16_t), yp_chunk_bytes);
+            } else if (!alloc_nax_scratch(s, yp_chunk_bytes, 0ULL, &yp_sub, nullptr)) {
+                return;
+            }
+            BufferView dn_bufs[13] = {
+                mid_sub, union_tbl, p.w2.data, p.w2.scales,
+                yp_sub, ctr_u, ids_sub, out_sub, dummy, dummy, dummy, dummy, dummy
+            };
+            s.dispatch_threadgroups_indirect(w2_p, ind_args.gpu_addr + 16ULL, 256u, 1u, 1u, dn_bufs, 13u, &ep, sizeof(ep));
+            if (r0 + 16u < p.num_rows) {
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+        }
+        return;
+    }
 
     // A. Large-batch / Prefill (`T >= 32`, `!exact_rows`, `has_ypair_space`): Zero-`As` & Zero-`Cs` Direct-DMA NAX `matmul2d`!
     if (!p.exact_rows && p.num_rows >= 32u && has_ypair_space && is_aligned16(mid_view)) {
@@ -1465,6 +1704,100 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
     const bool has_ypair_space = (R > 1u) && (p.scratch_mid.size >= mid_bytes + ypair_bytes);
     const BufferView mid_view  = p.scratch_mid.slice(0, std::min(p.scratch_mid.size, mid_bytes));
 
+    const bool has_tree_conv = tree_active_ && (R == tree_R_) && (R >= 2u);
+    const uint32_t tail_flags = (p.fuse_tail ? 1u : 0u) |
+                                (p.is_block_first ? 2u : 0u) |
+                                ((p.fuse_tail && has_tree_conv) ? 32u : 0u);
+
+    // EXL3 2.5 bpw single-codebook `mcg` fused-tail decode/verify path (16 SGs + fused last-TG TAIL=1!)
+    if (is_exl3(p.w13.quant_kind)) {
+        is_exl3_model_ = true;
+        const bool w13_k3 = (p.w13.quant_kind == QuantKind::EXL3_MCG_K3);
+        const bool w2_k3  = (p.w2.quant_kind  == QuantKind::EXL3_MCG_K3);
+
+        BufferView x_rot_v{};
+        if (!alloc_nax_scratch(s, 2ULL * uint64_t(R) * H * sizeof(uint16_t), 0ULL, &x_rot_v, nullptr)) return;
+
+        Exl3HadInParams hp{R, H, {0u, 0u}};
+        BufferView hbufs[3] = {p.mlp_in, p.w13.amax, x_rot_v};
+        s.dispatch_threadgroups(p_exl3_had128_in_dual_, H / 128u, R, 2u,
+                                32u, 1u, 1u, hbufs, 3u, &hp, sizeof(hp));
+
+        Exl3SimtParams ep{};
+        ep.num_rows    = R;
+        ep.num_experts = E;
+        ep.topk        = K;
+        ep.hidden_size = H;
+        ep.inter_size  = I;
+        ep.pos0        = p.pos0;
+        ep.ring_rows   = ring_rows;
+        ep.num_blocks  = p.num_blocks;
+        ep.flags       = tail_flags;
+        ep.gate_cap    = kMlpGateSoftcap;
+        ep.up_cap      = kMlpUpSoftcap;
+        if (has_tree_conv) {
+            for (uint32_t i = 0; i < 4u; ++i) ep.tree_parent[i] = tree_parent_pk_[i];
+        }
+
+        if (R == 1u) {
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+            BufferView gu_bufs[7] = {
+                x_rot_v, p.expert_ids, p.expert_wts,
+                p.w13.data, p.w13.scales, p.w2.amax, mid_view
+            };
+            s.dispatch_threadgroups(w13_k3 ? p_exl3_w13_r1_k3_ : p_exl3_w13_r1_k2_,
+                                    K, I / 128u, 1u, 512u, 1u, 1u, gu_bufs, 7u, &ep, sizeof(ep));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+            const uint32_t r1_slot = (aux_ring_idx_++) & 7u;
+            BufferView yp_r1  = moe_aux_buf_.view(65536ULL + uint64_t(r1_slot) * 40960ULL,
+                                                  uint64_t(K) * H * sizeof(uint16_t));
+            BufferView ctr_r1 = moe_aux_buf_.view(32768ULL + uint64_t(r1_slot) * 1024ULL, 1024ULL);
+            BufferView dn_bufs[12] = {
+                mid_view, p.expert_ids, p.w2.data, p.w2.scales,
+                yp_r1, ctr_r1, or_dummy(p.partial, dummy),
+                or_dummy(p.mlp_sconv_w, dummy), or_dummy(p.mlp_conv_ring, dummy),
+                or_dummy(p.attn_out, dummy), or_dummy(p.blocks, dummy), or_dummy(p.partial, dummy)
+            };
+            s.dispatch_threadgroups(w2_k3 ? p_exl3_w2_r1_k3_ : p_exl3_w2_r1_k2_,
+                                    K, H / 128u, 1u, 256u, 1u, 1u, dn_bufs, 12u, &ep, sizeof(ep));
+            return;
+        }
+
+        const uint32_t u_slot   = (aux_ring_idx_++) & 7u;
+        const uint64_t ring_off = uint64_t(u_slot) * 4096ULL;
+        BufferView u_pool       = moe_aux_buf_.view(ring_off, 4096ULL);
+        BufferView exl_union    = u_pool.slice(0, 3088ULL);
+        BufferView exl_ind      = u_pool.slice(3104ULL, 32ULL);
+        BufferView ctr_u        = moe_aux_buf_.view(40960ULL + uint64_t(u_slot) * 1024ULL, 1024ULL);
+        MoeBuildUnionParams bp{R, E, K, I / 128u, H / 128u, {0u, 0u, 0u}};
+        BufferView ubufs[3] = {p.expert_ids, exl_union, exl_ind};
+        s.dispatch_threadgroups(p_moe_build_union_, 1u, 1u, 1u, 128u, 1u, 1u, ubufs, 3u, &bp, sizeof(bp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        const MetalPipeline& w13_p = w13_k3 ? p_exl3_w13_union_k3_r4_ : p_exl3_w13_union_k2_r4_;
+        const MetalPipeline& w2_p  = w2_k3  ? p_exl3_w2_union_k3_r4_  : p_exl3_w2_union_k2_r4_;
+
+        BufferView gu_bufs[7] = {x_rot_v, p.expert_wts, exl_union, p.w13.data, p.w13.scales, p.w2.amax, mid_view};
+        s.dispatch_threadgroups_indirect(w13_p, exl_ind.gpu_addr, 512u, 1u, 1u, gu_bufs, 7u, &ep, sizeof(ep));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+        BufferView yp_view{};
+        if (has_ypair_space) {
+            yp_view = p.scratch_mid.slice(mid_bytes, ypair_bytes);
+        } else if (!alloc_nax_scratch(s, ypair_bytes, 0ULL, &yp_view, nullptr)) {
+            return;
+        }
+        BufferView dn_bufs[13] = {
+            mid_view, exl_union, p.w2.data, p.w2.scales,
+            yp_view, ctr_u, p.expert_ids, or_dummy(p.partial, dummy),
+            or_dummy(p.mlp_sconv_w, dummy), or_dummy(p.mlp_conv_ring, dummy),
+            or_dummy(p.attn_out, dummy), or_dummy(p.blocks, dummy), or_dummy(p.partial, dummy)
+        };
+        s.dispatch_threadgroups_indirect(w2_p, exl_ind.gpu_addr + 16ULL, 256u, 1u, 1u, dn_bufs, 13u, &ep, sizeof(ep));
+        return;
+    }
+
     BufferView union_tbl = p.union_table;
     uint64_t   ind_addr  = p.indirect_grid_gpu_addr;
 
@@ -1491,11 +1824,6 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
         union_tbl = split_tbl;
         ind_addr  = split_ind.gpu_addr;
     }
-
-    const bool has_tree_conv = tree_active_ && (R == tree_R_) && (R >= 2u);
-    const uint32_t tail_flags = (p.fuse_tail ? 1u : 0u) |
-                                (p.is_block_first ? 2u : 0u) |
-                                ((p.fuse_tail && has_tree_conv) ? 32u : 0u);
 
     if (!is_mx) {
         MoeSimtParams sp{};

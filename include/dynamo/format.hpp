@@ -56,6 +56,8 @@ enum class QuantKind : uint16_t {
     NVFP4_AWQ_GPTQ   = 6,  // Calibrated NVFP4 (same decode math as NVFP4_G16, per-row or per-tensor amax)
     Affine4_G64      = 7,  // Compat: MLX/oQ4e 4-bit affine g64 (if imported)
     Affine8_G64      = 8,  // Compat: MLX/oQ4e 8-bit affine g64 (if imported)
+    EXL3_MCG_K2      = 9,  // EXL3 2-bpw single-codebook mcg trellis (16x16 tiles, 64 B/tile, H128 suh/svh)
+    EXL3_MCG_K3      = 10, // EXL3 3-bpw single-codebook mcg trellis (16x16 tiles, 96 B/tile, H128 suh/svh)
 };
 
 // Layout flags in DynamoTensorDesc::layout_flags

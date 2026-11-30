@@ -356,7 +356,7 @@ Status ModelConfig::from_header(const DynamoHeader& hdr,
     if (!validate_dynamo_header(hdr)) {
         return Status::Err(ErrorCode::FormatError, "Invalid DynamoHeader magic/version/alignment");
     }
-    if (hdr.weight_tier > static_cast<uint8_t>(WeightTier::Turbo)) {
+    if (hdr.weight_tier > static_cast<uint8_t>(WeightTier::EXL3)) {
         return Status::Err(ErrorCode::FormatError, "Unknown WeightTier in DynamoHeader");
     }
     if (hdr.draft_tier > static_cast<uint8_t>(DraftWeightTier::NVFP4_Sidecar)) {
@@ -501,6 +501,7 @@ const char* weight_tier_name(WeightTier tier) noexcept {
         case WeightTier::P12:     return "p12";
         case WeightTier::FP8Attn: return "fp8_attn";
         case WeightTier::Turbo:   return "turbo";
+        case WeightTier::EXL3:    return "exl3";
     }
     return "unknown";
 }

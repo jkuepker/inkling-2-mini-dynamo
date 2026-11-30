@@ -190,6 +190,7 @@ enum class WeightTier : uint8_t {
     P12     = 1,  // Default lossless turbo: P12 (12.016 bpw) on in_proj/wo/unembed/ctrl + FP8 HeadScreen
     FP8Attn = 2,  // Tier 2a: Per-row FP8 on main attn/unembed, P12 ctrl, BF16/P12 sensitive (wr/sink/router)
     Turbo   = 3,  // Tier 2b: AWQ+GPTQ NVFP4 main attn (+ opt NVFP4 L20-23) + Per-row FP8 sensitive/head/ctrl
+    EXL3    = 4,  // EXL3 2.5 bpw mcg trellis MoE experts + Per-row FP8 dense/unembed
 };
 
 enum class DraftWeightTier : uint8_t {

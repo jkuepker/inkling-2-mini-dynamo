@@ -107,6 +107,17 @@ private:
     MetalPipeline p_mx_nax_gu_f16_32_, p_mx_nax_gu_f16_64_;
     MetalPipeline p_mx_nax_dn_f16_32_, p_mx_nax_dn_f16_64_;
 
+    // EXL3 2.5 bpw single-codebook `mcg` MoE pipelines (`exl3_moe.metal`)
+    MetalPipeline p_exl3_had128_in_dual_;
+    MetalPipeline p_exl3_w13_r1_k2_,       p_exl3_w13_r1_k3_;
+    MetalPipeline p_exl3_w2_r1_k2_,        p_exl3_w2_r1_k3_;
+    MetalPipeline p_exl3_w13_union_k2_r4_, p_exl3_w13_union_k2_r8_;
+    MetalPipeline p_exl3_w13_union_k3_r4_, p_exl3_w13_union_k3_r8_;
+    MetalPipeline p_exl3_w2_union_k2_r4_,  p_exl3_w2_union_k2_r8_;
+    MetalPipeline p_exl3_w2_union_k3_r4_,  p_exl3_w2_union_k3_r8_;
+    MetalPipeline p_exl3_nax_gu_k2_,       p_exl3_nax_gu_k3_;
+    MetalPipeline p_exl3_nax_dn_k2_,       p_exl3_nax_dn_k3_;
+
     // Dense GEMV pipelines (`dense_proj.metal`)
     MetalPipeline p_dense_bf16_bf16_m1_, p_dense_bf16_bf16_m8_;
     MetalPipeline p_dense_bf16_f32_m1_,  p_dense_bf16_f32_m8_;
@@ -180,6 +191,7 @@ private:
     MetalPipeline p_hs_gather_argmax_fp8_;
     MetalPipeline p_hs_gather_argmax_nvfp4_;
     bool is_turbo_model_       = false;
+    bool is_exl3_model_        = false;
     bool allow_dense_half_fp8_ = false;
     bool allow_fp8_pass0_half_ = false;
     bool allow_turbo_half_fp8_ = true;

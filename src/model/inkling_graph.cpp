@@ -1666,8 +1666,11 @@ Status InklingGraph::run_prefill_step(SequenceKVState& slot,
     const uint32_t chunk = std::min(cap, total_len - pos);
     const bool is_last_chunk = (pos + chunk == total_len);
     const uint32_t D = weights_.config().dims.hidden_size;
-    const bool use_dspark = export_dspark_taps && has_drafter() &&
-                            (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+    const bool base_dspark = export_dspark_taps && has_drafter() &&
+                             (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
+    // DFlash2 uses a 2048-token sliding window ring buffer: skip early prompt chunks completely outside it.
+    const uint32_t df_win_start = (use_dflash_ && total_len > 2048u) ? (total_len - 2048u) : 0u;
+    const bool use_dspark = base_dspark && (!use_dflash_ || (pos + chunk > df_win_start));
 
     Status st = kv_mgr_.ensure_capacity(slot, is_last_chunk ? total_len : (pos + chunk));
     if (!st.ok()) return st;
@@ -1684,7 +1687,10 @@ Status InklingGraph::run_prefill_step(SequenceKVState& slot,
     if (!st.ok()) return st;
 
     if (use_dspark) {
-        encode_commit_dspark_taps(slot, pos, chunk);
+        const uint32_t ing_pos = (use_dflash_ && pos < df_win_start) ? df_win_start : pos;
+        const uint32_t ing_off = ing_pos - pos;
+        const uint32_t ing_len = (pos + chunk) - ing_pos;
+        encode_commit_dspark_taps(slot, ing_pos, ing_len, ing_off);
     }
 
     bool used_head_screen = false;
@@ -1759,7 +1765,10 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
         is_last[b] = (positions[b] + chunk_lens[b] == total_lens[b]);
         if (export_dspark_flags && export_dspark_flags[b] && has_drafter() &&
             (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade)) {
-            any_export_dspark = true;
+            const uint32_t win_start = (use_dflash_ && total_lens[b] > 2048u) ? (total_lens[b] - 2048u) : 0u;
+            if (!use_dflash_ || (positions[b] + chunk_lens[b] > win_start)) {
+                any_export_dspark = true;
+            }
         }
         Status st = kv_mgr_.ensure_capacity(*slots[b], is_last[b] ? total_lens[b] : (positions[b] + chunk_lens[b]));
         if (!st.ok()) return st;
@@ -2185,7 +2194,13 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
     for (uint32_t b = 0u; b < num_streams; ++b) {
         if (export_dspark_flags && export_dspark_flags[b] && has_drafter() &&
             (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade)) {
-            encode_commit_dspark_taps(*slots[b], positions[b], chunk_lens[b], row_offsets[b]);
+            const uint32_t win_start = (use_dflash_ && total_lens[b] > 2048u) ? (total_lens[b] - 2048u) : 0u;
+            if (!use_dflash_ || (positions[b] + chunk_lens[b] > win_start)) {
+                const uint32_t ing_pos = (use_dflash_ && positions[b] < win_start) ? win_start : positions[b];
+                const uint32_t ing_off = ing_pos - positions[b];
+                const uint32_t ing_len = (positions[b] + chunk_lens[b]) - ing_pos;
+                encode_commit_dspark_taps(*slots[b], ing_pos, ing_len, row_offsets[b] + ing_off);
+            }
         }
     }
 
