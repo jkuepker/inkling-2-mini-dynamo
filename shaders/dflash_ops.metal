@@ -843,6 +843,73 @@ kernel void dflash_linear_nax_int8(
     dflash_linear_nax_impl<int8_t, 144u>(x, w, scales, residual, out_raw, p, tg_smem, tg_id, tid, sg_id);
 }
 
+// Direct-DMA BM=64 BN=128 Metal 4 NAX `bfloat x int8_t -> float` for large-M DFlash2 prefill ingest (`M >= 32`).
+kernel void dflash_linear_nax_int8_m64(
+    device const bfloat*        x        [[buffer(0)]],
+    device const int8_t*        w        [[buffer(1)]],
+    device const float*         scales   [[buffer(2)]],
+    device const bfloat*        residual [[buffer(3)]],
+    device void*                out_raw  [[buffer(4)]],
+    constant DFlashLinearParams& p       [[buffer(5)]],
+    uint2                       tg_id    [[threadgroup_position_in_grid]]) {
+
+    constexpr int BM = 64, BN = 128, NSG = 4;
+    const int m0 = int(tg_id.y) * BM;
+    const int n0 = int(tg_id.x) * BN;
+    if (m0 >= int(p.M) || n0 >= int(p.N)) return;
+
+    const int M = int(p.M), N = int(p.N), K = int(p.K);
+    const int w_row_tot = int(p.row_offset_w) + N;
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(const_cast<device bfloat*>(x), dextents<int, 2>(K, M));
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tW(const_cast<device int8_t*>(w), dextents<int, 2>(K, w_row_tot));
+    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    auto sA = tA.slice(0, m0);
+    auto sW = tW.slice(0, int(p.row_offset_w) + n0);
+    auto ct = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sW), float>();
+    op.run(sA, sW, ct);
+
+    if (p.out_f32 != 0u) {
+        tensor<device float, dextents<int, 2>, tensor_inline> tC(reinterpret_cast<device float*>(out_raw), dextents<int, 2>(N, M));
+        auto sC = tC.slice(n0, m0);
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+            if (ct.is_valid_element(i)) {
+                const auto coords = ct.get_multidimensional_index(i);
+                const int gn = n0 + int(coords[0]);
+                const int gm = m0 + int(coords[1]);
+                if (gm < M && gn < N) {
+                    float v = ct[i];
+                    if (p.has_scales != 0u) v *= scales[p.row_offset_w + uint(gn)];
+                    if (p.add_residual != 0u) v += float(residual[ulong(gm) * uint(N) + uint(gn)]);
+                    ct[i] = v;
+                }
+            }
+        }
+        ct.store(sC);
+    } else {
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tC(reinterpret_cast<device bfloat*>(out_raw), dextents<int, 2>(N, M));
+        auto sC = tC.slice(n0, m0);
+        auto cb = op.template get_destination_cooperative_tensor<decltype(sA), decltype(sW), bfloat>();
+        _Pragma("clang loop unroll(full)")
+        for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+            if (ct.is_valid_element(i)) {
+                const auto coords = ct.get_multidimensional_index(i);
+                const int gn = n0 + int(coords[0]);
+                const int gm = m0 + int(coords[1]);
+                if (gm < M && gn < N) {
+                    float v = ct[i];
+                    if (p.has_scales != 0u) v *= scales[p.row_offset_w + uint(gn)];
+                    if (p.add_residual != 0u) v += float(residual[ulong(gm) * uint(N) + uint(gn)]);
+                    cb[i] = bfloat(v);
+                }
+            }
+        }
+        cb.store(sC);
+    }
+}
+
 kernel void dflash_linear_nax_bf16(
     device const bfloat*        x        [[buffer(0)]],
     device const bfloat*        w        [[buffer(1)]],

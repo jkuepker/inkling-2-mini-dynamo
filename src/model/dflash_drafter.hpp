@@ -348,6 +348,7 @@ private:
     MetalPipeline pl_lin_int4_bn64_;
     MetalPipeline pl_lin_int4_;
     MetalPipeline pl_lin_int8_;
+    MetalPipeline pl_lin_int8_m64_;
     MetalPipeline pl_lin_bf16_;
     MetalPipeline pl_lin_nvfp4_;
     MetalPipeline pl_swiglu_int4_g64_;
@@ -429,6 +430,8 @@ private:
     MetalBuffer   ingest_kv_w_;        // [5 * 2 * kv_dim, H] packed K/V projections across 5 layers
     MetalBuffer   ingest_kv_sc_;       // scales for ingest_kv_w_
     bool          has_packed_ingest_kv_ = false;
+    bool          ingest_kv_is_int8_    = false;
+    bool          has_int8_m64_         = false;
     MetalBuffer   scratch_ss_ws_;      // [16 * 72] F32 partial sum-sq for fused O/Down norm
     MetalBuffer   scratch_fused_ctr_;  // [256] U32 atomic counters for fused attn/proj/top16
 

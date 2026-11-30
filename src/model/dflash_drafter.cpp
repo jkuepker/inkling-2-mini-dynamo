@@ -880,6 +880,7 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     if (!(st = load_pl("dflash_dyn_conv_bf16",     &pl_dyn_conv_)).ok()) return st;
     if (!(st = load_pl("dflash_dyn_conv_res_norm_bf16", &pl_dyn_conv_res_norm_)).ok()) return st;
     if (!(st = load_pl("dflash_linear_nax_int8",   &pl_lin_int8_)).ok()) return st;
+    has_int8_m64_ = device.get_pipeline("dflash_linear_nax_int8_m64", &pl_lin_int8_m64_).ok();
     if (!(st = load_pl("dflash_linear_nax_bf16",   &pl_lin_bf16_)).ok()) return st;
     if (!(st = load_pl("dflash_swiglu_nax_int8",   &pl_swiglu_int8_)).ok()) return st;
     if (!(st = load_pl("dflash_swiglu_nax_bf16",   &pl_swiglu_bf16_)).ok()) return st;
@@ -1479,7 +1480,45 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
                     }
                 }
                 has_packed_ingest_kv_ = true;
+                ingest_kv_is_int8_    = false;
             }
+        }
+    } else if (cfg_.num_layers == 5u && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16) {
+        // Pack layer 0..4 K/V projections as INT8 (23.6 MB total) so prefill ingest (`chunk >= 16`)
+        // executes in ONE BM=64 BN=128 hardware `bfloat x int8_t` NAX dispatch instead of 5 BM=16
+        // software-decoded NVFP4 dispatches, while decode commit (`chunk < 16`) stays native NVFP4_G16.
+        const uint32_t kv2   = 2u * kv_dim;
+        const uint32_t N_all = cfg_.num_layers * kv2;
+        if (alloc(static_cast<uint64_t>(N_all) * H, &ingest_kv_w_).ok() &&
+            alloc(static_cast<uint64_t>(N_all) * sizeof(float), &ingest_kv_sc_).ok()) {
+            std::vector<uint16_t> tmp_bf16(static_cast<size_t>(kv_dim) * H);
+            const size_t w_row_b  = H / 2u;
+            const size_t sc_row_b = H / 16u;
+            for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
+                const LayerWeights& lw = layers_[l];
+                const auto* w_base  = static_cast<const uint8_t*>(lw.qkv_w.host_ptr);
+                const auto* sc_base = static_cast<const uint8_t*>(lw.qkv_sc.host_ptr);
+                // K rows: [q_dim .. q_dim + kv_dim)
+                dequant_modelopt_nvfp4_to_bf16(
+                    w_base  + static_cast<size_t>(q_dim) * w_row_b,
+                    sc_base + static_cast<size_t>(q_dim) * sc_row_b,
+                    lw.qkv_sc2[1], kv_dim, H, tmp_bf16.data());
+                quantize_bf16_rows_to_int8(
+                    tmp_bf16.data(), kv_dim, H,
+                    static_cast<int8_t*>(ingest_kv_w_.host_ptr) + static_cast<size_t>(l * kv2) * H,
+                    static_cast<float*>(ingest_kv_sc_.host_ptr) + static_cast<size_t>(l * kv2));
+                // V rows: [q_dim + kv_dim .. q_dim + 2*kv_dim)
+                dequant_modelopt_nvfp4_to_bf16(
+                    w_base  + static_cast<size_t>(q_dim + kv_dim) * w_row_b,
+                    sc_base + static_cast<size_t>(q_dim + kv_dim) * sc_row_b,
+                    lw.qkv_sc2[2], kv_dim, H, tmp_bf16.data());
+                quantize_bf16_rows_to_int8(
+                    tmp_bf16.data(), kv_dim, H,
+                    static_cast<int8_t*>(ingest_kv_w_.host_ptr) + static_cast<size_t>(l * kv2 + kv_dim) * H,
+                    static_cast<float*>(ingest_kv_sc_.host_ptr) + static_cast<size_t>(l * kv2 + kv_dim));
+            }
+            has_packed_ingest_kv_ = true;
+            ingest_kv_is_int8_    = true;
         }
     }
 
@@ -1767,6 +1806,11 @@ void DFlash2Drafter::encode_linear(MetalCommandStream& s,
         residual.valid() ? residual : out,
         out,
     };
+    if (use_i8 && has_int8_m64_ && M >= 32u) {
+        s.dispatch_threadgroups(pl_lin_int8_m64_, ceil_div(N, 128u), ceil_div(M, 64u), 1,
+                                128, 1, 1, bufs, 5, &lp, sizeof(lp));
+        return;
+    }
     const MetalPipeline& pl = use_i4_g64 ? pl_lin_int4_g64_
                                          : (use_i4_pr ? pl_lin_int4_ : (use_i8 ? pl_lin_int8_ : pl_lin_bf16_));
     s.dispatch_threadgroups(pl, ceil_div(N, 32u), ceil_div(M, 16u), 1,
@@ -1836,10 +1880,12 @@ void DFlash2Drafter::encode_ingest(MetalCommandStream& s, const DFlashIngestDisp
         s.stage_barrier(StageBarrier::DispatchToDispatch);
 
         if (has_batch_kernels_ && cfg_.num_layers == 5u) {
-            if (has_packed_ingest_kv_) {
+            const bool use_packed_kv = has_packed_ingest_kv_ && (!ingest_kv_is_int8_ || chunk >= 16u);
+            if (use_packed_kv) {
+                const DFlashWeightPrec kv_prec = ingest_kv_is_int8_ ? DFlashWeightPrec::INT8 : qkvo_prec_;
                 encode_linear(s, scratch_h_ctx_.view(), ingest_kv_w_, ingest_kv_sc_, BufferView{},
                               scratch_kv_ingest_.view(), chunk, cfg_.num_layers * 2u * kv_dim, H,
-                              qkvo_prec_, false, false, 0u, cfg_.num_layers * 2u * kv_dim);
+                              kv_prec, false, false, 0u, cfg_.num_layers * 2u * kv_dim);
             } else {
                 const uint64_t layer_kv_bytes = static_cast<uint64_t>(chunk) * (2u * kv_dim) * 2ULL;
                 for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
@@ -1853,7 +1899,7 @@ void DFlash2Drafter::encode_ingest(MetalCommandStream& s, const DFlashIngestDisp
             }
             s.stage_barrier(StageBarrier::DispatchToDispatch);
 
-            const uint32_t nl_flags = has_packed_ingest_kv_ ? (cfg_.num_layers | 0x80000000u) : cfg_.num_layers;
+            const uint32_t nl_flags = use_packed_kv ? (cfg_.num_layers | 0x80000000u) : cfg_.num_layers;
             DFlashWriteKvAll5Params wp{chunk, p.pos0 + off, cfg_.num_kv_heads, cfg_.head_dim,
                                        kKvRingCap, nl_flags, cfg_.rms_norm_eps, cfg_.rope_theta};
             const BufferView wbufs[7] = {
