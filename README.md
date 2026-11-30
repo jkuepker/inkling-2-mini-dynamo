@@ -24,12 +24,14 @@ All five engines were benchmarked back-to-back on the **same Apple M5 Max (18-Co
 | `MTPLX v2.13.3` *(Opt Speed · DSpark)* | `17.2 GB` | `107.4 tok/s` *(`96%` · `0.43 s`)* | `78.8 / 81.1 / 88.0 / 74.9` *(`145.6`)* | `1,559 / 2,072 / 2,213` *(`2,329`)* | `66.3 / 68.3 tok/s` |
 | `mlx-serve v26.11.4` *(oQ4e · DSpark)* | `16.9 GB` | `105.0 tok/s` *(`96%` · `0.45 s`)* | `98.1 / 81.2 / 60.8 / 48.4` *(`172.4`)* | `2,548 / 3,084 / 1,774` *(`4,265`)* | `82.5 / 121.4 tok/s` |
 | `oMLX v0.8.4` *(oQ4e · DSpark)* | `16.9 GB` | `107.2 tok/s` *(`96%` · `0.37 s`)* | `97.4 / 77.8 / 91.3 / 77.0` *(`142.9`)* | `2,063 / 2,389 / 2,470` *(`3,068`)* | `77.5 / 131.9 tok/s` |
-| **Dynamo `p12`** *(100% Lossless · DFlash2)* | `19.4 GB` | **`137.5 tok/s`** *(`96%` · **`0.25 s`**)* | `97.1 / 101.9 / 97.4 / 87.0` *(`159.9`)* | `2,366 / 2,283 / 2,125` *(`3,071`)* | `115.3 / 171.9 tok/s` |
-| **Dynamo `turbo-v4`** *(G3 KL `0.0073` · DFlash2)* | `17.7 GB` | **`144.0 tok/s`** *(`96%` · **`0.25 s`**)* | **`117.3 / 109.6 / 100.0 / 89.0`** *(**`194.3`**)* | `2,248 / 2,250 / 2,136` *(`2,781`)* | **`118.2 / 175.5 tok/s`** |
+| **Dynamo `exl3`** *(2.49 bpw · QAT DFlash2 32K)* | **`9.69 GB`** | `109.2 tok/s` *(`96%` · `0.29 s`)* | `99.4 / 96.6 / 91.0 / 81.5` *(`177.2`)* | `2,290 / 2,146 / 1,929` *(`3,107`)* | `96.8 / 139.8 tok/s` |
+| **Dynamo `p12`** *(100% Lossless · DFlash2)* | `19.4 GB` | `137.5 tok/s` *(`96%` · **`0.25 s`**)* | `97.1 / 101.9 / 97.4 / 87.0` *(`159.9`)* | `2,366 / 2,283 / 2,125` *(`3,071`)* | `115.3 / 171.9 tok/s` |
+| **Dynamo `turbo-v4`** *(G3 · stock DFlash2)* | `17.7 GB` | **`144.0 tok/s`** *(`96%` · **`0.25 s`**)* | `117.3 / 109.6 / 100.0 / 89.0` *(`194.3`)* | `2,248 / 2,250 / 2,136` *(`2,781`)* | `118.2 / 175.5 tok/s` |
+| **Dynamo `turbo-v4`** *(G3 · QAT DFlash2 32K)* | `17.7 GB` | `96%` *(4.07 tok/step)* | **`129.0 / 107.2 / 104.9 / 103.5`** *(**`201.3`**)* | **`2,337 / 2,687 / 2,453`** *(`3,068`)* | **`124.2 / 184.1 tok/s`** |
 
-- **Real-Prompt Decode (`GSM8K-25`, all `96.0%`):** Dynamo `turbo-v4` hits **`144.0 tok/s`** (**`+34%`** faster than the fastest MLX engine and **`3.4×`** faster than `llama.cpp`) with **`0.25 s`** TTFT (**32–44% lower latency**). Even **100% bit-exact lossless** Dynamo `p12` (`137.5 tok/s`) outperforms every 4-bit quantized MLX engine by **`+28%`**.
-- **Long-Context & Concurrent Batching:** At `16K` BF16 context, Dynamo sustains **`89.0 tok/s`** (`+16%` vs `oMLX`, **`1.84×`** vs `mlx-serve`). Under `c=16` concurrent load, Dynamo reaches **`175.5 tok/s`** (**`+33%`** vs `oMLX`, **`+45%`** vs `mlx-serve`, **`2.57×`** vs `MTPLX`, **`5.0×`** vs `llama.cpp`).
-- **Prefill & Warm SSD Cache:** On cold HTTP prefill, `mlx-serve` peaks at `3,084 tok/s` at 4K (dropping to `1,774` at 16K) and `oMLX` reaches `2,470` at 16K, while Dynamo sustains `2,125–2,366` cold HTTP (`3,071` marginal, `3,028` native bench) with async writeback feeding its **`12.8 GB/s` 16K NVMe SSD prefix cache** (`157–186 ms` warm TTFT from 0% RAM).
+- **Real-Prompt Decode (`GSM8K-25`, all `96.0%`):** Dynamo `turbo-v4` hits **`144.0 tok/s`** (**`+34%`** faster than the fastest MLX engine and **`3.4×`** faster than `llama.cpp`) with **`0.25 s`** TTFT (**32–44% lower latency**). Even **100% bit-exact lossless** Dynamo `p12` (`137.5 tok/s`) outperforms every 4-bit quantized MLX engine by **`+28%`**, and the **`9.69 GB` EXL3 `2.49 bpw`** build (`109.2 tok/s`, `96.0%` GSM8K / `84.0%` IFEval / `87.5%` MMLU-80) beats every ~17 GB MLX engine at nearly half the memory footprint.
+- **NVFP4 QAT `DFlash2` + `32K` Shortlist + SWA Prefill Skip:** Pairing `turbo-v4` with the ModelOpt NVFP4 QAT `DFlash2` checkpoint + `df2-vocab-32k.u32` shortlist (auto-loaded in `INT8` + lossless `75.5 MB` 32K FP8 head) and skipping DFlash2 tap ingest outside its 2048-token sliding window lifts sweep decode to **`129.0 tok/s`** at 128 (**`+10.0%`**, peak **`201.3 tok/s`**) and **`103.5 tok/s`** at 16K (**`+16.3%`**, **`+34%`** vs `oMLX`, **`2.14×`** vs `mlx-serve`), cold HTTP prefill to **`2,687 tok/s`** at 4K (**`+19.4%`**) and **`2,453 tok/s`** at 16K (**`+14.8%`**), and `c=16` concurrent throughput to **`184.1 tok/s`** (**`+40%`** vs `oMLX`, **`+52%`** vs `mlx-serve`, **`2.70×`** vs `MTPLX`, **`5.3×`** vs `llama.cpp`).
+- **Warm NVMe SSD Prefix Cache:** Async writeback feeds Dynamo's **`12.8 GB/s` 16K NVMe SSD prefix cache** (`157–186 ms` warm TTFT from 0% RAM).
 
 ### Dynamo Weight Tiers, Speculative Modes & Quality Verification
 
@@ -40,7 +42,8 @@ All tiers maintain **60/60 bitwise exact parity** across plain, DSpark, DFlash2 
 | **`p12`** *(100% bit-exact lossless)* | `19.4 GB` | `73.8 tok/s` | **`146.0`** / `109.9 tok/s` | `96.0%` / `88–92%` / `92.5%` | `2,934` / `245 tok/s` | `32K` BF16: `80.7`<br>`64K` WHT: **`54.0`** |
 | **`fp8attn`** *(G2 KL21 `0.0040`)* | `19.1 GB` | `82.5 tok/s` | **`167.3 tok/s`** *(`252` burst)* | G2 `0/360` misses | `2,955` / `261 tok/s` | `32K` BF16: **`100.9`** |
 | **`turbo-v4`** *(G3 KL21 `0.0073`)* | `17.7 GB` | `86.4 tok/s` | `151.7` / **`119.3 tok/s`** | `96.0%` / G3 `0/364` & `0/1206` misses | **`3,028`** / `261 tok/s` *(`269` dec)* | `32K` BF16: `81.4`<br>`64K` WHT: `41.7` |
-| **`turbo-v5`** *(24/24 MoE NVFP4)* | **`16.2 GB`** | **`86.4 tok/s`** *(`10.33 ms`)* | `144.3–150` / `102.7 tok/s` | **`96.0%`** / **`92.0%`** / `88.8%` *(within 2·SE)* | `2,643` / **`266.1 tok/s`** | `16K` SSD reload: `157–186 ms` |
+| **`turbo-v5`** *(24/24 MoE NVFP4)* | `16.2 GB` | `86.4 tok/s` *(`10.33 ms`)* | `144.3–150` / `102.7 tok/s` | **`96.0%`** / **`92.0%`** / `88.8%` *(within 2·SE)* | `2,643` / **`266.1 tok/s`** | `16K` SSD reload: `157–186 ms` |
+| **`exl3`** *(2.49 bpw EXL3 MoE + Block-FP8 dense)* | **`9.69 GB`** | **`87.7 tok/s`** *(plain)* | `109.2 tok/s` *(GSM8K · QAT DF2)* | **`96.0%`** / `84.0%` / `87.5%` | `2,476` *(4K plain)* / `152.8` *(HTTP `c=16`)* | `16K` BF16: `81.5` |
 
 ### Hardware Roofline Utilization (Apple M5 Max)
 
@@ -56,14 +59,15 @@ All tiers maintain **60/60 bitwise exact parity** across plain, DSpark, DFlash2 
 ## Key Architecture Highlights
 
 1. **Bespoke `inkling2_loop` 48-Visit Runtime:** Full support for the 24-layer looped MoE architecture (6 prelude + 12 core × 3 passes + 6 coda = 48 visits), AttnRes depth mixes, rank-64 cross-pass gated controllers, rank-16 on-the-fly relative positional bias, per-query attention sinks, static & dynamic `K=4` causal short convolutions, SiTU expert gating, and final `30·tanh(x/30)` logit softcapping.
-2. **Macro-Fused Metal 4.0 Shaders (`shaders/`):** 13 offline-compiled `-std=metal4.0` shaders using `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, sharded `<= 24` `MTLResidencySet` wiring, and `mpp::tensor_ops::matmul2d` NAX — including single-pass `R=1..16` expert-union MoE (`U_real(R)`) and fused `AttnRes + LoopBlend + Norm + Router` dispatches.
-3. **5 Calibrated Weight Tiers (Zero-Overhead `.dynamo` v1 mmap Format):**
+2. **Macro-Fused Metal 4.0 Shaders (`shaders/`):** 14 offline-compiled `-std=metal4.0` shaders using `MTL4ComputeCommandEncoder`, `MTL4ArgumentTable`, sharded `<= 24` `MTLResidencySet` wiring, and `mpp::tensor_ops::matmul2d` NAX — including single-pass `R=1..16` expert-union MoE (`U_real(R)`), fused `AttnRes + LoopBlend + Norm + Router` dispatches, and native `mcg` `K=2/3` EXL3 trellis + Block-128 Hadamard MoE kernels (`exl3_moe.metal`).
+3. **6 Calibrated Weight Tiers (Zero-Overhead `.dynamo` v1 mmap Format):**
    - `p12`: **100% bitwise lossless** 12-bit BF16 packing (`12.016 bpw`) + exact FP8 Cauchy-Schwarz `HeadScreen`.
    - `fp8attn`: Per-row FP8 attention projections passing strict G2 Oracle KL21 (`0.0040 / 0.0048`).
    - `turbo-v2` / `turbo-v3` / `turbo-v4`: AWQ + 3–4 pass Pooled-Hessian Block-16 GPTQ NVFP4 on attention + coda experts (`turbo-v4`: `17.74 GB`, G3 KL21 `0.0073 / 0.0162` with **`0` confident misses**).
    - `turbo-v5`: All **24/24 MoE layers NVFP4** (`16.16 GB`), passing `GSM8K 96%`, `IFEval 92%`, and `MMLU 88.8%`.
+   - `exl3`: Native **`2.49 bpw` EXL3** (`grant-ai/Inkling-2-Mini-EXL3`, **`9.69 GB`** packed) combining `K=2/3` `mcg` trellis MoE experts + Block-FP8 dense projections (`96.0%` GSM8K / `84.0%` IFEval / `87.5%` MMLU-80).
 4. **Triple Speculative Decoding Stack (`off`, `suffix`, `dspark`, `cascade`, `dflash`, `dflash-tree`):**
-   - Native single-command-buffer Metal 4 **`DFlash2`** block-diffusion drafter (`INT4_G32+G64`, **`1.76–1.80 ms` / 50 dispatches**, sub-3s server boot via `tools/pack_dflash.py`).
+   - Native single-command-buffer Metal 4 **`DFlash2`** block-diffusion drafter supporting both `incoai/Inkling-2-Mini-DFlash2` (`INT4_G32+G64`, sub-3s boot via `tools/pack_dflash.py`) and **ModelOpt NVFP4 QAT `DFlash2` + `df2-vocab-32k.u32` vocab shortlist** (auto-selecting lossless `INT8` body + `75.5 MB` 32K FP8 head at `1.65 ms/draft`, plus 2048-token sliding-window prefill ingest skip).
    - Native Metal 4 **`DSpark`** MTP7 drafter with folded Full-Vocab Q8 Markov head (`1.50 ms`).
    - **Mathematically exact zero-bias Mode B (`T>0`)** rejection sampling (`norm(max(0, p-q))` & Plackett-Luce tree verification, analytic bias `1.11e-16`), plus bit-exact 48-visit tree attention, 4-stream tree `K=4` short convs, and **`7.5 µs`** single-dispatch GPU KV/conv compaction.
 5. **Two-Tier RAM + NVMe SSD Radix Prefix Cache & `WHT-128` 64K KV:**
@@ -122,7 +126,15 @@ PYTHONPATH=. python3 -m tools.pack_weights \
   --output weights/inkling2-turbo-v4.dynamo \
   --tier turbo
 
-# Optional: pre-quantize DFlash2 INT4 weights for sub-3s server startup
+# Ultra-compact EXL3 2.49 bpw tier (9.69 GB from grant-ai/Inkling-2-Mini-EXL3)
+PYTHONPATH=. python3 -m tools.pack_weights \
+  --model-dir /path/to/Inkling-2-Mini-EXL3 \
+  --output weights/inkling2-exl3-2.5bpw.dynamo \
+  --tier exl3
+
+# Optional: pre-quantize stock DFlash2 INT4 weights for sub-3s server startup
+# (Or point --dflash-model directly at grant-ai/Inkling-2-Mini-EXL3/dflash2 —
+# Dynamo auto-detects ModelOpt NVFP4 QAT + df2-vocab-32k.u32 shortlist -> INT8 + 32K FP8 head)
 PYTHONPATH=. python3 -m tools.pack_dflash \
   --input /path/to/Inkling-2-Mini-DFlash2 \
   --output weights/dflash2-prequant
@@ -189,7 +201,7 @@ PYTHONPATH=. python3 -m unittest discover -s tools/tests -v
 
 ```text
 include/dynamo/   Public C++20 engine, kernel, format, KV cache & tokenizer headers
-shaders/          13 offline-compiled Metal 4.0 + NAX compute shaders (.metal)
+shaders/          14 offline-compiled Metal 4.0 + NAX compute shaders (.metal)
 src/
   metal/          MTL4CommandQueue, MTL4ArgumentTable, sharded residency sets, memory arena
   kernels/        Metal 4 dispatchers for MoE, dense NAX, attention, loop controllers & HeadScreen
