@@ -991,6 +991,16 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     }
     const uint8_t* data_base = raw + 8ULL + hdr_len;
 
+    // Auto-select INT8 body for ModelOpt NVFP4 QAT checkpoints unless user explicitly overrode --dflash-prec / DYNAMO_DFLASH_PREC,
+    // avoiding a second round of 4-bit re-quantization loss while keeping fast Phase-9 INT8 NAX kernels.
+    if (prec_env == nullptr || prec_env[0] == '\0') {
+        auto it_fc = tensors.find("fc.weight");
+        if (it_fc != tensors.end() && it_fc->second.dtype == "U8") {
+            fc_prec_ = kp_prec_ = qkvo_prec_ = mlp_prec_ = DFlashWeightPrec::INT8;
+            ::setenv("DYNAMO_DFLASH_PREC", "int8", 0);
+        }
+    }
+
     auto find_t = [&](const std::string& name, const SafeTensorInfo** out_t) -> Status {
         auto it = tensors.find(name);
         if (it == tensors.end()) {
@@ -1360,8 +1370,12 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         }
     }
     if (loaded_nvfp4_qat_ || shortlist_vocab_ > 0u) {
-        std::fprintf(stderr, "[DFlash2] loaded nvfp4_qat=%d shortlist_vocab=%u\n",
-                     loaded_nvfp4_qat_ ? 1 : 0, shortlist_vocab_);
+        const char* pstr = (mlp_prec_ == DFlashWeightPrec::INT8) ? "int8"
+                         : (mlp_prec_ == DFlashWeightPrec::BF16) ? "bf16"
+                         : (mlp_prec_ == DFlashWeightPrec::INT4_G32) ? "int4_g32"
+                         : (mlp_prec_ == DFlashWeightPrec::INT4_G64) ? "int4_g64" : "int4";
+        std::fprintf(stderr, "[DFlash2] loaded nvfp4_qat=%d prec=%s shortlist_vocab=%u\n",
+                     loaded_nvfp4_qat_ ? 1 : 0, pstr, shortlist_vocab_);
     }
 
     // Pack layer 0..4 K/V projections [q_dim .. q_dim + 2*kv_dim) for 1-dispatch ingest.
@@ -1504,13 +1518,17 @@ void DFlash2Drafter::bind_target_heads(const QuantWeightView& fp8_unembed,
     const QuantWeightView& q_src_fp8 = has_shortlist_fp8_ ? shortlist_fp8_head_ : fp8_unembed;
 
     const char* head_env = std::getenv("DYNAMO_DFLASH_HEAD");
-    const bool env_override_non_i4 = (head_env != nullptr) &&
-        (std::strcmp(head_env, "nvfp4") == 0 || std::strcmp(head_env, "fp8") == 0 || std::strcmp(head_env, "exact") == 0);
-    const bool want_g64       = (head_env != nullptr && std::strcmp(head_env, "int4") == 0);
-    const bool want_pr        = (head_env != nullptr && std::strcmp(head_env, "int4_pr") == 0);
-    const bool want_g256      = (head_env != nullptr && std::strcmp(head_env, "int4_g256") == 0);
-    const bool want_uint2     = (head_env != nullptr && std::strcmp(head_env, "uint2") == 0);
-    const bool want_uint2_fp8 = (head_env != nullptr && std::strcmp(head_env, "uint2_fp8") == 0);
+    const bool head_env_set = (head_env != nullptr && head_env[0] != '\0');
+    // When a compact vocab shortlist (e.g. 32K) is active and user didn't force an INT4 head,
+    // prefer the lossless shortlist FP8 head (75.5 MB, ~155 us vs 545 us full-vocab INT4, higher acceptance).
+    const bool auto_shortlist_fp8 = !head_env_set && has_shortlist_fp8_ && has_fp8_nax_;
+    const bool env_override_non_i4 = auto_shortlist_fp8 || (head_env_set &&
+        (std::strcmp(head_env, "nvfp4") == 0 || std::strcmp(head_env, "fp8") == 0 || std::strcmp(head_env, "exact") == 0));
+    const bool want_g64       = (head_env_set && std::strcmp(head_env, "int4") == 0);
+    const bool want_pr        = (head_env_set && std::strcmp(head_env, "int4_pr") == 0);
+    const bool want_g256      = (head_env_set && std::strcmp(head_env, "int4_g256") == 0);
+    const bool want_uint2     = (head_env_set && std::strcmp(head_env, "uint2") == 0);
+    const bool want_uint2_fp8 = (head_env_set && std::strcmp(head_env, "uint2_fp8") == 0);
     const bool want_g128      = !env_override_non_i4 && !want_g64 && !want_pr && !want_g256 && !want_uint2 && !want_uint2_fp8;
     int4_head_mode_ = 0u;
     if (!env_override_non_i4 && device_ && q_src_fp8.data.valid() && q_src_fp8.rows > 0u) {
