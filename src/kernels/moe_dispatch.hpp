@@ -53,6 +53,25 @@ public:
                              uint32_t num_rows,
                              bool f32_out);
 
+    // Optional R=17..32 routing override for paired within-process ABBA benchmarking (0 = Auto):
+    enum class R32MoeMode : int {
+        Auto       = 0,
+        Union32R8  = 1,
+        Union32R4  = 2,
+        Union32W4  = 3,
+        NaxM16     = 4,
+        NaxM32     = 5,
+        NaxFastM32 = 6,
+        MxF16M32   = 7,
+    };
+    enum class R32DenseMode : int {
+        Auto    = 0,
+        Legacy  = 1,
+        M32Bn32 = 2,
+    };
+    void set_r32_moe_mode(R32MoeMode mode) { r32_moe_mode_ = mode; }
+    void set_r32_dense_mode(R32DenseMode mode) { r32_dense_mode_ = mode; }
+
 private:
     bool alloc_nax_scratch(MetalCommandStream& s,
                            uint64_t x_bytes,
@@ -74,6 +93,7 @@ private:
 
     // MoE pipelines (`nvfp4_moe.metal` & `mxfp8_moe.metal`)
     MetalPipeline p_moe_build_union_;
+    MetalPipeline p_moe_build_union32_;
     MetalPipeline p_moe_split_union_w4_;
     MetalPipeline p_moe_group_pairs_;
     MetalPipeline p_moe_gather_x_sorted_;
@@ -89,6 +109,8 @@ private:
     MetalPipeline p_nv_w2_union_r4_;
     MetalPipeline p_nv_w2_union_r8_;
     MetalPipeline p_nv_w2_union_;
+    MetalPipeline p_nv_w13_union32_r4_, p_nv_w13_union32_r8_;
+    MetalPipeline p_nv_w2_union32_r4_,  p_nv_w2_union32_r8_;
     MetalPipeline p_nv_w2_tail_mr_;
     MetalPipeline p_nv_nax_gu_16_, p_nv_nax_gu_, p_nv_nax_gu_64_;
     MetalPipeline p_nv_nax_dn_16_, p_nv_nax_dn_, p_nv_nax_dn_64_;
@@ -101,6 +123,8 @@ private:
     MetalPipeline p_mx_w2_union_r4_;
     MetalPipeline p_mx_w2_union_r8_;
     MetalPipeline p_mx_w2_union_;
+    MetalPipeline p_mx_w13_union32_r4_, p_mx_w13_union32_r8_;
+    MetalPipeline p_mx_w2_union32_r4_,  p_mx_w2_union32_r8_;
     MetalPipeline p_mx_w2_tail_mr_;
     MetalPipeline p_mx_nax_gu_16_, p_mx_nax_gu_, p_mx_nax_gu_64_;
     MetalPipeline p_mx_nax_dn_16_, p_mx_nax_dn_, p_mx_nax_dn_64_;
@@ -109,13 +133,17 @@ private:
 
     // EXL3 2.5 bpw single-codebook `mcg` MoE pipelines (`exl3_moe.metal`)
     MetalPipeline p_exl3_had128_in_dual_;
-    MetalPipeline p_exl3_w13_r1_k2_,       p_exl3_w13_r1_k3_;
-    MetalPipeline p_exl3_w2_r1_k2_,        p_exl3_w2_r1_k3_;
-    MetalPipeline p_exl3_w13_union_k2_r4_, p_exl3_w13_union_k2_r8_;
-    MetalPipeline p_exl3_w13_union_k3_r4_, p_exl3_w13_union_k3_r8_;
-    MetalPipeline p_exl3_w2_union_k2_r4_,  p_exl3_w2_union_k2_r8_;
-    MetalPipeline p_exl3_w2_union_k3_r4_,  p_exl3_w2_union_k3_r8_;
-    MetalPipeline p_exl3_nax_gu_k2_,       p_exl3_nax_gu_k3_;
+    MetalPipeline p_exl3_w13_r1_k2_,         p_exl3_w13_r1_k3_;
+    MetalPipeline p_exl3_w2_r1_k2_,          p_exl3_w2_r1_k3_;
+    MetalPipeline p_exl3_w13_union_k2_r4_,   p_exl3_w13_union_k2_r8_;
+    MetalPipeline p_exl3_w13_union_k3_r4_,   p_exl3_w13_union_k3_r8_;
+    MetalPipeline p_exl3_w2_union_k2_r4_,    p_exl3_w2_union_k2_r8_;
+    MetalPipeline p_exl3_w2_union_k3_r4_,    p_exl3_w2_union_k3_r8_;
+    MetalPipeline p_exl3_w13_union32_k2_r4_, p_exl3_w13_union32_k2_r8_;
+    MetalPipeline p_exl3_w13_union32_k3_r4_, p_exl3_w13_union32_k3_r8_;
+    MetalPipeline p_exl3_w2_union32_k2_r4_,  p_exl3_w2_union32_k2_r8_;
+    MetalPipeline p_exl3_w2_union32_k3_r4_,  p_exl3_w2_union32_k3_r8_;
+    MetalPipeline p_exl3_nax_gu_k2_,         p_exl3_nax_gu_k3_;
     MetalPipeline p_exl3_nax_dn_k2_,       p_exl3_nax_dn_k3_;
     MetalPipeline p_exl3_nax_gu_k2_m64_,   p_exl3_nax_gu_k3_m64_;
     MetalPipeline p_exl3_nax_dn_k2_m64_,   p_exl3_nax_dn_k3_m64_;
@@ -155,12 +183,15 @@ private:
     MetalPipeline p_nax_fp8_bf16_,       p_nax_fp8_f32_;
     MetalPipeline p_nax_nvfp4_bf16_,     p_nax_nvfp4_f32_;
     MetalPipeline p_nax_nvfp4_bf16_m16_, p_nax_fp8_bf16_m16_;
-    MetalPipeline p_nax_inproj_uni_bf16_;
-    MetalPipeline p_nax_inproj_uni_p12_;
-    MetalPipeline p_nax_inproj_uni_fp8_;
+    MetalPipeline p_nax_nvfp4_bf16_m32_, p_nax_fp8_bf16_m32_, p_nax_p12_bf16_m32_;
+    MetalPipeline p_nax_nvfp4_f32_m32_,  p_nax_fp8_f32_m32_,  p_nax_p12_f32_m32_;
+    MetalPipeline p_nax_inproj_uni_bf16_, p_nax_inproj_uni_bf16_32_;
+    MetalPipeline p_nax_inproj_uni_p12_,  p_nax_inproj_uni_p12_m32_;
+    MetalPipeline p_nax_inproj_uni_fp8_,  p_nax_inproj_uni_fp8_m32_;
     MetalPipeline p_nax_inproj_main_fp8_;
     MetalPipeline p_nax_inproj_main_nv_;
     MetalPipeline p_nax_inproj_main_nv_m16_, p_nax_inproj_main_fp8_m16_;
+    MetalPipeline p_nax_inproj_main_nv_m32_, p_nax_inproj_main_fp8_m32_;
     MetalPipeline p_nax_cast_bf16_half_;
     MetalPipeline p_nax_apply_gate_bf16_;
     MetalPipeline p_nax_cast_half_rowscale_;
@@ -169,9 +200,9 @@ private:
     MetalPipeline p_nax_half_fp8_sc_f32_64_,  p_nax_half_fp8_sc_f32_32_;
     MetalPipeline p_nax_inproj_uni_half_fp8_;
     MetalPipeline p_nax_inproj_main_half_fp8_;
-    MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_64_, p_nax_nv_moe_gu_96_;
+    MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_fast32_, p_nax_nv_moe_gu_64_, p_nax_nv_moe_gu_96_;
     MetalPipeline p_nax_nv_moe_gu_f16_64_;
-    MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_64_, p_nax_nv_moe_dn_96_;
+    MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_fast32_, p_nax_nv_moe_dn_64_, p_nax_nv_moe_dn_96_;
     MetalPipeline p_nax_nv_moe_dn_f16_64_;
     MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_, p_nax_mx_moe_gu_f16_96_;
     MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_, p_nax_mx_moe_dn_f16_96_;
@@ -206,6 +237,9 @@ private:
     bool     tree_active_       = false;
     uint32_t tree_R_            = 0;
     uint32_t tree_parent_pk_[4] = {};
+
+    R32MoeMode   r32_moe_mode_   = R32MoeMode::Auto;
+    R32DenseMode r32_dense_mode_ = R32DenseMode::Auto;
 };
 
 } // namespace dynamo
