@@ -415,10 +415,12 @@ private:
     MetalPipeline pl_batch_topk_only_;
     MetalPipeline pl_batch_conv_next_mix_;
     MetalPipeline pl_batch_attn_m1_h24_;
+    MetalPipeline pl_batch_attn_m1_g3_;
     bool          has_batch_pipelines_        = false;
     bool          has_batch_loop_fused_norm_  = false;
     bool          has_batch_route_split_      = false;
     bool          has_batch_attn_h24_         = false;
+    bool          has_batch_attn_g3_          = false;
     bool          batch_weights_supported_    = false;
 
     MetalBuffer   batch_pair_buf_;

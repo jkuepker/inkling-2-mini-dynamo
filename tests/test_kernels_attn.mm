@@ -5295,6 +5295,140 @@ void run_bench(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, At
     }
 }
 
+bool test_batch_m1_g3_attn(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm) {
+    bool ok = true;
+    MetalPipeline pl_h24{}, pl_g3{};
+    if (!dev.get_pipeline("ink_attn_decode_m1_h24_batch", &pl_h24).ok() ||
+        !dev.get_pipeline("ink_attn_decode_m1_g3_batch", &pl_g3).ok()) {
+        std::printf("[FAIL] Batch G3 decode pipelines missing\n");
+        return false;
+    }
+
+    struct BatchAttnDescHost {
+        uint64_t conv_ring_k, conv_ring_v, kv_cache_k, kv_cache_v, page_table;
+        uint32_t pos0;
+        uint32_t pad[5];
+    };
+    struct BatchAttnParamsHost {
+        uint32_t R, H, Hk, Dh, d_rel, E_rel, window, ring_cap, page_tokens, conv_rr, pos0, flags;
+        uint32_t kv_dtype, nq_stride, pkv_stride, num_splits, max_vis, tau_floor;
+        float    qk_clip, rel_clip, eps, src_eps, scale, cscale, tau_alpha;
+        uint32_t split_keys, pad[2];
+        uint32_t ancestor_mask[16], pos_lane[16], tree_parent[4];
+    };
+
+    constexpr uint32_t B = 4u, H = 24u, Hk = 8u, Dh = 128u, d_rel = 16u, E_rel = 1024u;
+    constexpr uint32_t window = 1024u, ring_cap = 1040u, page_tok = 256u, conv_rr = 19u;
+    const uint32_t pos_list[B] = {37u, 255u, 513u, 1285u};
+    const uint32_t n_pg = 6u; // 6 * 256 = 1536 > 1285
+
+    MetalBuffer b_q    = alloc_fill(dev, rand_bf16(rng, B * H * Dh, 0.8f));
+    MetalBuffer b_r    = alloc_fill(dev, rand_bf16(rng, B * H * d_rel, 0.8f));
+    MetalBuffer b_g    = alloc_fill(dev, rand_bf16(rng, B * H * Dh, 0.5f));
+    MetalBuffer b_s    = alloc_fill(dev, rand_bf16(rng, B * H, 0.5f));
+    MetalBuffer b_k    = alloc_fill(dev, rand_bf16(rng, B * Hk * Dh, 0.4f));
+    MetalBuffer b_v    = alloc_fill(dev, rand_bf16(rng, B * Hk * Dh, 0.4f));
+    MetalBuffer b_kt   = alloc_fill(dev, rand_bf16(rng, B * Hk * 4u, 0.1f));
+    MetalBuffer b_vt   = alloc_fill(dev, rand_bf16(rng, B * Hk * 4u, 0.1f));
+    MetalBuffer b_qsc  = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+    MetalBuffer b_rsc  = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+    MetalBuffer b_rpj  = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.25f));
+    MetalBuffer b_ksw  = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+    MetalBuffer b_vsw  = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+    MetalBuffer b_o_h24 = alloc_zero(dev, B * H * Dh * 2u);
+    MetalBuffer b_o_g3  = alloc_zero(dev, B * H * Dh * 2u);
+    MetalBuffer b_descs_h24 = alloc_zero(dev, B * sizeof(BatchAttnDescHost));
+    MetalBuffer b_descs_g3  = alloc_zero(dev, B * sizeof(BatchAttnDescHost));
+
+    std::vector<int32_t> pt_v(n_pg);
+    for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+    MetalBuffer b_pt = alloc_fill(dev, pt_v);
+
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool is_full = (mode == 0);
+        const size_t kv_elems = is_full ? (size_t(n_pg) * Hk * page_tok * Dh) : (size_t(Hk) * ring_cap * Dh);
+        std::vector<MetalBuffer> rk_h(B), rv_h(B), kk_h(B), kv_h(B);
+        std::vector<MetalBuffer> rk_g(B), rv_g(B), kk_g(B), kv_g(B);
+        auto* dh = static_cast<BatchAttnDescHost*>(b_descs_h24.host_ptr);
+        auto* dg = static_cast<BatchAttnDescHost*>(b_descs_g3.host_ptr);
+        for (uint32_t b = 0; b < B; ++b) {
+            const auto kr0 = rand_bf16(rng, conv_rr * Hk * Dh, 0.3f);
+            const auto vr0 = rand_bf16(rng, conv_rr * Hk * Dh, 0.3f);
+            const auto k0  = rand_bf16(rng, kv_elems, 0.35f);
+            const auto v0  = rand_bf16(rng, kv_elems, 0.35f);
+            rk_h[b] = alloc_fill(dev, kr0); rk_g[b] = alloc_fill(dev, kr0);
+            rv_h[b] = alloc_fill(dev, vr0); rv_g[b] = alloc_fill(dev, vr0);
+            kk_h[b] = alloc_fill(dev, k0);  kk_g[b] = alloc_fill(dev, k0);
+            kv_h[b] = alloc_fill(dev, v0);  kv_g[b] = alloc_fill(dev, v0);
+            dh[b] = {rk_h[b].view().gpu_addr, rv_h[b].view().gpu_addr,
+                     kk_h[b].view().gpu_addr, kv_h[b].view().gpu_addr,
+                     b_pt.view().gpu_addr, pos_list[b], {0, 0, 0, 0, 0}};
+            dg[b] = {rk_g[b].view().gpu_addr, rv_g[b].view().gpu_addr,
+                     kk_g[b].view().gpu_addr, kv_g[b].view().gpu_addr,
+                     b_pt.view().gpu_addr, pos_list[b], {0, 0, 0, 0, 0}};
+        }
+
+        BatchAttnParamsHost ap{};
+        ap.R = B; ap.H = H; ap.Hk = Hk; ap.Dh = Dh; ap.d_rel = d_rel; ap.E_rel = E_rel;
+        ap.window = is_full ? 0u : window; ap.ring_cap = ring_cap; ap.page_tokens = page_tok;
+        ap.conv_rr = conv_rr; ap.flags = is_full ? 1u : 16u; ap.kv_dtype = 0u;
+        ap.nq_stride = H * Dh; ap.pkv_stride = Hk * Dh; ap.num_splits = 1u;
+        ap.tau_floor = 256u; ap.qk_clip = 64.0f; ap.rel_clip = 64.0f;
+        ap.eps = 1e-6f; ap.src_eps = 1e-6f; ap.scale = 0.08838834764831845f;
+        ap.cscale = is_full ? (1.0f / 3.0f) : 0.4472135955f; ap.tau_alpha = 0.25f;
+
+        const BufferView bh[15] = {
+            b_q.view(), b_r.view(), b_g.view(), b_s.view(), b_k.view(), b_v.view(),
+            b_kt.view(), b_vt.view(), b_qsc.view(), b_rsc.view(), b_rpj.view(),
+            b_ksw.view(), b_vsw.view(), b_descs_h24.view(), b_o_h24.view(),
+        };
+        const BufferView bg[15] = {
+            b_q.view(), b_r.view(), b_g.view(), b_s.view(), b_k.view(), b_v.view(),
+            b_kt.view(), b_vt.view(), b_qsc.view(), b_rsc.view(), b_rpj.view(),
+            b_ksw.view(), b_vsw.view(), b_descs_g3.view(), b_o_g3.view(),
+        };
+
+        uint64_t ev = 0;
+        (void)strm.begin_frame();
+        strm.dispatch_threadgroups(pl_h24, H, 1u, B, 256u, 1u, 1u, bh, 15u, &ap, sizeof(ap));
+        strm.stage_barrier(StageBarrier::DispatchToDispatch);
+        strm.dispatch_threadgroups(pl_g3, Hk, 1u, B, 256u, 1u, 1u, bg, 15u, &ap, sizeof(ap));
+        (void)strm.commit(&ev); (void)strm.wait_event(ev);
+
+        const auto* oh = static_cast<const uint16_t*>(b_o_h24.host_ptr);
+        const auto* og = static_cast<const uint16_t*>(b_o_g3.host_ptr);
+        double sq_err = 0.0, sq_ref = 0.0;
+        float max_abs = 0.0f;
+        auto bf2f = [](uint16_t bits) -> float {
+            uint32_t u = uint32_t(bits) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &u, sizeof(f));
+            return f;
+        };
+        for (size_t i = 0; i < size_t(B) * H * Dh; ++i) {
+            const float fh = bf2f(oh[i]);
+            const float fg = bf2f(og[i]);
+            const float d  = std::fabs(fh - fg);
+            max_abs = std::max(max_abs, d);
+            sq_err += double(d) * double(d);
+            sq_ref += double(fh) * double(fh);
+        }
+        const double rel_l2 = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
+        uint64_t kv_mm = 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (std::memcmp(kk_h[b].host_ptr, kk_g[b].host_ptr, kk_h[b].size) != 0) ++kv_mm;
+            if (std::memcmp(kv_h[b].host_ptr, kv_g[b].host_ptr, kv_h[b].size) != 0) ++kv_mm;
+            if (std::memcmp(rk_h[b].host_ptr, rk_g[b].host_ptr, rk_h[b].size) != 0) ++kv_mm;
+            if (std::memcmp(rv_h[b].host_ptr, rv_g[b].host_ptr, rv_h[b].size) != 0) ++kv_mm;
+        }
+        const bool pass = (rel_l2 <= 2e-3) && (max_abs <= 1e-2f) && (kv_mm == 0);
+        std::printf("[%s] Batch G3 vs H24 (%-4s B=4 pos=37..1285) rel_l2=%.3e max_abs=%.3e kv_mm=%llu\n",
+                    pass ? "PASS" : "FAIL", is_full ? "Full" : "SWA", rel_l2, max_abs, (unsigned long long)kv_mm);
+        ok &= pass;
+    }
+    return ok;
+}
+
 std::string resolve_metallib(int argc, char** argv) {
     if (argc > 1 && std::filesystem::exists(argv[1])) return argv[1];
     const char* candidates[] = {
@@ -5357,6 +5491,7 @@ int main(int argc, char** argv) {
         all_ok &= test_attn_prefill_nax_and_int8_qk(rng, *dev, *strm, disp);
         all_ok &= test_extra_branch_coverage(rng, *dev, *strm, disp);
         all_ok &= test_p10_tree_attn_sconv_and_compact(rng, *dev, *strm, disp);
+        all_ok &= test_batch_m1_g3_attn(rng, *dev, *strm);
 
         std::printf("\n============================================\n");
         std::printf("Module 3 (kernels-attn-loop) G0 Suite: %s\n", all_ok ? "ALL PASSED" : "FAILED");

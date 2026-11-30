@@ -475,7 +475,14 @@ void MoeDispatcher::encode_dense_linear(MetalCommandStream& s,
                                         bool exact_rows) {
     if (num_rows == 0 || w.rows == 0 || w.cols == 0) return;
     const BufferView dummy = dummy_buf_.view(0, 256);
-    const bool use_nax = !exact_rows && (num_rows >= 16u);
+    static const uint32_t kNaxMinM = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_NAX_MIN_M")) {
+            const unsigned long v = std::strtoul(s, nullptr, 10);
+            if (v >= 2ul && v <= 64ul) return static_cast<uint32_t>(v);
+        }
+        return 5u;
+    }();
+    const bool use_nax = !exact_rows && (num_rows >= kNaxMinM);
 
     if (use_nax) {
         // 1) Native zero-staging (`tgMem = 0`, ~62-78 TF/s) `half x metal_fp8_e4m3_format` for FP8_PerRow (`M >= 64`, opt-in on un-normalized `wo_proj`):
@@ -667,7 +674,14 @@ void MoeDispatcher::encode_in_proj(MetalCommandStream& s, const InProjDispatch& 
     const BufferView dummy = dummy_buf_.view(0, 256);
     const BufferView xk = p.x_k.valid() ? p.x_k : p.x_q;
     const BufferView xv = p.x_v.valid() ? p.x_v : p.x_q;
-    const bool use_nax = !p.exact_rows && (p.num_rows >= 16u);
+    static const uint32_t kNaxMinM = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_NAX_MIN_M")) {
+            const unsigned long v = std::strtoul(s, nullptr, 10);
+            if (v >= 2ul && v <= 64ul) return static_cast<uint32_t>(v);
+        }
+        return 5u;
+    }();
+    const bool use_nax = !p.exact_rows && (p.num_rows >= kNaxMinM);
 
     if (!p.split_sensitive) {
         const uint32_t total_rows = p.is_full_layer ? kInProjGlobalRows : kInProjLocalRows;
@@ -2352,8 +2366,15 @@ void MoeDispatcher::encode_lm_head_full(MetalCommandStream& s, const LmHeadFullD
     if (w.rows == 0) w.rows = kVocabSizeReal;
     if (w.cols == 0) w.cols = kHiddenSize;
 
-    // Prefill / prompt_logprobs (`R >= 16`, `!exact_rows`): dispatch hardware NAX GEMM!
-    if (!p.exact_rows && p.num_rows >= 16u) {
+    // Prefill / prompt_logprobs / batched decode (`R >= kNaxMinM`, `!exact_rows`): dispatch hardware NAX GEMM!
+    static const uint32_t kLmHeadNaxMinM = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_NAX_MIN_M")) {
+            const unsigned long v = std::strtoul(s, nullptr, 10);
+            if (v >= 2ul && v <= 64ul) return static_cast<uint32_t>(v);
+        }
+        return 5u;
+    }();
+    if (!p.exact_rows && p.num_rows >= kLmHeadNaxMinM) {
         encode_dense_linear(s, w, p.hidden, BufferView{}, p.out_logits,
                             p.num_rows, /*f32_out=*/true, /*fuse_gate=*/false, /*exact_rows=*/false);
         return;

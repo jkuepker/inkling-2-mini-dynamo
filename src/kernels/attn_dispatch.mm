@@ -283,6 +283,7 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_quant", &pso_decode_chunked_quant_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_quant_tree", &pso_decode_chunked_quant_tree_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_m1_quant", &pso_decode_m1_quant_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2", &pso_decode_mr2_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr", &pso_decode_mr_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr_tree", &pso_decode_mr_tree_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr8", &pso_decode_mr8_));
@@ -1452,8 +1453,10 @@ void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnD
             s.dispatch_threadgroups(has_tree ? pso_decode_mr8_tree_ : pso_decode_mr8_,
                                     Hk, ceil_div(R, 8u), max_ch, 512, 1, 1, bufs, 22, &ap, sizeof(ap));
         } else if (run_mr4) {
-            s.dispatch_threadgroups(has_tree ? pso_decode_mr_tree_ : pso_decode_mr_,
-                                    Hk, ceil_div(R, 4u), max_ch, 256, 1, 1, bufs, 22, &ap, sizeof(ap));
+            const MetalPipeline& mr_pl = has_tree ? pso_decode_mr_tree_
+                                                  : ((R == 2u) ? pso_decode_mr2_ : pso_decode_mr_);
+            s.dispatch_threadgroups(mr_pl, Hk, ceil_div(R, 4u), max_ch,
+                                    256, 1, 1, bufs, 22, &ap, sizeof(ap));
         } else if (use_m1_fast) {
             if (!kNoH24 && max_ch <= 2u) {
                 s.dispatch_threadgroups(pso_decode_m1_h24_, H, 1u, 1u, 256u, 1, 1, bufs, 22, &ap, sizeof(ap));
