@@ -193,6 +193,26 @@ struct DFlashSelectorParams {
     uint  vocab_cb;    // codebook row count bound for pred_cb/succ_cb (0 => fallback unconstrained)
 };
 
+// v0.5.0 Per-stream batched CandidateSelector params (B=1..16 heterogeneous T>=0 / seed / anchor_pos).
+struct DFlashSelectorBatchParams {
+    uint  K_draft;
+    uint  top_k;
+    uint  rank;
+    uint  batch_count;
+    uint  out_stride;
+    int   eos_token_id;
+    uint  ignore_eos_mask;
+    uint  min_draft_k;
+    uint  vocab_cb;
+    float softcap;
+    float step_tau;
+    float cum_cut;
+    uint  anchor_pos[16];
+    float stream_temp[16];
+    uint  seed_lo[16];
+    uint  seed_hi[16];
+};
+
 struct DFlashBatchQkvRopeParams {
     uint  T;
     uint  H;
@@ -4418,18 +4438,31 @@ kernel void dflash_topk16_fused_bf16(
 // ============================================================================
 // 7. Pairwise Candidate Path Selector (`after_correction` Softcap-30!)
 // ============================================================================
-static inline void dflash_cand_select_impl(
-    device const int*           cand_ids       [[buffer(0)]], // [B * K_draft, 16] I32
-    device const float*         cand_base      [[buffer(1)]], // [B * K_draft, 16] F32 (raw logits)
-    device const float*         hidden_proj    [[buffer(2)]], // [B * K_draft, 256] F32
-    device const bfloat*        pred_cb        [[buffer(3)]], // [V_cb, 256] BF16
-    device const bfloat*        succ_cb        [[buffer(4)]], // [V_cb, 256] BF16
-    device const int*           anchor_id      [[buffer(5)]], // [B] I32
-    device int*                 out_ids        [[buffer(6)]], // [B, out_stride] I32
-    device float*               out_probs      [[buffer(7)]], // [B, out_stride] F32
-    device uint*                out_k          [[buffer(8)]], // [B] U32
-    device float*               out_cand_probs,               // optional [B * K_draft, 16] F32
-    constant DFlashSelectorParams& p,
+static inline void dflash_cand_select_core(
+    device const int*           cand_ids,      // [B * K_draft, 16] I32
+    device const float*         cand_base,     // [B * K_draft, 16] F32 (raw logits)
+    device const float*         hidden_proj,   // [B * K_draft, 256] F32
+    device const bfloat*        pred_cb,       // [V_cb, 256] BF16
+    device const bfloat*        succ_cb,       // [V_cb, 256] BF16
+    device const int*           anchor_id,     // [B] I32
+    device int*                 out_ids,       // [B, out_stride] I32
+    device float*               out_probs,     // [B, out_stride] F32
+    device uint*                out_k,         // [B] U32
+    device float*               out_cand_probs,// optional [B * K_draft, 16] F32
+    uint                        K_draft,
+    uint                        top_k_in,
+    uint                        rank,
+    uint                        out_st,
+    uint                        a_pos,
+    uint2                       rng_key,
+    int                         eos_token_id,
+    bool                        ig_eos,
+    uint                        min_draft_k,
+    uint                        vocab_cb,
+    float                       softcap,
+    float                       temperature,
+    float                       step_tau,
+    float                       cum_cut,
     threadgroup float*          tg_ph,
     threadgroup float*          tg_logits,
     threadgroup int*            tg_vids,
@@ -4438,44 +4471,36 @@ static inline void dflash_cand_select_impl(
     uint                        b,
     uint                        tid) {
 
-    const uint batch_n = max(p.batch_count, 1u);
-    if (b >= batch_n) return;
-
-    const uint out_st  = (p.out_stride > 0u) ? p.out_stride : p.K_draft;
-    const uint a_pos   = (p.batch_count > 1u)
-                             ? ((b < 4u) ? p.anchor_pos4[b] : uint(anchor_id[16u + b]))
-                             : p.anchor_pos;
-    const ulong row_base = ulong(b) * p.K_draft;
+    const ulong row_base = ulong(b) * K_draft;
 
     if (tid == 0u) {
-        tg_prev = anchor_id[b];
-        tg_stop = 0u;
+        tg_prev  = anchor_id[b];
+        tg_stop  = 0u;
         out_k[b] = 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const uint  cand_j  = tid >> 4u;   // 0..15 (16 half-SGs!)
-    const uint  lane16  = tid & 15u;   // 0..15 (16 dims per lane -> 256 dims!)
-    const uint2 rng_key = uint2(p.seed_lo, p.seed_hi);
-    const uint  top_k   = min(p.top_k, DFLASH_TOPK);
-    float running_cum   = 1.0f;
+    const uint cand_j = tid >> 4u; // 0..15 (16 half-SGs!)
+    const uint lane16 = tid & 15u; // 0..15 (16 dims per lane -> 256 dims!)
+    const uint top_k  = min(top_k_in, DFLASH_TOPK);
+    float running_cum = 1.0f;
 
-    for (uint s = 0u; s < p.K_draft; ++s) {
+    for (uint s = 0u; s < K_draft; ++s) {
         const int  prev_id = tg_prev;
-        const bool prev_ok = (prev_id >= 0) && (p.vocab_cb == 0u || uint(prev_id) < p.vocab_cb);
-        const float pv = prev_ok ? float(pred_cb[ulong(prev_id) * p.rank + tid]) : 0.0f;
-        const float hv = hidden_proj[ulong(row_base + s) * p.rank + tid];
+        const bool prev_ok = (prev_id >= 0) && (vocab_cb == 0u || uint(prev_id) < vocab_cb);
+        const float pv = prev_ok ? float(pred_cb[ulong(prev_id) * rank + tid]) : 0.0f;
+        const float hv = hidden_proj[ulong(row_base + s) * rank + tid];
         tg_ph[tid] = pv * hv;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (cand_j < top_k) {
             const int  vid    = cand_ids[ulong(row_base + s) * DFLASH_TOPK + cand_j];
-            const bool vid_ok = (vid >= 0) && (p.vocab_cb == 0u || uint(vid) < p.vocab_cb);
+            const bool vid_ok = (vid >= 0) && (vocab_cb == 0u || uint(vid) < vocab_cb);
             float dt = 0.0f;
             if (vid_ok) {
                 const uint off = lane16 * 16u;
                 device const bfloat4* sp = reinterpret_cast<device const bfloat4*>(
-                    succ_cb + ulong(vid) * p.rank + off);
+                    succ_cb + ulong(vid) * rank + off);
                 threadgroup const float4* pp = reinterpret_cast<threadgroup const float4*>(tg_ph + off);
                 dt = dot(float4(sp[0]), pp[0]) + dot(float4(sp[1]), pp[1])
                    + dot(float4(sp[2]), pp[2]) + dot(float4(sp[3]), pp[3]);
@@ -4491,16 +4516,16 @@ static inline void dflash_cand_select_impl(
                     tg_logits[cand_j] = -INFINITY;
                 } else {
                     const float raw = cand_base[ulong(row_base + s) * DFLASH_TOPK + cand_j] + dt;
-                    tg_logits[cand_j] = (p.softcap > 0.0f) ? (p.softcap * precise::tanh(raw / p.softcap)) : raw;
+                    tg_logits[cand_j] = (softcap > 0.0f) ? (softcap * precise::tanh(raw / softcap)) : raw;
                 }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (tid == 0u) {
-            const bool sampled = (p.temperature > 0.0f);
-            const uint philox_tag = (out_cand_probs != nullptr) ? 7u : 0u;
-            const float inv_t  = sampled ? (1.0f / p.temperature) : 1.0f;
+            const bool  sampled    = (temperature > 0.0f);
+            const uint  philox_tag = (out_cand_probs != nullptr) ? 7u : 0u;
+            const float inv_t      = sampled ? (1.0f / temperature) : 1.0f;
             float best_score = -INFINITY;
             int   best_vid   = 0;
             uint  best_j     = 0u;
@@ -4524,24 +4549,30 @@ static inline void dflash_cand_select_impl(
 
             float sum_e = 0.0f;
             const bool need_full_probs = (out_cand_probs != nullptr) && sampled;
-            const bool need_conf = need_full_probs || sampled || (p.step_tau > 0.0f) || (p.cum_cut > 0.0f);
+            const bool need_conf = need_full_probs || sampled || (step_tau > 0.0f) || (cum_cut > 0.0f);
             if (need_conf && isfinite(max_l)) {
                 for (uint j = 0u; j < top_k; ++j) {
-                    const int v = tg_vids[j];
+                    const int   v = tg_vids[j];
                     const float l = tg_logits[j];
                     if (v >= 0 && isfinite(l)) {
                         sum_e += precise::exp((sampled ? (l * inv_t) : l) - max_l);
                     }
                 }
             }
-            if (need_full_probs) {
-                const float inv_sum = (sum_e > 0.0f && isfinite(max_l)) ? (1.0f / sum_e) : 0.0f;
+            if (out_cand_probs != nullptr) {
                 const ulong cb_base = ulong(row_base + s) * DFLASH_TOPK;
-                for (uint j = 0u; j < DFLASH_TOPK; ++j) {
-                    if (j < top_k && tg_vids[j] >= 0 && isfinite(tg_logits[j]) && inv_sum > 0.0f) {
-                        out_cand_probs[cb_base + j] = precise::exp((tg_logits[j] * inv_t) - max_l) * inv_sum;
-                    } else {
-                        out_cand_probs[cb_base + j] = 0.0f;
+                if (sampled) {
+                    const float inv_sum = (sum_e > 0.0f && isfinite(max_l)) ? (1.0f / sum_e) : 0.0f;
+                    for (uint j = 0u; j < DFLASH_TOPK; ++j) {
+                        if (j < top_k && tg_vids[j] >= 0 && isfinite(tg_logits[j]) && inv_sum > 0.0f) {
+                            out_cand_probs[cb_base + j] = precise::exp((tg_logits[j] * inv_t) - max_l) * inv_sum;
+                        } else {
+                            out_cand_probs[cb_base + j] = 0.0f;
+                        }
+                    }
+                } else {
+                    for (uint j = 0u; j < DFLASH_TOPK; ++j) {
+                        out_cand_probs[cb_base + j] = (j == best_j) ? 1.0f : 0.0f;
                     }
                 }
             }
@@ -4559,10 +4590,10 @@ static inline void dflash_cand_select_impl(
             // When T>0, stopping decisions at step s MUST be F_{s-1}-measurable (never depend on step s's random draw!).
             const float stop_conf = sampled ? max_q : prob_conf;
             const float next_cum  = running_cum * stop_conf;
-            const float eff_tau   = (s == 0u && p.min_draft_k == 0u) ? min(p.step_tau, 0.35f) : p.step_tau;
-            if (s >= p.min_draft_k &&
+            const float eff_tau   = (s == 0u && min_draft_k == 0u) ? min(step_tau, 0.35f) : step_tau;
+            if (s >= min_draft_k &&
                 ((eff_tau > 0.0f && stop_conf < eff_tau) ||
-                 (p.cum_cut > 0.0f && next_cum < p.cum_cut))) {
+                 (cum_cut > 0.0f && next_cum < cum_cut))) {
                 tg_stop = 1u;
             } else {
                 running_cum = next_cum;
@@ -4571,8 +4602,7 @@ static inline void dflash_cand_select_impl(
                 tg_prev                          = best_vid;
                 out_k[b]                         = s + 1u;
 
-                const bool ig_eos = ((p.ignore_eos >> min(b, 31u)) & 1u) != 0u;
-                if (!ig_eos && best_vid == p.eos_token_id) {
+                if (!ig_eos && best_vid == eos_token_id) {
                     tg_stop = 1u;
                 }
             }
@@ -4580,6 +4610,42 @@ static inline void dflash_cand_select_impl(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tg_stop != 0u) break;
     }
+}
+
+static inline void dflash_cand_select_impl(
+    device const int*           cand_ids       [[buffer(0)]], // [B * K_draft, 16] I32
+    device const float*         cand_base      [[buffer(1)]], // [B * K_draft, 16] F32 (raw logits)
+    device const float*         hidden_proj    [[buffer(2)]], // [B * K_draft, 256] F32
+    device const bfloat*        pred_cb        [[buffer(3)]], // [V_cb, 256] BF16
+    device const bfloat*        succ_cb        [[buffer(4)]], // [V_cb, 256] BF16
+    device const int*           anchor_id      [[buffer(5)]], // [B] I32
+    device int*                 out_ids        [[buffer(6)]], // [B, out_stride] I32
+    device float*               out_probs      [[buffer(7)]], // [B, out_stride] F32
+    device uint*                out_k          [[buffer(8)]], // [B] U32
+    device float*               out_cand_probs,               // optional [B * K_draft, 16] F32
+    constant DFlashSelectorParams& p,
+    threadgroup float*          tg_ph,
+    threadgroup float*          tg_logits,
+    threadgroup int*            tg_vids,
+    threadgroup int&            tg_prev,
+    threadgroup uint&           tg_stop,
+    uint                        b,
+    uint                        tid) {
+
+    const uint batch_n = max(p.batch_count, 1u);
+    if (b >= batch_n) return;
+    const uint out_st  = (p.out_stride > 0u) ? p.out_stride : p.K_draft;
+    const uint a_pos   = (p.batch_count > 1u)
+                             ? ((b < 4u) ? p.anchor_pos4[b] : uint(anchor_id[16u + b]))
+                             : p.anchor_pos;
+    const bool ig_eos  = ((p.ignore_eos >> min(b, 31u)) & 1u) != 0u;
+    dflash_cand_select_core(
+        cand_ids, cand_base, hidden_proj, pred_cb, succ_cb, anchor_id,
+        out_ids, out_probs, out_k, out_cand_probs,
+        p.K_draft, p.top_k, p.rank, out_st, a_pos, uint2(p.seed_lo, p.seed_hi),
+        p.eos_token_id, ig_eos, p.min_draft_k, p.vocab_cb,
+        p.softcap, p.temperature, p.step_tau, p.cum_cut,
+        tg_ph, tg_logits, tg_vids, tg_prev, tg_stop, b, tid);
 }
 
 kernel void dflash_candidate_select(
@@ -4627,6 +4693,39 @@ kernel void dflash_candidate_select_probs(
     dflash_cand_select_impl(cand_ids, cand_base, hidden_proj, pred_cb, succ_cb, anchor_id,
                             out_ids, out_probs, out_k, out_cand_probs, p,
                             tg_ph, tg_logits, tg_vids, tg_prev, tg_stop, b, tid);
+}
+
+// v0.5.0 Per-Stream Heterogeneous Batched CandidateSelector (B=1..16, per-stream T>=0 / seed / anchor_pos).
+kernel void dflash_candidate_select_probs_batch(
+    device const int*                  cand_ids       [[buffer(0)]],
+    device const float*                cand_base      [[buffer(1)]],
+    device const float*                hidden_proj    [[buffer(2)]],
+    device const bfloat*               pred_cb        [[buffer(3)]],
+    device const bfloat*               succ_cb        [[buffer(4)]],
+    device const int*                  anchor_id      [[buffer(5)]],
+    device int*                        out_ids        [[buffer(6)]],
+    device float*                      out_probs      [[buffer(7)]],
+    device uint*                       out_k          [[buffer(8)]],
+    device float*                      out_cand_probs [[buffer(9)]],
+    constant DFlashSelectorBatchParams& p             [[buffer(10)]],
+    uint                               b              [[threadgroup_position_in_grid]],
+    uint                               tid            [[thread_index_in_threadgroup]]) {
+    const uint batch_n = min(max(p.batch_count, 1u), 16u);
+    if (b >= batch_n) return;
+    threadgroup float tg_ph[256];
+    threadgroup float tg_logits[16];
+    threadgroup int   tg_vids[16];
+    threadgroup int   tg_prev;
+    threadgroup uint  tg_stop;
+    const uint out_st = (p.out_stride > 0u) ? p.out_stride : p.K_draft;
+    const bool ig_eos = ((p.ignore_eos_mask >> min(b, 31u)) & 1u) != 0u;
+    dflash_cand_select_core(
+        cand_ids, cand_base, hidden_proj, pred_cb, succ_cb, anchor_id,
+        out_ids, out_probs, out_k, out_cand_probs,
+        p.K_draft, p.top_k, p.rank, out_st, p.anchor_pos[b], uint2(p.seed_lo[b], p.seed_hi[b]),
+        p.eos_token_id, ig_eos, p.min_draft_k, p.vocab_cb,
+        p.softcap, p.stream_temp[b], p.step_tau, p.cum_cut,
+        tg_ph, tg_logits, tg_vids, tg_prev, tg_stop, b, tid);
 }
 
 // ============================================================================

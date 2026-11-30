@@ -183,6 +183,37 @@ struct SamplerVerifyBatchParams {
     uint  pad0;
 };
 
+// v0.5.0 Batched Heterogeneous Mode B + Greedy Verify Params (B <= 16 streams, R_total <= 32 rows).
+struct SamplerBatchModeBParams {
+    uint  num_rows;               // R_total <= 32
+    uint  num_streams;            // B <= 16
+    uint  vocab_size;             // 200058
+    uint  num_chunks;             // 64
+    float softcap;                // 30.0f
+    uint  cand_stride;            // 16 (0 => 1-pt flat_draft_probs)
+    int   eos_token_id;           // kTokEos (200006)
+    uint  row_ignore_eos_mask;    // bit r (0..31) masks EOS on global row r
+    uint  stream_ignore_eos_mask; // bit b (0..15) skips EOS truncation on stream b
+    uint  pad0;
+    uint  pad1;
+    uint  pad2;
+
+    uint  row_offset[16];
+    uint  row_count[16];
+    uint  pos0[16];
+    uint  cand_row_off[16];       // base row in cand_ids/cand_probs for stream b (0xFFFFFFFFu => 1-pt)
+    float inv_temp[16];
+    uint  is_sampled[16];         // 1 = Mode B (T > 0), 0 = greedy (T == 0)
+    float min_p[16];
+    float top_p[16];
+    int   top_k[16];
+    uint  seed_lo[16];
+    uint  seed_hi[16];
+
+    uint  row_stream[32];         // stream index b for global row r
+    uint  row_local_pos[32];      // pos0[b] + (r - row_offset[b])
+};
+
 struct PromptLogprobsParams {
     uint  num_tokens;
     uint  vocab_size;
@@ -355,33 +386,31 @@ kernel void dynamo_samp_softmax_stats_s2(
 // 3. Exact GPU Filtering (min_p, top_k, top_p) via SLC-Resident Binary Search
 //    Masks excluded tokens in `work_logits` to -INFINITY, preserving lowest-id tie order.
 // ============================================================================
-kernel void dynamo_samp_filter_logits(
-    device float*                 work_logits [[buffer(0)]],
-    device const float*           row_max     [[buffer(1)]], // scaled max_l * inv_temp
-    device const float*           row_sum     [[buffer(2)]],
-    constant SamplerFilterParams& p           [[buffer(3)]],
-    uint                          r           [[threadgroup_position_in_grid]],
-    uint                          tid         [[thread_index_in_threadgroup]],
-    uint                          sg_id       [[simdgroup_index_in_threadgroup]],
-    uint                          lane        [[thread_index_in_simdgroup]]) {
+static inline void dyn_samp_filter_row(
+    device float*       row,
+    uint                vocab_size,
+    float               m_scaled,
+    float               s_tot,
+    float               inv_temp,
+    float               min_p,
+    float               top_p,
+    int                 top_k,
+    threadgroup float*  tg_f,
+    threadgroup uint*   tg_u,
+    threadgroup uint*   tg_eq_cutoff,
+    uint                tid,
+    uint                sg_id,
+    uint                lane) {
 
-    if (r >= p.num_rows) return;
-    device float* row = work_logits + ulong(r) * p.vocab_size;
-
-    const float m_scaled = row_max[r];
-    const float s_tot    = row_sum[r];
     if (!isfinite(m_scaled) || s_tot <= 0.0f) return;
 
-    threadgroup float tg_f[8];
-    threadgroup uint  tg_u[8];
-
     // Step 1: min_p threshold (exact in scaled logit space) + find min finite scaled logit
-    const float min_p_cut = (p.min_p > 0.0f) ? (m_scaled + precise::log(p.min_p)) : -INFINITY;
+    const float min_p_cut = (min_p > 0.0f) ? (m_scaled + precise::log(min_p)) : -INFINITY;
     float local_min = INFINITY;
-    for (uint i = tid; i < p.vocab_size; i += 256u) {
+    for (uint i = tid; i < vocab_size; i += 256u) {
         float v = row[i];
         if (isfinite(v)) {
-            float vs = v * p.inv_temp;
+            float vs = v * inv_temp;
             if (vs < min_p_cut) {
                 row[i] = -INFINITY;
             } else {
@@ -400,15 +429,15 @@ kernel void dynamo_samp_filter_logits(
     if (!isfinite(lo_init)) return;
 
     // Step 2: Exact top_k threshold (masks to exact top_k highest logits, ties -> lowest id)
-    if (p.top_k > 0 && uint(p.top_k) < p.vocab_size) {
+    if (top_k > 0 && uint(top_k) < vocab_size) {
         float lo = lo_init;
         float hi = m_scaled;
         for (int it = 0; it < 28; ++it) {
             float mid = 0.5f * (lo + hi);
             uint cnt = 0u;
-            for (uint i = tid; i < p.vocab_size; i += 256u) {
+            for (uint i = tid; i < vocab_size; i += 256u) {
                 float v = row[i];
-                if (isfinite(v) && (v * p.inv_temp) >= mid) ++cnt;
+                if (isfinite(v) && (v * inv_temp) >= mid) ++cnt;
             }
             cnt = simd_sum(cnt);
             if (lane == 0u) tg_u[sg_id] = cnt;
@@ -417,7 +446,7 @@ kernel void dynamo_samp_filter_logits(
             tot = simd_sum(tot);
             if (tid == 0u) tg_u[0] = tot;
             threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (tg_u[0] >= uint(p.top_k)) {
+            if (tg_u[0] >= uint(top_k)) {
                 lo = mid;
             } else {
                 hi = mid;
@@ -426,10 +455,10 @@ kernel void dynamo_samp_filter_logits(
         // Snap tau_k to the EXACT surviving float value (eliminates 1-ULP binary search gap on ties!).
         uint cnt_hi = 0u;
         float min_ge_lo = INFINITY;
-        for (uint i = tid; i < p.vocab_size; i += 256u) {
+        for (uint i = tid; i < vocab_size; i += 256u) {
             float v = row[i];
             if (isfinite(v)) {
-                float vs = v * p.inv_temp;
+                float vs = v * inv_temp;
                 if (vs >= hi) ++cnt_hi;
                 if (vs >= lo) min_ge_lo = min(min_ge_lo, vs);
             }
@@ -446,15 +475,15 @@ kernel void dynamo_samp_filter_logits(
         float snapped_lo = (tid < 8u) ? tg_f[tid] : INFINITY;
         snapped_lo = simd_min(snapped_lo);
         if (tid == 0u) {
-            tg_f[0] = (tot_hi >= uint(p.top_k)) ? hi : snapped_lo;
+            tg_f[0] = (tot_hi >= uint(top_k)) ? hi : snapped_lo;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const float tau_k = tg_f[0];
         // Count strictly greater than tau_k to break ties by lowest token id
         uint gt_cnt = 0u;
-        for (uint i = tid; i < p.vocab_size; i += 256u) {
+        for (uint i = tid; i < vocab_size; i += 256u) {
             float v = row[i];
-            if (isfinite(v) && (v * p.inv_temp) > tau_k) ++gt_cnt;
+            if (isfinite(v) && (v * inv_temp) > tau_k) ++gt_cnt;
         }
         gt_cnt = simd_sum(gt_cnt);
         if (lane == 0u) tg_u[sg_id] = gt_cnt;
@@ -463,17 +492,16 @@ kernel void dynamo_samp_filter_logits(
         tot_gt = simd_sum(tot_gt);
         if (tid == 0u) tg_u[0] = tot_gt;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const uint allow_eq = (uint(p.top_k) > tg_u[0]) ? (uint(p.top_k) - tg_u[0]) : 0u;
+        const uint allow_eq = (uint(top_k) > tg_u[0]) ? (uint(top_k) - tg_u[0]) : 0u;
 
         // Mask strictly below tau_k; for exact ties at tau_k keep strictly the lowest `allow_eq` token IDs.
-        threadgroup uint tg_eq_cutoff[1];
         if (tid == 0u) {
             uint seen = 0u;
             uint cutoff_id = 0u;
             if (allow_eq > 0u) {
-                for (uint i = 0u; i < p.vocab_size; ++i) {
+                for (uint i = 0u; i < vocab_size; ++i) {
                     float v = row[i];
-                    if (isfinite(v) && (v * p.inv_temp) == tau_k) {
+                    if (isfinite(v) && (v * inv_temp) == tau_k) {
                         ++seen;
                         cutoff_id = i + 1u;
                         if (seen >= allow_eq) break;
@@ -484,10 +512,10 @@ kernel void dynamo_samp_filter_logits(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint eq_cutoff = tg_eq_cutoff[0];
-        for (uint i = tid; i < p.vocab_size; i += 256u) {
+        for (uint i = tid; i < vocab_size; i += 256u) {
             float v = row[i];
             if (isfinite(v)) {
-                float vs = v * p.inv_temp;
+                float vs = v * inv_temp;
                 if (vs < tau_k || (vs == tau_k && i >= eq_cutoff)) {
                     row[i] = -INFINITY;
                 }
@@ -497,14 +525,14 @@ kernel void dynamo_samp_filter_logits(
     }
 
     // Step 3: Exact top_p (nucleus) threshold over surviving tokens
-    if (p.top_p > 0.0f && p.top_p < 1.0f) {
+    if (top_p > 0.0f && top_p < 1.0f) {
         // Recompute surviving mass Z
         float z_part = 0.0f;
         float min_s  = INFINITY;
-        for (uint i = tid; i < p.vocab_size; i += 256u) {
+        for (uint i = tid; i < vocab_size; i += 256u) {
             float v = row[i];
             if (isfinite(v)) {
-                float vs = v * p.inv_temp;
+                float vs = v * inv_temp;
                 z_part += precise::exp(vs - m_scaled);
                 min_s = min(min_s, vs);
             }
@@ -528,15 +556,15 @@ kernel void dynamo_samp_filter_logits(
         lo = tg_f[0];
 
         if (z_tot > 0.0f && isfinite(lo)) {
-            const float target_mass = p.top_p * z_tot;
+            const float target_mass = top_p * z_tot;
             float hi = m_scaled;
             for (int it = 0; it < 24; ++it) {
                 float mid = 0.5f * (lo + hi);
                 float mass = 0.0f;
-                for (uint i = tid; i < p.vocab_size; i += 256u) {
+                for (uint i = tid; i < vocab_size; i += 256u) {
                     float v = row[i];
                     if (isfinite(v)) {
-                        float vs = v * p.inv_temp;
+                        float vs = v * inv_temp;
                         if (vs >= mid) mass += precise::exp(vs - m_scaled);
                     }
                 }
@@ -555,14 +583,33 @@ kernel void dynamo_samp_filter_logits(
             }
             // Keep everything >= lo (guarantees cumulative mass >= top_p AND keeps top-1 token!)
             const float tau_p = min(lo, m_scaled);
-            for (uint i = tid; i < p.vocab_size; i += 256u) {
+            for (uint i = tid; i < vocab_size; i += 256u) {
                 float v = row[i];
-                if (isfinite(v) && (v * p.inv_temp) < tau_p) {
+                if (isfinite(v) && (v * inv_temp) < tau_p) {
                     row[i] = -INFINITY;
                 }
             }
         }
     }
+}
+
+kernel void dynamo_samp_filter_logits(
+    device float*                 work_logits [[buffer(0)]],
+    device const float*           row_max     [[buffer(1)]], // scaled max_l * inv_temp
+    device const float*           row_sum     [[buffer(2)]],
+    constant SamplerFilterParams& p           [[buffer(3)]],
+    uint                          r           [[threadgroup_position_in_grid]],
+    uint                          tid         [[thread_index_in_threadgroup]],
+    uint                          sg_id       [[simdgroup_index_in_threadgroup]],
+    uint                          lane        [[thread_index_in_simdgroup]]) {
+
+    if (r >= p.num_rows) return;
+    threadgroup float tg_f[8];
+    threadgroup uint  tg_u[8];
+    threadgroup uint  tg_eq_cutoff[1];
+    dyn_samp_filter_row(work_logits + ulong(r) * p.vocab_size, p.vocab_size,
+                        row_max[r], row_sum[r], p.inv_temp, p.min_p, p.top_p, p.top_k,
+                        tg_f, tg_u, tg_eq_cutoff, tid, sg_id, lane);
 }
 
 // ============================================================================
@@ -1645,6 +1692,410 @@ kernel void dynamo_samp_verify_and_emit_batch(
     slot.num_emitted = emitted;
     slot.flags |= 2u;
     out_slots[b] = slot;
+}
+
+// ============================================================================
+// 5b. v0.5.0 Batched Heterogeneous Zero-Bias Mode B + Greedy Verify (B<=16, R<=32)
+// ============================================================================
+kernel void dynamo_samp_softmax_stats_batch_s1(
+    device const float*               work_logits [[buffer(0)]],
+    device float*                     part_max    [[buffer(1)]], // [R, num_chunks]
+    device float*                     part_sum    [[buffer(2)]], // [R, num_chunks]
+    constant SamplerBatchModeBParams& p           [[buffer(3)]],
+    uint2                             tg_id       [[threadgroup_position_in_grid]],
+    uint                              tid         [[thread_index_in_threadgroup]],
+    uint                              sg_id       [[simdgroup_index_in_threadgroup]],
+    uint                              lane        [[thread_index_in_simdgroup]]) {
+
+    const uint chunk = tg_id.x;
+    const uint r     = tg_id.y;
+    if (chunk >= p.num_chunks || r >= min(p.num_rows, 32u)) return;
+
+    const uint b = min(p.row_stream[r], 15u);
+    if (p.is_sampled[b] == 0u) {
+        if (tid == 0u) {
+            part_max[ulong(r) * p.num_chunks + chunk] = -INFINITY;
+            part_sum[ulong(r) * p.num_chunks + chunk] = 0.0f;
+        }
+        return;
+    }
+
+    const float inv_temp = p.inv_temp[b];
+    const uint  chunk_sz = (p.vocab_size + p.num_chunks - 1u) / p.num_chunks;
+    const uint  lo = chunk * chunk_sz;
+    const uint  hi = min(lo + chunk_sz, p.vocab_size);
+    device const float* row = work_logits + ulong(r) * p.vocab_size;
+
+    float local_m = -INFINITY;
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        const float v = row[i];
+        if (isfinite(v)) {
+            local_m = max(local_m, v * inv_temp);
+        }
+    }
+    local_m = simd_max(local_m);
+
+    threadgroup float tg_buf[8];
+    if (lane == 0u) tg_buf[sg_id] = local_m;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_chunk = (tid < 8u) ? tg_buf[tid] : -INFINITY;
+    m_chunk = simd_max(m_chunk);
+    if (tid == 0u) tg_buf[0] = m_chunk;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    m_chunk = tg_buf[0];
+
+    float local_s = 0.0f;
+    if (isfinite(m_chunk)) {
+        for (uint i = lo + tid; i < hi; i += 256u) {
+            const float v = row[i];
+            if (isfinite(v)) {
+                local_s += precise::exp(v * inv_temp - m_chunk);
+            }
+        }
+    }
+    local_s = simd_sum(local_s);
+    if (lane == 0u) tg_buf[sg_id] = local_s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float s_chunk = (tid < 8u) ? tg_buf[tid] : 0.0f;
+    s_chunk = simd_sum(s_chunk);
+
+    if (tid == 0u) {
+        part_max[ulong(r) * p.num_chunks + chunk] = m_chunk;
+        part_sum[ulong(r) * p.num_chunks + chunk] = s_chunk;
+    }
+}
+
+kernel void dynamo_samp_filter_logits_batch(
+    device float*                     work_logits [[buffer(0)]],
+    device const float*               row_max     [[buffer(1)]],
+    device const float*               row_sum     [[buffer(2)]],
+    constant SamplerBatchModeBParams& p           [[buffer(3)]],
+    uint                              r           [[threadgroup_position_in_grid]],
+    uint                              tid         [[thread_index_in_threadgroup]],
+    uint                              sg_id       [[simdgroup_index_in_threadgroup]],
+    uint                              lane        [[thread_index_in_simdgroup]]) {
+
+    if (r >= min(p.num_rows, 32u)) return;
+    const uint b = min(p.row_stream[r], 15u);
+    if (p.is_sampled[b] == 0u) return;
+    const float min_p = p.min_p[b];
+    const float top_p = p.top_p[b];
+    const int   top_k = p.top_k[b];
+    if (!(min_p > 0.0f || top_k > 0 || (top_p > 0.0f && top_p < 1.0f))) return;
+
+    threadgroup float tg_f[8];
+    threadgroup uint  tg_u[8];
+    threadgroup uint  tg_eq_cutoff[1];
+    dyn_samp_filter_row(work_logits + ulong(r) * p.vocab_size, p.vocab_size,
+                        row_max[r], row_sum[r], p.inv_temp[b], min_p, top_p, top_k,
+                        tg_f, tg_u, tg_eq_cutoff, tid, sg_id, lane);
+}
+
+kernel void dynamo_samp_pick_batch_s1(
+    device const float*               work_logits [[buffer(0)]],
+    device float*                     part_vals   [[buffer(1)]], // [R, num_chunks]
+    device int*                       part_ids    [[buffer(2)]], // [R, num_chunks]
+    constant SamplerBatchModeBParams& p           [[buffer(3)]],
+    uint2                             tg_id       [[threadgroup_position_in_grid]],
+    uint                              tid         [[thread_index_in_threadgroup]],
+    uint                              sg_id       [[simdgroup_index_in_threadgroup]],
+    uint                              lane        [[thread_index_in_simdgroup]]) {
+
+    const uint chunk = tg_id.x;
+    const uint r     = tg_id.y;
+    if (chunk >= p.num_chunks || r >= min(p.num_rows, 32u)) return;
+
+    const uint  b          = min(p.row_stream[r], 15u);
+    const bool  is_sampled = (p.is_sampled[b] != 0u);
+    const float inv_temp   = p.inv_temp[b];
+    const uint  abs_pos    = p.row_local_pos[r];
+    const uint2 key        = uint2(p.seed_lo[b], p.seed_hi[b]);
+
+    const uint chunk_sz = (p.vocab_size + p.num_chunks - 1u) / p.num_chunks;
+    const uint lo = chunk * chunk_sz;
+    const uint hi = min(lo + chunk_sz, p.vocab_size);
+    device const float* row = work_logits + ulong(r) * p.vocab_size;
+
+    float best_v = -INFINITY;
+    int   best_i = 0x7FFFFFFF;
+
+    for (uint i = lo + tid; i < hi; i += 256u) {
+        const float v = row[i];
+        if (!isfinite(v)) continue;
+        const float score = is_sampled
+            ? (v * inv_temp + dyn_samp_gumbel(i, abs_pos, 0u, key))
+            : v;
+        if (dyn_samp_better(score, int(i), best_v, best_i)) {
+            best_v = score;
+            best_i = int(i);
+        }
+    }
+
+    for (uint off = 16u; off > 0u; off >>= 1) {
+        const float pv = simd_shuffle_xor(best_v, off);
+        const int   pi = simd_shuffle_xor(best_i, off);
+        if (dyn_samp_better(pv, pi, best_v, best_i)) {
+            best_v = pv;
+            best_i = pi;
+        }
+    }
+
+    threadgroup float tg_v[8];
+    threadgroup int   tg_i[8];
+    if (lane == 0u) {
+        tg_v[sg_id] = best_v;
+        tg_i[sg_id] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float bv  = -INFINITY;
+        int   bi  = 0;
+        bool  any = false;
+        for (uint s = 0u; s < 8u; ++s) {
+            if (tg_i[s] != 0x7FFFFFFF && (!any || dyn_samp_better(tg_v[s], tg_i[s], bv, bi))) {
+                bv  = tg_v[s];
+                bi  = tg_i[s];
+                any = true;
+            }
+        }
+        const ulong out_off = ulong(r) * p.num_chunks + chunk;
+        part_vals[out_off] = any ? bv : -INFINITY;
+        part_ids[out_off]  = any ? bi : 0x7FFFFFFF;
+    }
+}
+
+// Parallel B-stream Exact Lossless Mode B + Mixed-Greedy Verify (`grid = (B, 1, 1)`, 256T).
+// Uses a 1 KB exact sound Bloom filter (8192 bits) -> 100% bit-exact norm(max(0, p - q)) with high occupancy!
+// Independent Philox4x32-10 streams per (seed_b, pos0_b + j):
+//   - draft q draw (dflash_candidate_select_probs_batch): tag = 7
+//   - accept/reject uniform u:                            ctr.x = 0x52454A45u, lane = j
+//   - residual norm(max(0, p - q)) resample:              tag = 3
+//   - bonus token at position k_b:                        tag = 0
+kernel void dynamo_samp_verify_mode_b_batch(
+    device const float*               work_logits      [[buffer(0)]], // [R_total, V]
+    device const float*               row_max          [[buffer(1)]], // [R_total]
+    device const float*               row_sum          [[buffer(2)]], // [R_total]
+    device const int*                 sampled_ids      [[buffer(3)]], // [R_total]
+    device const int*                 flat_draft_ids   [[buffer(4)]], // [R_total] (aligned to row_offset[b] + j)
+    device const float*               flat_draft_probs [[buffer(5)]], // [R_total] (used when cand_row_off[b]==0xFFFFFFFFu)
+    device const int*                 cand_ids         [[buffer(6)]], // [M_cand, cand_stride]
+    device const float*               cand_probs       [[buffer(7)]], // [M_cand, cand_stride]
+    device DynamoTokenFeedbackSlot*   out_slots        [[buffer(8)]], // [B]
+    constant SamplerBatchModeBParams& p                [[buffer(9)]],
+    uint                              b                [[threadgroup_position_in_grid]],
+    uint                              tid              [[thread_index_in_threadgroup]],
+    uint                              lane             [[thread_index_in_simdgroup]],
+    uint                              sg_id            [[simdgroup_index_in_threadgroup]]) {
+
+    if (b >= min(p.num_streams, 16u)) return;
+
+    constexpr uint kBloomWords = 256u; // 8192 bits = 1024 B TG SRAM (cleared in 1 instruction by 256T!)
+    threadgroup int   tg_tokens[16];
+    threadgroup uint  tg_num_emitted;
+    threadgroup uint  tg_resamp_meta[2];
+    threadgroup float tg_v[8];
+    threadgroup int   tg_i[8];
+    threadgroup int   tg_cids[32];
+    threadgroup float tg_cprobs[32];
+    threadgroup uint  tg_bloom[kBloomWords];
+
+    const uint  off         = p.row_offset[b];
+    const uint  r_b         = clamp(p.row_count[b], 1u, 16u);
+    const uint  k_b         = r_b - 1u;
+    const uint  pos0_b      = p.pos0[b];
+    const bool  is_sampled  = (p.is_sampled[b] != 0u);
+    const float inv_temp    = p.inv_temp[b];
+    const uint2 key         = uint2(p.seed_lo[b], p.seed_hi[b]);
+    const uint  cand_base_b = p.cand_row_off[b];
+    const uint  S           = (cand_base_b != 0xFFFFFFFFu) ? min(p.cand_stride, 32u) : 0u;
+
+    if (tid == 0u) {
+        for (uint i = 0u; i < 16u; ++i) tg_tokens[i] = -1;
+        tg_num_emitted    = 1u;
+        tg_resamp_meta[0] = 0u;
+        tg_resamp_meta[1] = 0u;
+
+        if (!is_sampled) {
+            uint accepted = 0u;
+            while (accepted < k_b && sampled_ids[off + accepted] == flat_draft_ids[off + accepted]) {
+                tg_tokens[accepted] = flat_draft_ids[off + accepted];
+                ++accepted;
+            }
+            tg_tokens[accepted] = sampled_ids[off + accepted];
+            tg_num_emitted      = accepted + 1u;
+        } else if (k_b == 0u) {
+            tg_tokens[0]   = sampled_ids[off];
+            tg_num_emitted = 1u;
+        } else {
+            uint accepted = 0u;
+            bool rejected = false;
+            for (uint j = 0u; j < k_b; ++j) {
+                const uint gr = off + j;
+                const int  d  = flat_draft_ids[gr];
+                float p_d = 0.0f;
+                if (d >= 0 && uint(d) < p.vocab_size && isfinite(row_max[gr]) && row_sum[gr] > 0.0f) {
+                    const float lv = work_logits[ulong(gr) * p.vocab_size + uint(d)];
+                    if (isfinite(lv)) {
+                        p_d = precise::exp(lv * inv_temp - row_max[gr]) / row_sum[gr];
+                    }
+                }
+                float q_d = 0.0f;
+                if (S > 0u) {
+                    const ulong cb = ulong(cand_base_b + j) * p.cand_stride;
+                    for (uint c = 0u; c < S; ++c) {
+                        if (cand_ids[cb + c] == d) {
+                            q_d += max(0.0f, cand_probs[cb + c]);
+                        }
+                    }
+                } else {
+                    q_d = max(0.0f, flat_draft_probs[gr]);
+                }
+                const float ratio = (q_d > 0.0f) ? min(1.0f, p_d / q_d) : ((p_d > 0.0f) ? 1.0f : 0.0f);
+                const float u     = dyn_samp_uniform(pos0_b + j, j, key);
+                if (u < ratio) {
+                    tg_tokens[accepted] = d;
+                    ++accepted;
+                } else {
+                    tg_resamp_meta[0] = 1u;
+                    tg_resamp_meta[1] = j;
+                    tg_num_emitted    = accepted + 1u;
+                    rejected          = true;
+                    break;
+                }
+            }
+            if (!rejected) {
+                tg_tokens[accepted] = sampled_ids[off + k_b];
+                tg_num_emitted      = accepted + 1u;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel 256-thread exact residual sample from norm(max(0, p - q)) on rejection
+    if (tg_resamp_meta[0] != 0u) {
+        const uint  j        = tg_resamp_meta[1];
+        const uint  gr       = off + j;
+        const float rmax     = row_max[gr];
+        const float rsum     = row_sum[gr];
+        const float inv_rsum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+        const float log_rsum = (rsum > 0.0f) ? precise::log(rsum) : 0.0f;
+        device const float* row = work_logits + ulong(gr) * p.vocab_size;
+
+        tg_bloom[tid] = 0u;
+        if (tid < S) {
+            const ulong cb = ulong(cand_base_b + j) * p.cand_stride;
+            tg_cids[tid]   = cand_ids[cb + tid];
+            tg_cprobs[tid] = max(0.0f, cand_probs[cb + tid]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tid == 0u) {
+            if (S == 0u) {
+                const int d = flat_draft_ids[gr];
+                tg_cids[0]   = d;
+                tg_cprobs[0] = max(0.0f, flat_draft_probs[gr]);
+                if (d >= 0) {
+                    const uint h = uint(d) & 8191u;
+                    tg_bloom[h >> 5] |= (1u << (h & 31u));
+                }
+            } else {
+                for (uint c = 0u; c < S; ++c) {
+                    const int cid = tg_cids[c];
+                    if (cid >= 0) {
+                        const uint h = uint(cid) & 8191u;
+                        tg_bloom[h >> 5] |= (1u << (h & 31u));
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint S_eff = (S > 0u) ? S : 1u;
+        float best_s = -INFINITY;
+        int   best_i = 0x7FFFFFFF;
+        for (uint i = tid; i < p.vocab_size; i += 256u) {
+            const float lv = row[i];
+            if (!isfinite(lv)) continue;
+
+            float log_w = (lv * inv_temp - rmax) - log_rsum;
+            const uint h = i & 8191u;
+            if (((tg_bloom[h >> 5] >> (h & 31u)) & 1u) != 0u) {
+                float q_i = 0.0f;
+                for (uint c = 0u; c < S_eff; ++c) {
+                    if (tg_cids[c] == int(i)) q_i += tg_cprobs[c];
+                }
+                if (q_i > 0.0f) {
+                    const float p_i = precise::exp(lv * inv_temp - rmax) * inv_rsum;
+                    const float w_i = p_i - q_i;
+                    if (w_i <= 0.0f) continue;
+                    log_w = precise::log(w_i);
+                }
+            }
+            const float sc = log_w + dyn_samp_gumbel(i, pos0_b + j, 3u, key);
+            if (dyn_samp_better(sc, int(i), best_s, best_i)) {
+                best_s = sc;
+                best_i = int(i);
+            }
+        }
+
+        for (uint sh = 16u; sh > 0u; sh >>= 1) {
+            const float pv = simd_shuffle_xor(best_s, sh);
+            const int   pi = simd_shuffle_xor(best_i, sh);
+            if (dyn_samp_better(pv, pi, best_s, best_i)) {
+                best_s = pv;
+                best_i = pi;
+            }
+        }
+        if (lane == 0u) {
+            tg_v[sg_id] = best_s;
+            tg_i[sg_id] = best_i;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bv  = -INFINITY;
+            int   bi  = 0x7FFFFFFF;
+            bool  any = false;
+            for (uint s = 0u; s < 8u; ++s) {
+                if (tg_i[s] != 0x7FFFFFFF && (!any || dyn_samp_better(tg_v[s], tg_i[s], bv, bi))) {
+                    bv  = tg_v[s];
+                    bi  = tg_i[s];
+                    any = true;
+                }
+            }
+            tg_tokens[j] = any ? bi : sampled_ids[gr];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        uint emitted = min(tg_num_emitted, 8u);
+        bool eos_hit = false;
+        const bool stream_ig = ((p.stream_ignore_eos_mask >> min(b, 31u)) & 1u) != 0u;
+        if (!stream_ig) {
+            for (uint i = 0u; i < emitted; ++i) {
+                const bool row_ig = ((p.row_ignore_eos_mask >> min(off + i, 31u)) & 1u) != 0u;
+                if (!row_ig && tg_tokens[i] == p.eos_token_id) {
+                    emitted = i + 1u;
+                    eos_hit = true;
+                    break;
+                }
+            }
+        }
+        DynamoTokenFeedbackSlot slot;
+        for (uint i = 0u; i < 8u; ++i) {
+            slot.token_ids[i] = (i < emitted) ? tg_tokens[i] : -1;
+        }
+        slot.num_emitted      = emitted;
+        slot.seq_id           = b;
+        slot.step_index       = pos0_b;
+        slot.flags            = (eos_hit ? 1u : 0u) | 2u;
+        slot.gpu_timestamp_ns = 0ul;
+        slot._pad             = 0ul;
+        out_slots[b]          = slot;
+    }
 }
 
 // ============================================================================
