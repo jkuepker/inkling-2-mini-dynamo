@@ -2207,9 +2207,9 @@ kernel void dspark_markov_full_q8_stage2(
 }
 
 // ============================================================================
-// 8. Batched Decode Pipeline Helpers & Kernels (B <= 16, Layout [..., B, D])
+// 8. Batched Decode Pipeline Helpers & Kernels (R <= 32, Layout [..., R, D])
 // ============================================================================
-// Bitwise-exact twins of attnres_blend.metal / router_norm.metal for batched decode B=2..16,
+// Bitwise-exact twins of attnres_blend.metal / router_norm.metal for batched decode & spec verify R=2..32,
 // eliminating per-sequence host dispatch loops, intra-batch barriers, and redundant weight reads.
 
 struct DsbMsgPreParams {
@@ -2254,7 +2254,7 @@ struct DsbRouteParams {
 };
 
 struct DsbBatchVisitParams {
-    uint  pos[16];
+    uint  pos[32];
     uint  B;
     uint  D;
     uint  N_blocks;
@@ -2266,8 +2266,8 @@ struct DsbBatchVisitParams {
     float cscale;
     float eps;
     float src_eps;
-    uint  spec_stream_bits[2]; // 4-bit stream_id per row t in 0..15 (when flags & 256u)
-    uint  spec_local_bits[2];  // 4-bit local_idx per row t in 0..15 (when flags & 256u)
+    uint  spec_stream_bits[4]; // 4-bit stream_id (0..15) per row t in 0..31 (when flags & 256u)
+    uint  spec_local_bits[4];  // 4-bit local_idx (0..15) per row t in 0..31 (when flags & 256u)
 };
 
 struct DsbUnionTableHeader {
@@ -2712,13 +2712,13 @@ kernel void dspark_batch_mix_route_part(
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint nsg  [[simdgroups_per_threadgroup]]) {
-    if (t >= p.B) return;
+    if (t >= min(p.B, 32u)) return;
     const uint D = p.D, B = p.B, D4 = D >> 2;
     const uint nthr = nsg * 32u;
     const long pp = long(p.pos[t]);
     const bool is_first = (p.flags & 2u) != 0u;
     const bool spec_mode = (p.flags & 256u) != 0u;
-    const uint ring_idx  = spec_mode ? ((p.spec_stream_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : t;
+    const uint ring_idx  = spec_mode ? ((p.spec_stream_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : min(t, 15u);
     const uint local_idx = spec_mode ? ((p.spec_local_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : 0u;
     const uint NS = p.N_blocks + (is_first ? 2u : 1u);
     device ushort* ring = dsb_select_ring(ring_idx, r0, r1, r2, r3, r4, r5, r6, r7,
@@ -2925,7 +2925,8 @@ template <uint R_CAP>
 static inline void dsb_loop_down_body(device const ushort* pair_s,
                                       device const uchar* wd, device const uchar* ws,
                                       device ushort* h_out,
-                                      uint q_down, uint R, uint K, uint G, uint s, uint g,
+                                      uint q_down, uint r_off, uint R_loc, uint R_tot,
+                                      uint K, uint G, uint s, uint g,
                                       uint tid, uint lane, uint sg, uint nsg,
                                       threadgroup float* red) {
     const uint k8 = K >> 3;
@@ -2940,7 +2941,7 @@ static inline void dsb_loop_down_body(device const ushort* pair_s,
             const uint4 wv = wr[i];
             #pragma unroll
             for (uint r = 0u; r < R_CAP; ++r) {
-                if (r < R) acc[r] += dsb_dot8_u4(wv, ((device const uint4*)(pair_s + ulong(r) * K))[i]);
+                if (r < R_loc) acc[r] += dsb_dot8_u4(wv, ((device const uint4*)(pair_s + ulong(r_off + r) * K))[i]);
             }
         }
     } else if (q_down == 3u) {
@@ -2949,7 +2950,7 @@ static inline void dsb_loop_down_body(device const ushort* pair_s,
             const uint4 wv = dsb_p12_load(pr, i);
             #pragma unroll
             for (uint r = 0u; r < R_CAP; ++r) {
-                if (r < R) acc[r] += dsb_dot8_u4(wv, ((device const uint4*)(pair_s + ulong(r) * K))[i]);
+                if (r < R_loc) acc[r] += dsb_dot8_u4(wv, ((device const uint4*)(pair_s + ulong(r_off + r) * K))[i]);
             }
         }
     } else {
@@ -2958,28 +2959,28 @@ static inline void dsb_loop_down_body(device const ushort* pair_s,
             const uint2 wv = wr[i];
             #pragma unroll
             for (uint r = 0u; r < R_CAP; ++r) {
-                if (r < R) acc[r] += dsb_fp8_dot8(wv, ((device const uint4*)(pair_s + ulong(r) * K))[i]);
+                if (r < R_loc) acc[r] += dsb_fp8_dot8(wv, ((device const uint4*)(pair_s + ulong(r_off + r) * K))[i]);
             }
         }
     }
 
     #pragma unroll
     for (uint r = 0u; r < R_CAP; ++r) {
-        if (r < R) {
+        if (r < R_loc) {
             const float sv = simd_sum(acc[r]);
             if (lane == 0u) red[r * 8u + sg] = sv;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < R) {
+    if (tid < R_loc) {
         float tot = 0.0f;
         for (uint q = 0u; q < nsg; ++q) tot += red[tid * 8u + q];
         if (q_down == 4u) tot *= ((device const float*)ws)[g] * 256.0f;
-        h_out[(ulong(s) * R + tid) * G + g] = dsb_f2bf(tot);
+        h_out[(ulong(s) * R_tot + (r_off + tid)) * G + g] = dsb_f2bf(tot);
     }
 }
 
-// Kernel 4 (v0.4.0): Zero-spill unrolled 4-SG K-split batched ctrl_down across R=1..16!
+// Kernel 4 (v0.5.0): Zero-spill unrolled 4-SG K-split batched ctrl_down across R=1..32 (two L1-hot 16-row passes for R=17..32)!
 // Grid: (G=64, S, 1), 128T.
 kernel void dspark_batch_loop_down(device const ushort* pair  [[buffer(0)]],
                                    device const uchar*  d0    [[buffer(1)]],
@@ -2996,26 +2997,39 @@ kernel void dspark_batch_loop_down(device const ushort* pair  [[buffer(0)]],
                                    uint  nsg  [[simdgroups_per_threadgroup]]) {
     const uint s = tg.y;
     const uint g = tg.x;
-    if (s >= p.S || g >= p.G) return;
+    const uint R = min(p.B, 32u);
+    if (s >= p.S || g >= p.G || R == 0u) return;
     device const uchar* wd = (s == 0u) ? d0 : ((s == 1u) ? d1 : d2);
     device const uchar* ws = (s == 0u) ? s0 : ((s == 1u) ? s1 : s2);
     const uint K   = 2u * p.D;
-    const uint R   = min(p.B, 16u);
     const uint tid = sg * 32u + lane;
     device const ushort* pair_s = pair + ulong(s) * R * K;
     threadgroup float red[16 * 8];
     if (R <= 4u) {
-        dsb_loop_down_body<4u>(pair_s, wd, ws, h_out, p.q_down, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        dsb_loop_down_body<4u>(pair_s, wd, ws, h_out, p.q_down, 0u, R, R, K, p.G, s, g, tid, lane, sg, nsg, red);
     } else if (R <= 8u) {
-        dsb_loop_down_body<8u>(pair_s, wd, ws, h_out, p.q_down, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        dsb_loop_down_body<8u>(pair_s, wd, ws, h_out, p.q_down, 0u, R, R, K, p.G, s, g, tid, lane, sg, nsg, red);
     } else if (R <= 12u) {
-        dsb_loop_down_body<12u>(pair_s, wd, ws, h_out, p.q_down, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        dsb_loop_down_body<12u>(pair_s, wd, ws, h_out, p.q_down, 0u, R, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+    } else if (R <= 16u) {
+        dsb_loop_down_body<16u>(pair_s, wd, ws, h_out, p.q_down, 0u, R, R, K, p.G, s, g, tid, lane, sg, nsg, red);
     } else {
-        dsb_loop_down_body<16u>(pair_s, wd, ws, h_out, p.q_down, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        dsb_loop_down_body<16u>(pair_s, wd, ws, h_out, p.q_down, 0u, 16u, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint R2 = R - 16u;
+        if (R2 <= 4u) {
+            dsb_loop_down_body<4u>(pair_s, wd, ws, h_out, p.q_down, 16u, R2, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        } else if (R2 <= 8u) {
+            dsb_loop_down_body<8u>(pair_s, wd, ws, h_out, p.q_down, 16u, R2, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        } else if (R2 <= 12u) {
+            dsb_loop_down_body<12u>(pair_s, wd, ws, h_out, p.q_down, 16u, R2, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        } else {
+            dsb_loop_down_body<16u>(pair_s, wd, ws, h_out, p.q_down, 16u, R2, R, K, p.G, s, g, tid, lane, sg, nsg, red);
+        }
     }
 }
 
-// Kernel 5a: Batched gain/forget + FP32 blend -> y_ws & partial ss_ws (zero atomic barriers). Grid: (72, S, 1), 256T.
+// Kernel 5a: Batched gain/forget + FP32 blend -> y_ws & partial ss_ws (zero atomic barriers, R <= 32). Grid: (72, S, 1), 256T.
 kernel void dspark_batch_loop_gf_y(device const float*  dest   [[buffer(0)]],
                                    device const float*  msg    [[buffer(1)]],
                                    device const ushort* h_in   [[buffer(2)]],
@@ -3040,10 +3054,10 @@ kernel void dspark_batch_loop_gf_y(device const float*  dest   [[buffer(0)]],
                                    uint  lane  [[thread_index_in_simdgroup]],
                                    uint  sg    [[simdgroup_index_in_threadgroup]],
                                    uint  nsg   [[simdgroups_per_threadgroup]]) {
-    threadgroup ushort h_tg[16 * 64];
-    threadgroup float  part[16 * 8];
+    threadgroup ushort h_tg[32 * 64];
+    threadgroup float  part[32 * 8];
     const uint s = tg.y, tx = tg.x, ntx = ngrid.x;
-    const uint D = p.D, R = min(p.B, 16u), G = p.G;
+    const uint D = p.D, R = min(p.B, 32u), G = p.G;
     const uint ds = (p.Sd == 1u) ? 0u : s;
     for (uint i = tid; i < R * G; i += 256u) h_tg[i] = h_in[ulong(s) * R * G + i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3130,7 +3144,7 @@ kernel void dspark_batch_loop_norm(device const float*  y_ws  [[buffer(0)]],
                                    uint  nsg  [[simdgroups_per_threadgroup]]) {
     const uint r = tg.x;
     const uint s = tg.y;
-    const uint R = min(p.B, 16u);
+    const uint R = min(p.B, 32u);
     if (r >= R || s >= p.S) return;
     const uint D = p.D, D4 = D >> 2;
     const uint ntx = (D + 31u) / 32u;
@@ -3190,12 +3204,12 @@ kernel void dspark_batch_loop_gf_y_norm(device const float*  dest   [[buffer(0)]
                                         uint  lane  [[thread_index_in_simdgroup]],
                                         uint  sg    [[simdgroup_index_in_threadgroup]],
                                         uint  nsg   [[simdgroups_per_threadgroup]]) {
-    threadgroup ushort h_tg[16 * 64];
-    threadgroup float  part[16 * 8];
+    threadgroup ushort h_tg[32 * 64];
+    threadgroup float  part[32 * 8];
     threadgroup uint   last_flag;
-    threadgroup float  inv_tg[16];
+    threadgroup float  inv_tg[32];
     const uint s = tg.y, tx = tg.x, ntx = ngrid.x;
-    const uint D = p.D, R = min(p.B, 16u), G = p.G;
+    const uint D = p.D, R = min(p.B, 32u), G = p.G;
     const uint ds = (p.Sd == 1u) ? 0u : s;
     for (uint i = tid; i < R * G; i += 256u) h_tg[i] = h_in[ulong(s) * R * G + i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3453,7 +3467,7 @@ template <uint R_CAP>
 static inline void dsb_route_logits_nc_body(device const ushort* x,
                                             device const ushort* router_w,
                                             device float*        logits,
-                                            uint R, uint D, uint E, uint e,
+                                            uint r_off, uint R_loc, uint D, uint E, uint e,
                                             uint tid, uint lane, uint sg, uint nsg,
                                             threadgroup float* red) {
     const uint k8 = D >> 3;
@@ -3466,25 +3480,25 @@ static inline void dsb_route_logits_nc_body(device const ushort* x,
         const uint4 wv = wr[i];
         #pragma unroll
         for (uint r = 0u; r < R_CAP; ++r) {
-            if (r < R) acc[r] += dsb_dot8_u4(wv, ((device const uint4*)(x + ulong(r) * D))[i]);
+            if (r < R_loc) acc[r] += dsb_dot8_u4(wv, ((device const uint4*)(x + ulong(r_off + r) * D))[i]);
         }
     }
     #pragma unroll
     for (uint r = 0u; r < R_CAP; ++r) {
-        if (r < R) {
+        if (r < R_loc) {
             const float sv = simd_sum(acc[r]);
             if (lane == 0u) red[r * 8u + sg] = sv;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < R) {
+    if (tid < R_loc) {
         float tot = 0.0f;
         for (uint q = 0u; q < nsg; ++q) tot += red[tid * 8u + q];
-        logits[ulong(tid) * E + e] = tot;
+        logits[ulong(r_off + tid) * E + e] = tot;
     }
 }
 
-// Kernel 6a (v0.4.0): Zero-spill 4-SG K-split batched router logits (`E=128` TGs saturating all 40 cores!).
+// Kernel 6a (v0.5.0): Zero-spill 4-SG K-split batched router logits (`E=128` TGs, R <= 32 via two L1-hot 16-row passes!).
 // Grid: (E=128, 1, 1), 128T (4 SGs splitting K=2304).
 kernel void dspark_batch_route_logits_nc(device const ushort*     x        [[buffer(0)]],
                                          device const ushort*     router_w [[buffer(1)]],
@@ -3494,22 +3508,35 @@ kernel void dspark_batch_route_logits_nc(device const ushort*     x        [[buf
                                          uint lane [[thread_index_in_simdgroup]],
                                          uint sg   [[simdgroup_index_in_threadgroup]],
                                          uint nsg  [[simdgroups_per_threadgroup]]) {
-    const uint R = min(p.B, 16u);
+    const uint R = min(p.B, 32u);
     if (e >= p.E || R == 0u) return;
     const uint tid = sg * 32u + lane;
     threadgroup float red[16 * 8];
     if (R <= 4u) {
-        dsb_route_logits_nc_body<4u>(x, router_w, logits, R, p.D, p.E, e, tid, lane, sg, nsg, red);
+        dsb_route_logits_nc_body<4u>(x, router_w, logits, 0u, R, p.D, p.E, e, tid, lane, sg, nsg, red);
     } else if (R <= 8u) {
-        dsb_route_logits_nc_body<8u>(x, router_w, logits, R, p.D, p.E, e, tid, lane, sg, nsg, red);
+        dsb_route_logits_nc_body<8u>(x, router_w, logits, 0u, R, p.D, p.E, e, tid, lane, sg, nsg, red);
     } else if (R <= 12u) {
-        dsb_route_logits_nc_body<12u>(x, router_w, logits, R, p.D, p.E, e, tid, lane, sg, nsg, red);
+        dsb_route_logits_nc_body<12u>(x, router_w, logits, 0u, R, p.D, p.E, e, tid, lane, sg, nsg, red);
+    } else if (R <= 16u) {
+        dsb_route_logits_nc_body<16u>(x, router_w, logits, 0u, R, p.D, p.E, e, tid, lane, sg, nsg, red);
     } else {
-        dsb_route_logits_nc_body<16u>(x, router_w, logits, R, p.D, p.E, e, tid, lane, sg, nsg, red);
+        dsb_route_logits_nc_body<16u>(x, router_w, logits, 0u, 16u, p.D, p.E, e, tid, lane, sg, nsg, red);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint R2 = R - 16u;
+        if (R2 <= 4u) {
+            dsb_route_logits_nc_body<4u>(x, router_w, logits, 16u, R2, p.D, p.E, e, tid, lane, sg, nsg, red);
+        } else if (R2 <= 8u) {
+            dsb_route_logits_nc_body<8u>(x, router_w, logits, 16u, R2, p.D, p.E, e, tid, lane, sg, nsg, red);
+        } else if (R2 <= 12u) {
+            dsb_route_logits_nc_body<12u>(x, router_w, logits, 16u, R2, p.D, p.E, e, tid, lane, sg, nsg, red);
+        } else {
+            dsb_route_logits_nc_body<16u>(x, router_w, logits, 16u, R2, p.D, p.E, e, tid, lane, sg, nsg, red);
+        }
     }
 }
 
-// Kernel 6b (v0.3.0): Parallel batched Top-K router weights (1 TG per row -> B parallel SGs, ZERO wasted union!).
+// Kernel 6b (v0.5.0): Parallel batched Top-K router weights (1 TG per row -> R<=32 parallel SGs, ZERO wasted union!).
 // Grid: (B, 1, 1), 32T (1 SG/row).
 kernel void dspark_batch_topk_only(device const float*      logits         [[buffer(0)]],
                                    device const float*      router_bias    [[buffer(1)]],
@@ -3518,7 +3545,7 @@ kernel void dspark_batch_topk_only(device const float*      logits         [[buf
                                    constant DsbRouteParams& p              [[buffer(4)]],
                                    uint r    [[threadgroup_position_in_grid]],
                                    uint lane [[thread_index_in_simdgroup]]) {
-    const uint R = min(p.B, 16u);
+    const uint R = min(p.B, 32u);
     if (r >= R) return;
     const uint NJ = (p.E + 31u) / 32u;
     float raw_l[4], sel[4];
@@ -3598,13 +3625,13 @@ kernel void dspark_batch_conv_next_mix_fused(
     uint lane [[thread_index_in_simdgroup]],
     uint sg   [[simdgroup_index_in_threadgroup]],
     uint nsg  [[simdgroups_per_threadgroup]]) {
-    if (t >= p.B) return;
+    if (t >= min(p.B, 32u)) return;
     const uint D = p.D, B = p.B, D4 = D >> 2;
     const uint nthr = nsg * 32u;
     const long pp = long(p.pos[t]);
     const bool is_first = (p.flags & 4u) != 0u;
     const bool spec_mode = (p.flags & 256u) != 0u;
-    const uint ring_idx  = spec_mode ? ((p.spec_stream_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : t;
+    const uint ring_idx  = spec_mode ? ((p.spec_stream_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : min(t, 15u);
     const uint local_idx = spec_mode ? ((p.spec_local_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : 0u;
     device ushort* ring = dsb_select_ring(ring_idx, r0, r1, r2, r3, r4, r5, r6, r7,
                                           r8, r9, r10, r11, r12, r13, r14, r15);

@@ -33,12 +33,26 @@ struct TreeVerifyOutput {
     uint32_t eos_hit      = 0u;
 };
 
+// Per-stream parameters for heterogeneous batched Mode B + Greedy verification (`B <= 16, R_total <= 32`).
+struct BatchedModeBStreamParams {
+    uint32_t row_offset   = 0u;
+    uint32_t row_count    = 1u;
+    uint32_t pos0         = 0u;
+    uint32_t cand_row_off = UINT32_MAX; // UINT32_MAX => 1-pt flat_draft_probs
+    float    temperature  = 0.0f;       // 0.0f => exact greedy verify in the same mixed batch
+    float    min_p        = 0.0f;
+    float    top_p        = 1.0f;
+    int32_t  top_k        = 0;
+    uint64_t philox_seed  = 0ULL;
+    bool     ignore_eos   = false;
+};
+
 class GpuSampler {
 public:
     GpuSampler() = default;
     ~GpuSampler() = default;
 
-    Status init(MetalDevice& device, uint32_t max_verify_rows = 16, uint32_t max_prompt_logprobs_chunk = 256);
+    Status init(MetalDevice& device, uint32_t max_verify_rows = 32, uint32_t max_prompt_logprobs_chunk = 256);
 
     // KernelRegistry Worker-4 methods:
     void encode_sample_or_verify(MetalCommandStream& s, const SamplerDispatch& p);
@@ -85,7 +99,23 @@ public:
                                       const BufferView& flat_draft_ids,
                                       const BufferView& out_feedback_slots);
 
+    // Fast batched heterogeneous zero-bias Mode B + mixed Greedy speculative verify (`B <= 16, R_total <= 32`).
+    void encode_batched_mode_b_verify(MetalCommandStream& s,
+                                      const BufferView& logits,
+                                      uint32_t total_rows,
+                                      uint32_t num_streams,
+                                      const BatchedModeBStreamParams* streams,
+                                      float softcap,
+                                      uint32_t row_ignore_eos_mask,
+                                      const BufferView& flat_draft_ids,
+                                      const BufferView& flat_draft_probs,
+                                      const BufferView& cand_ids,
+                                      const BufferView& cand_probs,
+                                      uint32_t cand_stride,
+                                      const BufferView& out_feedback_slots);
+
     bool has_verify_batch() const noexcept { return has_verify_batch_; }
+    bool has_verify_mode_b_batch() const noexcept { return has_verify_mode_b_batch_; }
     bool has_verify_ext() const noexcept { return has_verify_ext_; }
     bool has_verify_tree() const noexcept { return has_verify_tree_; }
     BufferView verify_ext_tokens() const noexcept { return scratch_verify_ext_tokens_.view(); }
@@ -106,7 +136,7 @@ private:
                                  bool need_softmax_stats);
 
     bool     initialized_              = false;
-    uint32_t max_verify_rows_          = 16;
+    uint32_t max_verify_rows_          = 32;
     uint32_t max_plp_chunk_            = 256;
     uint32_t tree_meta_cursor_         = 0;
 
@@ -123,12 +153,17 @@ private:
     MetalPipeline pl_verify_mode_b_;
     MetalPipeline pl_verify_tree_mode_b_;
     MetalPipeline pl_verify_emit_batch_;
+    MetalPipeline pl_softmax_batch_s1_;
+    MetalPipeline pl_filter_batch_;
+    MetalPipeline pl_pick_batch_s1_;
+    MetalPipeline pl_verify_mode_b_batch_;
     MetalPipeline pl_plp_s1_;
     MetalPipeline pl_plp_s2_;
-    bool          has_verify_batch_  = false;
-    bool          has_verify_ext_    = false;
-    bool          has_verify_mode_b_ = false;
-    bool          has_verify_tree_   = false;
+    bool          has_verify_batch_        = false;
+    bool          has_verify_mode_b_batch_ = false;
+    bool          has_verify_ext_          = false;
+    bool          has_verify_mode_b_       = false;
+    bool          has_verify_tree_         = false;
 
     // Pre-allocated static scratch buffers (zero runtime allocations!)
     MetalBuffer scratch_work_logits_;       // [max_verify_rows, 200058] F32

@@ -310,11 +310,13 @@ public:
                                     int32_t* out_draft_ids,
                                     float* out_draft_probs,
                                     uint32_t* out_draft_ks,
-                                    std::function<void()> on_gpu_in_flight = nullptr);
+                                    std::function<void()> on_gpu_in_flight = nullptr,
+                                    const float* per_stream_temps = nullptr,
+                                    const uint64_t* per_stream_seeds = nullptr);
 
     void reset_dflash_slot(uint32_t slot_idx, uint32_t valid_pos_lo = 0u) noexcept;
 
-    // Batched speculative verification for `B=2..4` streams (`sum(1 + draft_ks[b]) <= 16`).
+    // Batched speculative verification for `B=2..16` streams (`sum(1 + draft_ks[b]) <= 32`).
     Status run_batched_spec_verify_step(SequenceKVState* const* slots,
                                         const int32_t* anchor_tokens,
                                         const uint32_t* positions,
@@ -327,7 +329,9 @@ public:
                                         ForwardTraceStats* out_trace = nullptr,
                                         bool defer_dspark_ingest = true,
                                         uint32_t capture_dspark_mask = 0u,
-                                        std::function<void()> on_gpu_in_flight = nullptr);
+                                        std::function<void()> on_gpu_in_flight = nullptr,
+                                        const float* flat_draft_probs = nullptr,
+                                        const uint32_t* cand_row_offsets = nullptr);
 
     // Ingest committed target taps `[0..num_commit)` from `tap_bufs_` (at `tap_row_offset`) into DSpark ctx_kv & f_rnn.
     void encode_commit_dspark_taps(SequenceKVState& slot,
@@ -386,7 +390,9 @@ private:
                                  ForwardTraceStats* out_trace,
                                  bool defer_dspark_ingest,
                                  uint32_t capture_dspark_mask,
-                                 std::function<void()> on_gpu_in_flight);
+                                 std::function<void()> on_gpu_in_flight,
+                                 const float* flat_draft_probs = nullptr,
+                                 const uint32_t* cand_row_offsets = nullptr);
 
     EngineConfig         cfg_;
     const DynamoWeights& weights_;
@@ -416,11 +422,15 @@ private:
     MetalPipeline pl_batch_conv_next_mix_;
     MetalPipeline pl_batch_attn_m1_h24_;
     MetalPipeline pl_batch_attn_m1_g3_;
+    MetalPipeline pl_batch_attn_mr2_g3_;
+    MetalPipeline pl_batch_attn_mr4_g3_;
     bool          has_batch_pipelines_        = false;
     bool          has_batch_loop_fused_norm_  = false;
     bool          has_batch_route_split_      = false;
     bool          has_batch_attn_h24_         = false;
     bool          has_batch_attn_g3_          = false;
+    bool          has_batch_attn_mr2_g3_      = false;
+    bool          has_batch_attn_mr4_g3_      = false;
     bool          batch_weights_supported_    = false;
 
     MetalBuffer   batch_pair_buf_;

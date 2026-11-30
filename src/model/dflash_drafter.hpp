@@ -74,13 +74,17 @@ struct DFlashBatchedDraftDispatch {
     BufferView      out_draft_probs;  // [B, max_k] F32
     BufferView      out_draft_k;      // [B] U32
     uint32_t        B           = 0;  // 1..16
-    uint32_t        max_k       = 0;  // B * (max_k + 1) <= 16
+    uint32_t        max_k       = 0;  // B * (max_k + 1) <= 32
     uint32_t        slot_idxs[16]{};
     uint32_t        anchor_pos[16]{};
     int32_t         anchor_tok[16]{};
     float           temperature     = 0.0f;
     uint64_t        rng_seed        = 0ULL;
     uint32_t        ignore_eos_mask = 0u;
+    // v0.5.0 per-stream sampling parameters for heterogeneous batched Mode B (B=2..16).
+    bool            use_per_stream_sampling = false;
+    float           stream_temp[16]{};
+    uint64_t        stream_seed[16]{};
 };
 
 struct DFlashTreeConfig {
@@ -192,7 +196,7 @@ public:
     // Encode full DFlash2 block-diffusion draft pass + unembed + CandidateSelector in ONE CB!
     void encode_draft(MetalCommandStream& s, const DFlashDraftDispatch& p);
 
-    // Encode B=1..4 concurrent DFlash2 block-diffusion passes sharing one weight pass!
+    // Encode B=1..16 concurrent DFlash2 block-diffusion passes sharing one weight pass (`B*(K+1) <= 32`)!
     void encode_draft_batched(MetalCommandStream& s, const DFlashBatchedDraftDispatch& p);
 
     // Encode solo DFlash2 block-diffusion pass + adaptive multi-branch tree selection in ONE CB!
@@ -210,6 +214,7 @@ public:
     QuantWeightView select_head_weight() const noexcept;
 
     bool       has_cand_probs() const noexcept { return has_cand_probs_; }
+    bool       has_cand_probs_batch() const noexcept { return has_cand_probs_batch_; }
     bool       has_tree_build() const noexcept { return has_tree_build_; }
     bool       has_compact_taps() const noexcept { return has_compact_taps_; }
     BufferView cand_ids_view()  const noexcept { return scratch_cand_ids_.view(); }
@@ -420,12 +425,14 @@ private:
     MetalPipeline pl_top16_fused_;
     MetalPipeline pl_cand_select_;
     MetalPipeline pl_cand_select_probs_;
+    MetalPipeline pl_cand_select_probs_batch_;
     MetalPipeline pl_tree_build_;
     MetalPipeline pl_compact_taps_;
     MetalPipeline pl_remap_shortlist_;
-    bool          has_cand_probs_   = false;
-    bool          has_tree_build_   = false;
-    bool          has_compact_taps_ = false;
+    bool          has_cand_probs_       = false;
+    bool          has_cand_probs_batch_ = false;
+    bool          has_tree_build_       = false;
+    bool          has_compact_taps_     = false;
 
     MetalBuffer   ingest_kv_w_;        // [5 * 2 * kv_dim, H] packed K/V projections across 5 layers
     MetalBuffer   ingest_kv_sc_;       // scales for ingest_kv_w_
