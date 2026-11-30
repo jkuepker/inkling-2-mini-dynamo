@@ -283,6 +283,8 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_quant", &pso_decode_chunked_quant_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_chunked_quant_tree", &pso_decode_chunked_quant_tree_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_m1_quant", &pso_decode_m1_quant_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2_quant", &pso_decode_mr2_quant_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2g_quant", &pso_decode_mr2g_quant_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2", &pso_decode_mr2_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr", &pso_decode_mr_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr_tree", &pso_decode_mr_tree_));
@@ -1475,13 +1477,23 @@ void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnD
     // 2. Single-launch chunked GQA path for Quantized & WHT-128 KV (`Q8_B32`, `WHT_KQ8B16_VQ8B32`, `WHT_KQ8B16_VQ4B32`)
     if (!kLegacyAttn && p.kv_dtype != KVDtype::BF16 && R <= 16u) {
         const uint32_t kChunk = 128u;
-        const bool use_mr8 = (!kAttnOld8x16) && (R >= 3u) &&
+        const bool use_mr2q = (!kAttnOld8x16) && (R >= 2u) && (R <= 8u) && !has_tree && !interleaved_pq && !interleaved_kv;
+        const bool use_mr8 = (!kAttnOld8x16) && !use_mr2q && (R >= 3u) &&
                              (max_pos_all >= 512u) && (p.is_full_visit || ap.window >= 512u);
-        const bool use_mr4 = (!kAttnOld8x16) && !use_mr8 && (R >= 2u);
+        const bool use_mr4 = (!kAttnOld8x16) && !use_mr2q && !use_mr8 && (R >= 2u);
         const bool use_m1_fast = (!kAttnOld8x16) && (R == 1u) && !has_tree && !interleaved_pq && !interleaved_kv;
 
         uint32_t max_ch = 1u;
-        if (use_mr8) {
+        if (use_mr2q) {
+            for (uint32_t rg = 0; rg < ceil_div(R, 2u); ++rg) {
+                const uint32_t r0 = rg * 2u;
+                const uint32_t r1 = std::min(R - 1u, r0 + 1u);
+                const uint32_t mn = std::min(ap.pos_lane[r0], ap.pos_lane[r1]);
+                const uint32_t mx = std::max(ap.pos_lane[r0], ap.pos_lane[r1]);
+                const uint32_t lo = (p.is_full_visit || mn + 1u <= ap.window) ? 0u : (mn + 1u - ap.window);
+                max_ch = std::max(max_ch, mx / kChunk - lo / kChunk + 1u);
+            }
+        } else if (use_mr8) {
             for (uint32_t rg = 0; rg < ceil_div(R, 8u); ++rg) {
                 const uint32_t r0 = rg * 8u;
                 const uint32_t r1 = std::min(R - 1u, r0 + 7u);
@@ -1512,8 +1524,9 @@ void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnD
                 max_ch = std::max(max_ch, pos / kChunk - lo / kChunk + 1u);
             }
         }
+        const bool run_mr2q = use_mr2q && (max_ch >= 2u);
         const bool run_mr4 = use_mr4 && (Hk * ceil_div(R, 4u) * max_ch >= 32u);
-        if (use_mr4 && !run_mr4) {
+        if ((use_mr4 && !run_mr4) || (use_mr2q && !run_mr2q)) {
             max_ch = 1u;
             for (uint32_t r = 0; r < R; ++r) {
                 const uint32_t pos = ap.pos_lane[r];
@@ -1568,13 +1581,21 @@ void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnD
         };
         static const uint32_t kMaxZq = []() -> uint32_t {
             const char* e = std::getenv("DYNAMO_ATTN_MAX_Z");
-            return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 18u;
+            return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 64u;
         }();
         static const uint32_t kMaxZMrq = []() -> uint32_t {
             const char* e = std::getenv("DYNAMO_ATTN_MAX_Z_MRQ");
-            return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 40u;
+            return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 80u;
         }();
-        if (use_mr8) {
+        if (run_mr2q) {
+            if (R == 2u) {
+                s.dispatch_threadgroups(pso_decode_mr2_quant_, Hk, 1u, std::min<uint32_t>(max_ch, 256u), 512, 1, 1, bufs, 25, &ap, sizeof(ap));
+            } else {
+                const uint32_t n_rg  = ceil_div(R, 2u);
+                const uint32_t z_cap = std::max<uint32_t>(8u, kMaxZMrq / n_rg);
+                s.dispatch_threadgroups(pso_decode_mr2g_quant_, Hk, n_rg, std::min(max_ch, z_cap), 512, 1, 1, bufs, 25, &ap, sizeof(ap));
+            }
+        } else if (use_mr8) {
             s.dispatch_threadgroups(has_tree ? pso_decode_mr8_quant_tree_ : pso_decode_mr8_quant_,
                                     Hk, ceil_div(R, 8u), std::min(max_ch, kMaxZMrq), 512, 1, 1, bufs, 25, &ap, sizeof(ap));
         } else if (run_mr4) {

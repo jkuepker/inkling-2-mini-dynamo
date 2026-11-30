@@ -447,6 +447,8 @@ private:
     MetalPipeline pso_decode_chunked_quant_;
     MetalPipeline pso_decode_chunked_quant_tree_;
     MetalPipeline pso_decode_m1_quant_;
+    MetalPipeline pso_decode_mr2_quant_;
+    MetalPipeline pso_decode_mr2g_quant_;
     MetalPipeline pso_decode_mr2_;
     MetalPipeline pso_decode_mr_;
     MetalPipeline pso_decode_mr_tree_;
