@@ -153,6 +153,17 @@ public:
     bool use_embed_norm() const noexcept { return use_embed_norm_; }
     uint32_t shortlist_vocab() const noexcept { return shortlist_vocab_; }
     bool loaded_nvfp4_qat() const noexcept { return loaded_nvfp4_qat_; }
+    const char* prec_name() const noexcept {
+        switch (mlp_prec_) {
+            case DFlashWeightPrec::NVFP4_G16:  return "nvfp4_g16";
+            case DFlashWeightPrec::INT4_G32:   return "int4_g32";
+            case DFlashWeightPrec::INT4_G64:   return "int4_g64";
+            case DFlashWeightPrec::INT4_PERROW:return "int4_perrow";
+            case DFlashWeightPrec::INT8:       return "int8";
+            case DFlashWeightPrec::BF16:       return "bf16";
+        }
+        return "unknown";
+    }
 
     // Set target unembed options (FP8 Screen/PerRow & NVFP4 draft sidecar) once loaded.
     void bind_target_heads(const QuantWeightView& fp8_unembed,
@@ -210,7 +221,7 @@ public:
     DFlashTreePlan read_tree_plan(uint32_t pos0, uint32_t trunk_k) const noexcept;
 
 private:
-    enum class DFlashWeightPrec : uint8_t { INT4_G64 = 0, INT4_PERROW = 1, INT8 = 2, BF16 = 3, INT4_G32 = 4 };
+    enum class DFlashWeightPrec : uint8_t { INT4_G64 = 0, INT4_PERROW = 1, INT8 = 2, BF16 = 3, INT4_G32 = 4, NVFP4_G16 = 5 };
 
     struct ConvWeights {
         MetalBuffer kp_w;       // [2*K*G, H] INT4_G64([G,4,H]), INT8 or BF16
@@ -222,14 +233,18 @@ private:
         MetalBuffer ln2;        // [H] BF16
         MetalBuffer q_norm;     // [hd] BF16
         MetalBuffer k_norm;     // [hd] BF16
-        MetalBuffer qkv_w;      // [(n_q + 2*n_kv)*hd, H] INT4, INT8 or BF16
-        MetalBuffer qkv_sc;     // scales F32
-        MetalBuffer o_w;        // [H, n_q*hd] INT4, INT8 or BF16
-        MetalBuffer o_sc;       // scales F32
-        MetalBuffer gu_w;       // [2*I, H] INT4, INT8 or BF16 (gate | up)
-        MetalBuffer gu_sc;      // scales F32
-        MetalBuffer down_w;     // [H, I] INT4, INT8 or BF16
-        MetalBuffer down_sc;    // scales F32
+        MetalBuffer qkv_w;      // [(n_q + 2*n_kv)*hd, H] NVFP4_G16, INT4, INT8 or BF16
+        MetalBuffer qkv_sc;     // scales F32 (or U8 FP8 E4M3 [N, K/16] for NVFP4_G16)
+        MetalBuffer o_w;        // [H, n_q*hd] NVFP4_G16, INT4, INT8 or BF16
+        MetalBuffer o_sc;       // scales F32 (or U8 FP8 E4M3 [N, K/16] for NVFP4_G16)
+        MetalBuffer gu_w;       // [2*I, H] NVFP4_G16, INT4, INT8 or BF16 (gate | up)
+        MetalBuffer gu_sc;      // scales F32 (or U8 FP8 E4M3 [2*I, H/16] for NVFP4_G16)
+        MetalBuffer down_w;     // [H, I] NVFP4_G16, INT4, INT8 or BF16
+        MetalBuffer down_sc;    // scales F32 (or U8 FP8 E4M3 [H, I/16] for NVFP4_G16)
+        float       qkv_sc2[3] = {1.0f, 1.0f, 1.0f}; // ModelOpt NVFP4 scale_2 for q, k, v
+        float       o_sc2      = 1.0f;
+        float       gu_sc2[2]  = {1.0f, 1.0f};       // ModelOpt NVFP4 scale_2 for gate, up
+        float       down_sc2   = 1.0f;
         ConvWeights aconv;
         ConvWeights mconv;
     };
@@ -254,7 +269,10 @@ private:
                        bool out_f32 = false,
                        bool add_residual = false,
                        uint32_t w_row_offset = 0,
-                       uint32_t w_row_total = 0);
+                       uint32_t w_row_total = 0,
+                       const float* sc2 = nullptr,
+                       uint32_t seg0_n = 0,
+                       uint32_t seg1_n = 0);
 
     void encode_draft_batched_impl(MetalCommandStream& s,
                                    const DFlashBatchedDraftDispatch& p,
@@ -331,11 +349,15 @@ private:
     MetalPipeline pl_lin_int4_;
     MetalPipeline pl_lin_int8_;
     MetalPipeline pl_lin_bf16_;
+    MetalPipeline pl_lin_nvfp4_;
     MetalPipeline pl_swiglu_int4_g64_;
     MetalPipeline pl_swiglu_int4_slim_;
     MetalPipeline pl_swiglu_int4_;
     MetalPipeline pl_swiglu_int8_;
     MetalPipeline pl_swiglu_bf16_;
+    MetalPipeline pl_swiglu_nvfp4_;
+    MetalPipeline pl_pcn_ss_nvfp4_;
+    bool          has_nvfp4_body_   = false;
     bool          has_int4_nax_     = false;
     bool          has_int4_g64_nax_ = false;
     bool          has_kp_int8_      = false;

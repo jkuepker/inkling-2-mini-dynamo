@@ -750,9 +750,12 @@ void OpenAiApiHandler::handle_server_info(HttpResponse* resp) {
     const std::string dflash_dir = !launch_meta_.dflash_model.empty()
                                        ? launch_meta_.dflash_model
                                        : (env_dflash_dir ? std::string(env_dflash_dir) : std::string());
-    const std::string dflash_prec = !launch_meta_.dflash_prec.empty()
-                                        ? launch_meta_.dflash_prec
-                                        : (env_dflash_prec ? std::string(env_dflash_prec) : std::string("int4_g32"));
+    const std::string dflash_prec = !info.dflash_prec.empty()
+                                        ? info.dflash_prec
+                                        : (!launch_meta_.dflash_prec.empty()
+                                               ? launch_meta_.dflash_prec
+                                               : (env_dflash_prec ? std::string(env_dflash_prec)
+                                                                  : std::string("int4_g32")));
     uint32_t eff_spec_k = info.spec_max_k;
     if (launch_meta_.dflash_k > 0) {
         eff_spec_k = launch_meta_.dflash_k;

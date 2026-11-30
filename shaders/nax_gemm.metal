@@ -3142,3 +3142,259 @@ kernel void nax_mx_moe_dn_f16_m96(device half*             mid_sorted [[buffer(0
         }
     }
 }
+
+// ============================================================================
+// 7. v0.3.0 40-Core Saturating `BM=16, BN=32, BK=64, LD=64` Dense NAX (2-SG K-Split)
+//    - Exact `8 KiB` double-buffered `Ws` (4 TGs/core = 8 SGs/core)
+//    - `wo_ud`: 72 TGs; `inproj_main`: 256 TGs — 0% idle SGs for `B=16` & `R=16` verify!
+//    - `uint4` 16B coalesced weight loads + `fetch(kb+1) -> NAX MMA -> decode` software pipelining
+// ============================================================================
+template <uint WMODE>
+inline void nax_dense_m16_bn32_tile(device const ushort* X,
+                                    device const uchar*  W,
+                                    device const uchar*  S_bytes,
+                                    device const float*  amax_or_scales,
+                                    device ushort*       Y,
+                                    threadgroup bfloat*  Ws,
+                                    uint M, uint seg_N, uint K,
+                                    uint wrow_off, uint m0, uint n0,
+                                    uint scale_mode, uint sub_idx, float outer_denom,
+                                    uint tid, uint sg, uint lane) {
+    constexpr uint BM = 16u, BN = 32u, BK = 64u, LD = 64u, B_STRIDE = BN * LD;
+    const uint rows = min(BM, M - m0);
+    const short2 sc = nax_frag16_coord(lane);
+
+    const uint r0_loc = min(uint(sc.y), rows - 1u);
+    const uint r1_loc = min(8u + uint(sc.y), rows - 1u);
+    const uint x_off0 = (m0 + r0_loc) * K + uint(sc.x);
+    const uint x_off1 = (m0 + r1_loc) * K + uint(sc.x);
+
+    const uint br    = tid >> 1;      // 0..31
+    const uint hk    = tid & 1u;      // 0..1 (32 K-elements per half)
+    const uint wcol  = n0 + br;
+    const bool w_ok  = (wcol < seg_N);
+    const ulong gr   = ulong(wrow_off) + ulong(min(wcol, seg_N - 1u));
+    const uint b_off = br * LD + hk * 32u;
+
+    device const uchar* wp_row = (WMODE == NAX_W_NVFP4) ? (W + gr * (K >> 1) + hk * 16u) : (W + gr * K + hk * 32u);
+    device const uchar* sp_row = (WMODE == NAX_W_NVFP4) ? (S_bytes + gr * (K >> 4) + hk * 2u) : nullptr;
+    const bool w_a16 = ((ulong(wp_row) & 15ul) == 0ul);
+    const bool s_a2  = (WMODE == NAX_W_NVFP4) && ((ulong(sp_row) & 1ul) == 0ul);
+
+    auto fetch_b = [&](uint kb, thread uint4& raw0, thread uint4& raw1, thread uint& sc2) {
+        if (w_ok) {
+            if constexpr (WMODE == NAX_W_NVFP4) {
+                device const uchar* wp = wp_row + kb * 32u;
+                if (w_a16) {
+                    raw0 = *(device const uint4*)wp;
+                } else {
+                    const uint2 a = uint2(*(device const packed_uint2*)wp);
+                    const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+                    raw0 = uint4(a.x, a.y, b.x, b.y);
+                }
+                const uint si = kb * 4u;
+                sc2 = s_a2 ? uint(*(device const ushort*)(sp_row + si))
+                           : (uint(sp_row[si]) | (uint(sp_row[si + 1u]) << 8));
+            } else {
+                device const uchar* wp = wp_row + kb * 64u;
+                if (w_a16) {
+                    raw0 = *(device const uint4*)wp;
+                    raw1 = *(device const uint4*)(wp + 16u);
+                } else {
+                    const uint2 a = uint2(*(device const packed_uint2*)wp);
+                    const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+                    const uint2 c = uint2(*(device const packed_uint2*)(wp + 16u));
+                    const uint2 d = uint2(*(device const packed_uint2*)(wp + 24u));
+                    raw0 = uint4(a.x, a.y, b.x, b.y);
+                    raw1 = uint4(c.x, c.y, d.x, d.y);
+                }
+            }
+        }
+    };
+    auto decode_b = [&](uint4 raw0, uint4 raw1, uint sc2, threadgroup bfloat* Ws_buf) {
+        threadgroup bfloat* dp = Ws_buf + b_off;
+        if (w_ok) {
+            if constexpr (WMODE == NAX_W_NVFP4) {
+                nv_decode_block16_to_bf16(uint2(raw0.x, raw0.y), sc2 & 0xFFu, dp);
+                nv_decode_block16_to_bf16(uint2(raw0.z, raw0.w), sc2 >> 8,    dp + 16u);
+            } else {
+                fp8_decode_block16_to_bf16(raw0, dp);
+                fp8_decode_block16_to_bf16(raw1, dp + 16u);
+            }
+        } else {
+            threadgroup uint4* zp = (threadgroup uint4*)dp;
+            zp[0] = uint4(0u); zp[1] = uint4(0u); zp[2] = uint4(0u); zp[3] = uint4(0u);
+        }
+    };
+
+    vec<float, 8> D0 = vec<float, 8>(0.0f);
+    vec<float, 8> D1 = vec<float, 8>(0.0f);
+
+    uint4 raw0_cur = uint4(0u), raw1_cur = uint4(0u);
+    uint4 raw0_nxt = uint4(0u), raw1_nxt = uint4(0u);
+    uint  sc_cur   = 0u,        sc_nxt   = 0u;
+    fetch_b(0u, raw0_cur, raw1_cur, sc_cur);
+    decode_b(raw0_cur, raw1_cur, sc_cur, Ws);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n_steps = K / BK;
+    device const bfloat* x_bf = (device const bfloat*)X;
+    const uint sg_k_off = sg * 32u;
+
+    for (uint kb = 0u; kb < n_steps; ++kb) {
+        const bool more = (kb + 1u < n_steps);
+        if (more) fetch_b(kb + 1u, raw0_nxt, raw1_nxt, sc_nxt);
+
+        const threadgroup bfloat* wb = Ws + (kb & 1u) * B_STRIDE + sg_k_off;
+        vec<bfloat, 8> B0[2], B1[2];
+        nax_load_b16x32<LD>(wb, sc, B0, B1);
+        const uint k_base = kb * BK + sg_k_off;
+        const device bfloat* xp0 = x_bf + x_off0 + k_base;
+        const device bfloat* xp1 = x_bf + x_off1 + k_base;
+        const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+        const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+        const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+        const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+        vec<bfloat, 8> A0, A1;
+        _Pragma("clang loop unroll(full)")
+        for (short c = 0; c < 4; ++c) {
+            A0[c] = a00[c]; A0[4 + c] = a10[c];
+            A1[c] = a01[c]; A1[4 + c] = a11[c];
+        }
+        nax_mma_bf16_16x32x16(D0, D1, A0, B0[0], B1[0]);
+        nax_mma_bf16_16x32x16(D0, D1, A1, B0[1], B1[1]);
+
+        if (more) {
+            decode_b(raw0_nxt, raw1_nxt, sc_nxt, Ws + ((kb + 1u) & 1u) * B_STRIDE);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    // Reduce sg 1's partial sum into sg 0 via reused Ws (2,048 B <= 8,192 B)
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* red_buf = (threadgroup float*)Ws;
+    if (sg == 1u) {
+        _Pragma("clang loop unroll(full)")
+        for (short j = 0; j < 8; ++j) {
+            red_buf[lane * 16u + uint(j)]      = D0[j];
+            red_buf[lane * 16u + 8u + uint(j)] = D1[j];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        _Pragma("clang loop unroll(full)")
+        for (short j = 0; j < 8; ++j) {
+            D0[j] += red_buf[lane * 16u + uint(j)];
+            D1[j] += red_buf[lane * 16u + 8u + uint(j)];
+        }
+        device bfloat* y_bf = (device bfloat*)Y;
+        const float gs_scalar = (WMODE == NAX_W_NVFP4)
+            ? ((scale_mode == 2u) ? 1.0f : nv_global_scale(amax_or_scales[(scale_mode == 1u) ? sub_idx : 0u], outer_denom))
+            : ((scale_mode != 0u) ? 256.0f : (amax_or_scales[0] * 256.0f));
+        const bool per_col_scale = (WMODE == NAX_W_NVFP4) ? (scale_mode == 2u) : (scale_mode != 0u);
+        const vec<float, 8> Dpair[2] = {D0, D1};
+
+        _Pragma("clang loop unroll(full)")
+        for (uint q = 0u; q < 2u; ++q) {
+            const uint col_base = n0 + q * 16u + uint(sc.x);
+            if (col_base >= seg_N) continue;
+            float sc4[4];
+            _Pragma("clang loop unroll(full)")
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint cc = min(col_base + c, seg_N - 1u);
+                if (per_col_scale) {
+                    const uint gr_c = wrow_off + cc;
+                    sc4[c] = (WMODE == NAX_W_NVFP4)
+                        ? nv_global_scale(amax_or_scales[gr_c], outer_denom)
+                        : (amax_or_scales[gr_c] * 256.0f);
+                } else {
+                    sc4[c] = gs_scalar;
+                }
+            }
+            const bool full4 = (col_base + 4u <= seg_N) && ((seg_N & 3u) == 0u);
+            _Pragma("clang loop unroll(full)")
+            for (uint h = 0u; h < 2u; ++h) {
+                const uint r_loc = h * 8u + uint(sc.y);
+                if (r_loc < rows) {
+                    device bfloat* yp = y_bf + ulong(m0 + r_loc) * seg_N + col_base;
+                    if (full4) {
+                        vec<bfloat, 4> o4;
+                        _Pragma("clang loop unroll(full)")
+                        for (short c = 0; c < 4; ++c) o4[c] = bfloat(Dpair[q][short(h * 4u) + c] * sc4[c]);
+                        *(device vec<bfloat, 4>*)yp = o4;
+                    } else {
+                        _Pragma("clang loop unroll(full)")
+                        for (uint c = 0u; c < 4u; ++c) {
+                            if (col_base + c < seg_N) yp[c] = bfloat(Dpair[q][short(h * 4u) + short(c)] * sc4[c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#define DEFINE_NAX_DENSE_M16_BN32(NAME, WMODE)                                                   \
+kernel void NAME(device const uchar*     W      [[buffer(0)]],                                   \
+                 device const uchar*     S_b    [[buffer(1)]],                                   \
+                 device const float*     amax_s [[buffer(2)]],                                   \
+                 device const ushort*    X      [[buffer(3)]],                                   \
+                 device const ushort*    G      [[buffer(4)]],                                   \
+                 device ushort*          Y      [[buffer(5)]],                                   \
+                 constant NaxGemmParams& p      [[buffer(6)]],                                   \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    (void)G;                                                                                     \
+    alignas(16) threadgroup bfloat Ws[2u * 32u * 64u];                                           \
+    const uint m0 = tg.y * 16u, n0 = tg.x * 32u;                                                 \
+    if (m0 >= p.m || n0 >= p.n) return;                                                          \
+    const uint smode = ((WMODE) == NAX_W_FP8_PERROW) ? ((p.flags & 2u) ? 1u : 0u)                \
+                                                     : ((p.flags & 4u) ? 2u : 0u);               \
+    nax_dense_m16_bn32_tile<WMODE>(X, W, S_b, amax_s, Y, Ws,                                     \
+                                   p.m, p.n, p.k, 0u, m0, n0,                                    \
+                                   smode, 0u, p.outer_denom, tid, sg, lane);                     \
+}
+
+DEFINE_NAX_DENSE_M16_BN32(nax_gemm_nvfp4_bf16_m16, NAX_W_NVFP4)
+DEFINE_NAX_DENSE_M16_BN32(nax_gemm_fp8_bf16_m16,   NAX_W_FP8_PERROW)
+
+#define DEFINE_NAX_INPROJ_MAIN_M16_BN32(NAME, WMODE)                                             \
+kernel void NAME(device const uchar*       W        [[buffer(0)]],                               \
+                 device const uchar*       S_b      [[buffer(1)]],                               \
+                 device const float*       amax_s   [[buffer(2)]],                               \
+                 device const ushort*      x_q      [[buffer(3)]],                               \
+                 device const ushort*      x_k      [[buffer(4)]],                               \
+                 device const ushort*      x_v      [[buffer(5)]],                               \
+                 device ushort*            out_q    [[buffer(6)]],                               \
+                 device ushort*            out_gate [[buffer(7)]],                               \
+                 device ushort*            out_k    [[buffer(8)]],                               \
+                 device ushort*            out_v    [[buffer(9)]],                               \
+                 constant NaxInProjParams& p        [[buffer(10)]],                              \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    alignas(16) threadgroup bfloat Ws[2u * 32u * 64u];                                           \
+    const uint m0 = tg.y * 16u;                                                                  \
+    if (tg.x >= 256u || m0 >= p.m) return;                                                       \
+    uint sub_idx, wrow_off, seg_n, local_tx;                                                     \
+    device const ushort* X_sel; device ushort* Y_sel;                                            \
+    if (tg.x < 96u) {                                                                            \
+        sub_idx = 0u; wrow_off = 0u;    seg_n = 3072u; local_tx = tg.x;       X_sel = x_q; Y_sel = out_q;    \
+    } else if (tg.x < 192u) {                                                                    \
+        sub_idx = 1u; wrow_off = 3072u; seg_n = 3072u; local_tx = tg.x - 96u; X_sel = x_q; Y_sel = out_gate; \
+    } else if (tg.x < 224u) {                                                                    \
+        sub_idx = 2u; wrow_off = 6144u; seg_n = 1024u; local_tx = tg.x - 192u;X_sel = x_k; Y_sel = out_k;    \
+    } else {                                                                                     \
+        sub_idx = 3u; wrow_off = 7168u; seg_n = 1024u; local_tx = tg.x - 224u;X_sel = x_v; Y_sel = out_v;    \
+    }                                                                                            \
+    const uint smode = ((WMODE) == NAX_W_FP8_PERROW) ? 1u : ((p.flags >> 5) & 3u);               \
+    nax_dense_m16_bn32_tile<WMODE>(X_sel, W, S_b, amax_s, Y_sel, Ws,                             \
+                                   p.m, seg_n, p.k, wrow_off, m0, local_tx * 32u,                \
+                                   smode, sub_idx, p.outer_denom, tid, sg, lane);                \
+}
+
+DEFINE_NAX_INPROJ_MAIN_M16_BN32(nax_inproj_main_nvfp4_m16, NAX_W_NVFP4)
+DEFINE_NAX_INPROJ_MAIN_M16_BN32(nax_inproj_main_fp8_m16,   NAX_W_FP8_PERROW)

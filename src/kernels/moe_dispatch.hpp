@@ -117,6 +117,8 @@ private:
     MetalPipeline p_exl3_w2_union_k3_r4_,  p_exl3_w2_union_k3_r8_;
     MetalPipeline p_exl3_nax_gu_k2_,       p_exl3_nax_gu_k3_;
     MetalPipeline p_exl3_nax_dn_k2_,       p_exl3_nax_dn_k3_;
+    MetalPipeline p_exl3_nax_gu_k2_m64_,   p_exl3_nax_gu_k3_m64_;
+    MetalPipeline p_exl3_nax_dn_k2_m64_,   p_exl3_nax_dn_k3_m64_;
 
     // Dense GEMV pipelines (`dense_proj.metal`)
     MetalPipeline p_dense_bf16_bf16_m1_, p_dense_bf16_bf16_m8_;
@@ -152,11 +154,13 @@ private:
     MetalPipeline p_nax_p12_bf16_,       p_nax_p12_f32_;
     MetalPipeline p_nax_fp8_bf16_,       p_nax_fp8_f32_;
     MetalPipeline p_nax_nvfp4_bf16_,     p_nax_nvfp4_f32_;
+    MetalPipeline p_nax_nvfp4_bf16_m16_, p_nax_fp8_bf16_m16_;
     MetalPipeline p_nax_inproj_uni_bf16_;
     MetalPipeline p_nax_inproj_uni_p12_;
     MetalPipeline p_nax_inproj_uni_fp8_;
     MetalPipeline p_nax_inproj_main_fp8_;
     MetalPipeline p_nax_inproj_main_nv_;
+    MetalPipeline p_nax_inproj_main_nv_m16_, p_nax_inproj_main_fp8_m16_;
     MetalPipeline p_nax_cast_bf16_half_;
     MetalPipeline p_nax_apply_gate_bf16_;
     MetalPipeline p_nax_cast_half_rowscale_;

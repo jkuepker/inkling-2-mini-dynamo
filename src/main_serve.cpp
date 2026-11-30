@@ -235,9 +235,10 @@ int main(int argc, char** argv) {
             if (!next_val(i, flag, eq_val, &val) ||
                 (val != "bf16" && val != "int8" && val != "mixed" && val != "mixed32" &&
                  val != "int4" && val != "int4_g64" && val != "int4_g32" &&
-                 val != "int4_g32_kp8" && val != "int4_perrow")) {
+                 val != "int4_g32_kp8" && val != "int4_perrow" &&
+                 val != "nvfp4" && val != "nvfp4_g16")) {
                 fmt::print(stderr,
-                    "Error: invalid --dflash-prec (must be bf16|int8|mixed|mixed32|int4|int4_g64|int4_g32|int4_g32_kp8|int4_perrow): {}\n",
+                    "Error: invalid --dflash-prec (must be bf16|int8|mixed|mixed32|int4|int4_g64|int4_g32|int4_g32_kp8|int4_perrow|nvfp4|nvfp4_g16): {}\n",
                     val);
                 return 2;
             }

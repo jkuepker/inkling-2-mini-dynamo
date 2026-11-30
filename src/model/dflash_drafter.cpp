@@ -170,6 +170,21 @@ struct DFlashLinearParams {
     uint32_t pad0;
 };
 
+struct DFlashNvfp4LinearParams {
+    uint32_t M;
+    uint32_t N;
+    uint32_t K;
+    uint32_t seg0_n;
+    uint32_t seg1_n;
+    uint32_t out_f32;
+    uint32_t row_offset_w;
+    uint32_t pad0;
+    float    sc2_0;
+    float    sc2_1;
+    float    sc2_2;
+    float    pad1;
+};
+
 struct DFlashQkRopeParams {
     uint32_t M;
     uint32_t pos0;
@@ -753,6 +768,10 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         mlp_prec_ = DFlashWeightPrec::INT4_G32;
     } else if (prec_env != nullptr && std::strcmp(prec_env, "int8") == 0) {
         fc_prec_ = kp_prec_ = qkvo_prec_ = mlp_prec_ = DFlashWeightPrec::INT8;
+    } else if (prec_env != nullptr &&
+               (std::strcmp(prec_env, "nvfp4") == 0 || std::strcmp(prec_env, "nvfp4_g16") == 0)) {
+        fc_prec_ = kp_prec_ = DFlashWeightPrec::INT8;
+        qkvo_prec_ = mlp_prec_ = DFlashWeightPrec::NVFP4_G16;
     } else {
         // Default: Group-32 INT4 body + INT8 pre-permuted KP (faster 36-TG ln_kp_int8_g4).
         fc_prec_ = DFlashWeightPrec::INT4_G64;
@@ -924,7 +943,13 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     (void)device.get_pipeline("dflash_head_int4_dma_g128_2x64", &pl_head_int4_g128_2x64_);
     (void)device.get_pipeline("dflash_swiglu_nax_int4_bn32_dual", &pl_swiglu_int4_bn32_dual_);
     (void)device.get_pipeline("dflash_linear_nax_int4_bn16_bk256", &pl_lin_int4_bn16_bk256_);
+    has_nvfp4_body_ = device.get_pipeline("dflash_linear_nax_nvfp4", &pl_lin_nvfp4_).ok() &&
+                      device.get_pipeline("dflash_swiglu_nax_nvfp4", &pl_swiglu_nvfp4_).ok() &&
+                      device.get_pipeline("dflash_proj_conv_res_ss_nvfp4", &pl_pcn_ss_nvfp4_).ok();
     auto fallback_prec = [&](DFlashWeightPrec& p) {
+        if (p == DFlashWeightPrec::NVFP4_G16 && !has_nvfp4_body_) {
+            p = DFlashWeightPrec::INT8;
+        }
         if ((p == DFlashWeightPrec::INT4_G64 || p == DFlashWeightPrec::INT4_G32) && !has_int4_g64_nax_) {
             p = has_int4_nax_ ? DFlashWeightPrec::INT4_PERROW : DFlashWeightPrec::INT8;
         }
@@ -991,13 +1016,15 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     }
     const uint8_t* data_base = raw + 8ULL + hdr_len;
 
-    // Auto-select INT8 body for ModelOpt NVFP4 QAT checkpoints unless user explicitly overrode --dflash-prec / DYNAMO_DFLASH_PREC,
-    // avoiding a second round of 4-bit re-quantization loss while keeping fast Phase-9 INT8 NAX kernels.
+    // Auto-select native NVFP4_G16 body (+ INT8 fc/kp) for ModelOpt NVFP4 QAT checkpoints unless user explicitly
+    // overrode --dflash-prec / DYNAMO_DFLASH_PREC: zero re-quantization loss and -43.8% body DRAM traffic!
     if (prec_env == nullptr || prec_env[0] == '\0') {
         auto it_fc = tensors.find("fc.weight");
         if (it_fc != tensors.end() && it_fc->second.dtype == "U8") {
-            fc_prec_ = kp_prec_ = qkvo_prec_ = mlp_prec_ = DFlashWeightPrec::INT8;
-            ::setenv("DYNAMO_DFLASH_PREC", "int8", 0);
+            fc_prec_   = DFlashWeightPrec::INT8;
+            kp_prec_   = DFlashWeightPrec::INT8;
+            qkvo_prec_ = has_nvfp4_body_ ? DFlashWeightPrec::NVFP4_G16 : DFlashWeightPrec::INT8;
+            mlp_prec_  = has_nvfp4_body_ ? DFlashWeightPrec::NVFP4_G16 : DFlashWeightPrec::INT8;
         }
     }
 
@@ -1136,10 +1163,11 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
                                 DFlashWeightPrec prec,
                                 MetalBuffer* out_w,
                                 MetalBuffer* out_sc,
-                                const std::string& prequant_base = std::string()) -> Status {
+                                const std::string& prequant_base = std::string(),
+                                float* out_sc2 = nullptr) -> Status {
         const std::string& pq_key = !prequant_base.empty() ? prequant_base
                                                            : (names.size() == 1u ? names[0] : std::string());
-        if (!pq_key.empty() && prec != DFlashWeightPrec::BF16) {
+        if (!pq_key.empty() && prec != DFlashWeightPrec::BF16 && prec != DFlashWeightPrec::NVFP4_G16) {
             // Compute exact N_tot from metadata (using prequant weight shape if split tensors omitted)
             uint32_t N_pq = 0u;
             bool ok_pq_shape = false;
@@ -1159,6 +1187,7 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
             }
         }
         uint32_t N_tot = 0;
+        bool all_u8_nvfp4 = (prec == DFlashWeightPrec::NVFP4_G16) && ((K_expected % 32u) == 0u);
         std::vector<const SafeTensorInfo*> infos;
         infos.reserve(names.size());
         for (const auto& nm : names) {
@@ -1170,8 +1199,41 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
             if (!shape_ok) {
                 return Status::Err(ErrorCode::FormatError, "DFlash2 shape mismatch on " + nm);
             }
+            if (ti->dtype != "U8") all_u8_nvfp4 = false;
             N_tot += static_cast<uint32_t>(ti->shape[0]);
             infos.push_back(ti);
+        }
+        if (all_u8_nvfp4) {
+            Status s = alloc(static_cast<uint64_t>(N_tot) * (K_expected / 2u), out_w);
+            if (!s.ok()) return s;
+            s = alloc(static_cast<uint64_t>(N_tot) * (K_expected / 16u), out_sc);
+            if (!s.ok()) return s;
+            uint32_t row_off = 0u;
+            for (size_t idx = 0; idx < infos.size(); ++idx) {
+                const auto* ti = infos[idx];
+                const uint32_t N_part = static_cast<uint32_t>(ti->shape[0]);
+                const SafeTensorInfo* sc_info  = nullptr;
+                const SafeTensorInfo* sc2_info = nullptr;
+                if (!(s = find_t(names[idx] + "_scale", &sc_info)).ok()) return s;
+                if (!(s = find_t(names[idx] + "_scale_2", &sc2_info)).ok()) return s;
+                if (sc_info->shape.size() != 2u || sc_info->shape[0] != N_part ||
+                    sc_info->shape[1] != (K_expected / 16u) ||
+                    (sc2_info->end_off - sc2_info->begin_off) < sizeof(float)) {
+                    return Status::Err(ErrorCode::FormatError, "DFlash2 NVFP4 scale shape mismatch on " + names[idx]);
+                }
+                std::memcpy(static_cast<uint8_t*>(out_w->host_ptr) + static_cast<size_t>(row_off) * (K_expected / 2u),
+                            data_base + ti->begin_off,
+                            static_cast<size_t>(N_part) * (K_expected / 2u));
+                std::memcpy(static_cast<uint8_t*>(out_sc->host_ptr) + static_cast<size_t>(row_off) * (K_expected / 16u),
+                            data_base + sc_info->begin_off,
+                            static_cast<size_t>(N_part) * (K_expected / 16u));
+                float sc2 = 1.0f;
+                std::memcpy(&sc2, data_base + sc2_info->begin_off, sizeof(float));
+                if (out_sc2 != nullptr) out_sc2[idx] = sc2;
+                row_off += N_part;
+            }
+            loaded_nvfp4_qat_ = true;
+            return Status::Ok();
         }
         const bool is_grp_i4 = (prec == DFlashWeightPrec::INT4_G64 || prec == DFlashWeightPrec::INT4_G32);
         const uint32_t grp_sz = (prec == DFlashWeightPrec::INT4_G32) ? 32u : 64u;
@@ -1324,11 +1386,11 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         if (!(st = copy_bf16(p + "self_attn.q_norm.weight", &lw.q_norm)).ok()) { ::munmap(mapped, file_sz); return st; }
         if (!(st = copy_bf16(p + "self_attn.k_norm.weight", &lw.k_norm)).ok()) { ::munmap(mapped, file_sz); return st; }
         if (!(st = load_linear_list({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"},
-                                    H, qkvo_prec_, &lw.qkv_w, &lw.qkv_sc, p + "self_attn.qkv_proj.weight")).ok()) { ::munmap(mapped, file_sz); return st; }
-        if (!(st = load_linear_list({p + "self_attn.o_proj.weight"}, q_dim, qkvo_prec_, &lw.o_w, &lw.o_sc)).ok()) { ::munmap(mapped, file_sz); return st; }
+                                    H, qkvo_prec_, &lw.qkv_w, &lw.qkv_sc, p + "self_attn.qkv_proj.weight", lw.qkv_sc2)).ok()) { ::munmap(mapped, file_sz); return st; }
+        if (!(st = load_linear_list({p + "self_attn.o_proj.weight"}, q_dim, qkvo_prec_, &lw.o_w, &lw.o_sc, std::string(), &lw.o_sc2)).ok()) { ::munmap(mapped, file_sz); return st; }
         if (!(st = load_linear_list({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"},
-                                    H, mlp_prec_, &lw.gu_w, &lw.gu_sc, p + "mlp.gu_proj.weight")).ok()) { ::munmap(mapped, file_sz); return st; }
-        if (!(st = load_linear_list({p + "mlp.down_proj.weight"}, I, mlp_prec_, &lw.down_w, &lw.down_sc)).ok()) { ::munmap(mapped, file_sz); return st; }
+                                    H, mlp_prec_, &lw.gu_w, &lw.gu_sc, p + "mlp.gu_proj.weight", lw.gu_sc2)).ok()) { ::munmap(mapped, file_sz); return st; }
+        if (!(st = load_linear_list({p + "mlp.down_proj.weight"}, I, mlp_prec_, &lw.down_w, &lw.down_sc, std::string(), &lw.down_sc2)).ok()) { ::munmap(mapped, file_sz); return st; }
         if (!(st = load_kp(p + "attention_conv.kernel_projection.weight", &lw.aconv)).ok()) { ::munmap(mapped, file_sz); return st; }
         if (!(st = copy_bf16(p + "attention_conv.base_kernel", &lw.aconv.base_bf16)).ok()) { ::munmap(mapped, file_sz); return st; }
         if (!(st = load_kp(p + "mlp_conv.kernel_projection.weight", &lw.mconv)).ok()) { ::munmap(mapped, file_sz); return st; }
@@ -1370,7 +1432,8 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         }
     }
     if (loaded_nvfp4_qat_ || shortlist_vocab_ > 0u) {
-        const char* pstr = (mlp_prec_ == DFlashWeightPrec::INT8) ? "int8"
+        const char* pstr = (mlp_prec_ == DFlashWeightPrec::NVFP4_G16) ? "nvfp4_g16"
+                         : (mlp_prec_ == DFlashWeightPrec::INT8) ? "int8"
                          : (mlp_prec_ == DFlashWeightPrec::BF16) ? "bf16"
                          : (mlp_prec_ == DFlashWeightPrec::INT4_G32) ? "int4_g32"
                          : (mlp_prec_ == DFlashWeightPrec::INT4_G64) ? "int4_g64" : "int4";
@@ -1379,7 +1442,8 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
     }
 
     // Pack layer 0..4 K/V projections [q_dim .. q_dim + 2*kv_dim) for 1-dispatch ingest.
-    if (cfg_.num_layers == 5u) {
+    // (Skipped for NVFP4_G16 so encode_ingest runs 5 concurrent dispatches with per-layer k/v scale_2.)
+    if (cfg_.num_layers == 5u && qkvo_prec_ != DFlashWeightPrec::NVFP4_G16) {
         const uint32_t kv2   = 2u * kv_dim;
         const uint32_t N_all = cfg_.num_layers * kv2;
         const uint32_t g_sz  = (qkvo_prec_ == DFlashWeightPrec::INT4_G32) ? 32u : 64u;
@@ -1668,7 +1732,23 @@ void DFlash2Drafter::encode_linear(MetalCommandStream& s,
                                    bool out_f32,
                                    bool add_residual,
                                    uint32_t w_row_offset,
-                                   uint32_t w_row_total) {
+                                   uint32_t w_row_total,
+                                   const float* sc2,
+                                   uint32_t seg0_n,
+                                   uint32_t seg1_n) {
+    if (prec == DFlashWeightPrec::NVFP4_G16 && has_nvfp4_body_ && sc.view().valid() &&
+        !add_residual && (K % 32u) == 0u) {
+        const float s0 = (sc2 != nullptr) ? sc2[0] : 1.0f;
+        const float s1 = (sc2 != nullptr) ? sc2[1] : s0;
+        const float s2 = (sc2 != nullptr) ? sc2[2] : s1;
+        const uint32_t g0 = (seg0_n > 0u) ? seg0_n : N;
+        const uint32_t g1 = (seg1_n > 0u) ? seg1_n : N;
+        DFlashNvfp4LinearParams np{M, N, K, g0, g1, out_f32 ? 1u : 0u, w_row_offset, 0u, s0, s1, s2, 0.0f};
+        const BufferView bufs[4] = {x, w.view(), sc.view(), out};
+        s.dispatch_threadgroups(pl_lin_nvfp4_, ceil_div(N, 32u), ceil_div(M, 16u), 1,
+                                128, 1, 1, bufs, 4, &np, sizeof(np));
+        return;
+    }
     const bool is_grp_i4  = (prec == DFlashWeightPrec::INT4_G64 || prec == DFlashWeightPrec::INT4_G32);
     const uint32_t grp_sz = (prec == DFlashWeightPrec::INT4_G32) ? 32u : 64u;
     const bool use_i4_g64 = (is_grp_i4 && has_int4_g64_nax_ && sc.view().valid() && (K % grp_sz) == 0u);
@@ -1764,9 +1844,11 @@ void DFlash2Drafter::encode_ingest(MetalCommandStream& s, const DFlashIngestDisp
                 const uint64_t layer_kv_bytes = static_cast<uint64_t>(chunk) * (2u * kv_dim) * 2ULL;
                 for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
                     const LayerWeights& lw = layers_[l];
+                    const float kv_sc2[3] = {lw.qkv_sc2[1], lw.qkv_sc2[2], 1.0f};
                     encode_linear(s, scratch_h_ctx_.view(), lw.qkv_w, lw.qkv_sc, BufferView{},
                                   scratch_kv_ingest_.view().slice(l * layer_kv_bytes, layer_kv_bytes),
-                                  chunk, 2u * kv_dim, H, qkvo_prec_, false, false, q_dim, q_dim + 2u * kv_dim);
+                                  chunk, 2u * kv_dim, H, qkvo_prec_, false, false, q_dim, q_dim + 2u * kv_dim,
+                                  kv_sc2, kv_dim, 2u * kv_dim);
                 }
             }
             s.stage_barrier(StageBarrier::DispatchToDispatch);
@@ -1789,9 +1871,10 @@ void DFlash2Drafter::encode_ingest(MetalCommandStream& s, const DFlashIngestDisp
         } else {
             for (uint32_t l = 0; l < cfg_.num_layers; ++l) {
                 const LayerWeights& lw = layers_[l];
+                const float kv_sc2[3] = {lw.qkv_sc2[1], lw.qkv_sc2[2], 1.0f};
                 encode_linear(s, scratch_h_ctx_.view(), lw.qkv_w, lw.qkv_sc, BufferView{},
                               scratch_kv_ingest_.view(), chunk, 2u * kv_dim, H, qkvo_prec_,
-                              false, false, q_dim, q_dim + 2u * kv_dim);
+                              false, false, q_dim, q_dim + 2u * kv_dim, kv_sc2, kv_dim, 2u * kv_dim);
                 s.stage_barrier(StageBarrier::DispatchToDispatch);
 
                 DFlashQkRopeParams rp{};
@@ -2119,10 +2202,12 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                              all_p9_scales_ok &&
                              (qkvo_prec_ == DFlashWeightPrec::INT8 ||
                               qkvo_prec_ == DFlashWeightPrec::INT4_G64 ||
-                              qkvo_prec_ == DFlashWeightPrec::INT4_G32) &&
+                              qkvo_prec_ == DFlashWeightPrec::INT4_G32 ||
+                              (qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 && has_nvfp4_body_)) &&
                              (mlp_prec_ == DFlashWeightPrec::INT8 ||
                               mlp_prec_ == DFlashWeightPrec::INT4_G64 ||
-                              mlp_prec_ == DFlashWeightPrec::INT4_G32) &&
+                              mlp_prec_ == DFlashWeightPrec::INT4_G32 ||
+                              (mlp_prec_ == DFlashWeightPrec::NVFP4_G16 && has_nvfp4_body_)) &&
                              (kp_grp_i4 || kp_prec_ == DFlashWeightPrec::INT8);
 
     // 1. Build block input + L0 input_layernorm (skipped when fused into L0 build_ln1_kp0!)
@@ -2315,7 +2400,7 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
         } else {
             encode_linear(s, scratch_c_.view(), lw.qkv_w, lw.qkv_sc, BufferView{},
                           scratch_qkv_.view(), M_tot, q_dim + 2u * kv_dim, H, qkvo_prec_,
-                          false, false, 0u, q_dim + 2u * kv_dim);
+                          false, false, 0u, q_dim + 2u * kv_dim, lw.qkv_sc2, q_dim, q_dim + kv_dim);
             s.stage_barrier(StageBarrier::DispatchToDispatch);
         }
         df_flush(2);
@@ -2525,16 +2610,21 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             pcp.seq_len     = T;
             pcp.pack_k      = 0u;
             pcp.eps         = cfg_.rms_norm_eps;
+            if (qkvo_prec_ == DFlashWeightPrec::NVFP4_G16) {
+                std::memcpy(&pcp.pad0, &lw.o_sc2, sizeof(float));
+            }
             const BufferView pbufs[8] = {
                 scratch_attn_out_.view(), lw.o_w.view(), lw.o_sc.view(),
                 lw.aconv.base_bf16.view(), scratch_dyn_.view(), x_in,
                 x_out, scratch_ss_ws_.view(),
             };
-            const MetalPipeline& pl_o = (qkvo_prec_ == DFlashWeightPrec::INT8)
-                ? pl_pcn_ss_int8_
-                : (((q_dim % 256u) == 0u && pl_proj_conv_res_ss_int4_bk256_.valid())
-                   ? pl_proj_conv_res_ss_int4_bk256_
-                   : pl_pcn_ss_int4_);
+            const MetalPipeline& pl_o = (qkvo_prec_ == DFlashWeightPrec::NVFP4_G16)
+                ? pl_pcn_ss_nvfp4_
+                : ((qkvo_prec_ == DFlashWeightPrec::INT8)
+                    ? pl_pcn_ss_int8_
+                    : (((q_dim % 256u) == 0u && pl_proj_conv_res_ss_int4_bk256_.valid())
+                       ? pl_proj_conv_res_ss_int4_bk256_
+                       : pl_pcn_ss_int4_));
             s.dispatch_threadgroups(pl_o, ceil_div(H, 16u), ceil_div(M_tot, 16u), 1, 128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             s.stage_barrier(StageBarrier::DispatchToDispatch);
         } else if (o_p2_ok && cfg_.conv_kernel_size <= 2u && (q_dim % 128u) == 0u && (H % 32u) == 0u) {
@@ -2560,8 +2650,9 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             s.dispatch_threadgroups(pl_o, ceil_div(H, 32u), 1u, 1u, 128, 1, 1, pbufs, 11, &pcp, sizeof(pcp));
             s.stage_barrier(StageBarrier::DispatchToDispatch);
         } else {
+            const float o_sc2[3] = {lw.o_sc2, lw.o_sc2, lw.o_sc2};
             encode_linear(s, scratch_attn_out_.view(), lw.o_w, lw.o_sc, BufferView{},
-                          scratch_o_out_.view(), M_tot, H, q_dim, qkvo_prec_, false, false, 0u, H);
+                          scratch_o_out_.view(), M_tot, H, q_dim, qkvo_prec_, false, false, 0u, H, o_sc2, H, H);
             s.stage_barrier(StageBarrier::DispatchToDispatch);
 
             DFlashDynConvParams cp{M_tot, H, G, cfg_.conv_kernel_size, 1u, 1u, T, 0u, cfg_.rms_norm_eps, 0u, 0u, 0u};
@@ -2617,7 +2708,15 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
         df_flush(6);
 
         // 2j. Fused SwiGLU gate_up -> Fused (down_proj + mconv branch 1 + residual -> x_in + ss_ws)
-        {
+        if (mlp_prec_ == DFlashWeightPrec::NVFP4_G16 && has_nvfp4_body_ && lw.gu_sc.view().valid()) {
+            DFlashNvfp4LinearParams np{M_tot, I, H, I, I, 0u, 0u, 0u, lw.gu_sc2[0], lw.gu_sc2[1], 1.0f, 0.0f};
+            const BufferView bufs[4] = {
+                scratch_c_.view(), lw.gu_w.view(), lw.gu_sc.view(), scratch_mlp_mid_.view(),
+            };
+            s.dispatch_threadgroups(pl_swiglu_nvfp4_, ceil_div(I, 32u), ceil_div(M_tot, 16u), 1,
+                                    128, 1, 1, bufs, 4, &np, sizeof(np));
+            s.stage_barrier(StageBarrier::DispatchToDispatch);
+        } else {
             const bool sw_i4_grp = ((mlp_prec_ == DFlashWeightPrec::INT4_G64 || mlp_prec_ == DFlashWeightPrec::INT4_G32) &&
                                     has_int4_g64_nax_ && lw.gu_sc.view().valid() &&
                                     (H % ((mlp_prec_ == DFlashWeightPrec::INT4_G32) ? 32u : 64u)) == 0u);
@@ -2667,16 +2766,21 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             pcp.seq_len     = T;
             pcp.pack_k      = 0u;
             pcp.eps         = cfg_.rms_norm_eps;
+            if (mlp_prec_ == DFlashWeightPrec::NVFP4_G16) {
+                std::memcpy(&pcp.pad0, &lw.down_sc2, sizeof(float));
+            }
             const BufferView pbufs[8] = {
                 scratch_mlp_mid_.view(), lw.down_w.view(), lw.down_sc.view(),
                 lw.mconv.base_bf16.view(), scratch_dyn_.view(), x_out,
                 x_in, scratch_ss_ws_.view(),
             };
-            const MetalPipeline& pl_d = (mlp_prec_ == DFlashWeightPrec::INT8)
-                ? pl_pcn_ss_int8_
-                : (((I % 256u) == 0u && pl_proj_conv_res_ss_int4_bk256_.valid())
-                   ? pl_proj_conv_res_ss_int4_bk256_
-                   : pl_pcn_ss_int4_);
+            const MetalPipeline& pl_d = (mlp_prec_ == DFlashWeightPrec::NVFP4_G16)
+                ? pl_pcn_ss_nvfp4_
+                : ((mlp_prec_ == DFlashWeightPrec::INT8)
+                    ? pl_pcn_ss_int8_
+                    : (((I % 256u) == 0u && pl_proj_conv_res_ss_int4_bk256_.valid())
+                       ? pl_proj_conv_res_ss_int4_bk256_
+                       : pl_pcn_ss_int4_));
             s.dispatch_threadgroups(pl_d, ceil_div(H, 16u), ceil_div(M_tot, 16u), 1, 128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             s.stage_barrier(StageBarrier::DispatchToDispatch);
             if (is_last) {
@@ -2712,8 +2816,9 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             s.dispatch_threadgroups(pl_d, ceil_div(H, 32u), 1u, 1u, 128, 1, 1, pbufs, 11, &pcp, sizeof(pcp));
             s.stage_barrier(StageBarrier::DispatchToDispatch);
         } else {
+            const float dn_sc2[3] = {lw.down_sc2, lw.down_sc2, lw.down_sc2};
             encode_linear(s, scratch_mlp_mid_.view(), lw.down_w, lw.down_sc, BufferView{},
-                          scratch_o_out_.view(), M_tot, H, I, mlp_prec_, false, false, 0u, H);
+                          scratch_o_out_.view(), M_tot, H, I, mlp_prec_, false, false, 0u, H, dn_sc2, H, H);
             s.stage_barrier(StageBarrier::DispatchToDispatch);
 
             DFlashDynConvParams cp{M_tot, H, G, cfg_.conv_kernel_size, 1u, 1u, T,

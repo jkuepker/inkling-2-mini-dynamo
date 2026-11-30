@@ -515,6 +515,15 @@ Status InklingGraph::init() {
             has_batch_pipelines_ = true;
             has_batch_loop_fused_norm_ =
                 device_.get_pipeline("dspark_batch_loop_gf_y_norm", &pl_batch_loop_gf_y_norm_).ok();
+            has_batch_route_split_ =
+                device_.get_pipeline("dspark_batch_route_logits_nc", &pl_batch_route_logits_nc_).ok() &&
+                device_.get_pipeline("dspark_batch_topk_only", &pl_batch_topk_only_).ok();
+            const uint64_t desc_bytes = static_cast<uint64_t>(weights_.config().visits.size()) *
+                                        kMaxFastBatch * 64ULL;
+            if (device_.get_pipeline("ink_attn_decode_m1_h24_batch", &pl_batch_attn_m1_h24_).ok() &&
+                device_.alloc_shared(std::max<uint64_t>(desc_bytes, 4096ULL), 128ULL, &batch_attn_descs_).ok()) {
+                has_batch_attn_h24_ = true;
+            }
         }
     }
 
@@ -3125,11 +3134,13 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             safe_bv(qd(2).data), safe_bv(qd(2).scales),
             batch_h_buf_.view(),
         };
-        stream_.dispatch_threadgroups(pl_batch_loop_down_, lp.G, S, 1u, 32u, 1u, 1u, db, 8u, &lp, sizeof(lp));
+        stream_.dispatch_threadgroups(pl_batch_loop_down_, lp.G, S, 1u, 128u, 1u, 1u, db, 8u, &lp, sizeof(lp));
         stream_.stage_barrier(StageBarrier::DispatchToDispatch);
 
         const uint32_t ntx = (D + 31u) / 32u;
-        if (has_batch_loop_fused_norm_) {
+        static const bool kForceFusedNorm = (std::getenv("DYNAMO_BATCH_LOOP_FUSED") != nullptr);
+        const bool use_fused_norm = has_batch_loop_fused_norm_ && (kForceFusedNorm || total_rows < 4u);
+        if (use_fused_norm) {
             const BufferView gnb[24] = {
                 safe_bv(dest_f32), safe_bv(msgs), batch_h_buf_.view(),
                 safe_bv(qg(0).data), safe_bv(qg(0).scales), safe_bv(qf(0).data), safe_bv(qf(0).scales),
@@ -3164,6 +3175,57 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
 
     if (token_ids_in_.host_ptr) {
         std::memcpy(token_ids_in_.host_ptr, flat_input_tokens, total_rows * sizeof(int32_t));
+    }
+
+    // Pre-populate per-visit batched BF16 decode attention descriptors once per step (768 -> 48 launches!).
+    struct BatchAttnStreamDescHost {
+        uint64_t conv_ring_k;
+        uint64_t conv_ring_v;
+        uint64_t kv_cache_k;
+        uint64_t kv_cache_v;
+        uint64_t page_table;
+        uint32_t pos0;
+        uint32_t pad[5];
+    };
+    static_assert(sizeof(BatchAttnStreamDescHost) == 64);
+    static const bool kNoBatchAttn = (std::getenv("DYNAMO_NO_BATCH_ATTN") != nullptr);
+    bool use_batch_attn_h24 = (!kNoBatchAttn && !is_verify && has_batch_attn_h24_ &&
+                               dynamic_cast<CompositeKernelRegistry*>(&kernels_) != nullptr &&
+                               batch_attn_descs_.host_ptr != nullptr &&
+                               num_streams >= 2u && num_streams <= 16u);
+    if (use_batch_attn_h24) {
+        uint32_t max_pos_b = 0u;
+        for (uint32_t b = 0u; b < num_streams; ++b) {
+            if (slots[b]->kv_dtype != KVDtype::BF16) { use_batch_attn_h24 = false; break; }
+            max_pos_b = std::max(max_pos_b, positions[b]);
+        }
+        if (use_batch_attn_h24 && num_streams < 4u && max_pos_b >= 1024u) {
+            use_batch_attn_h24 = false;
+        }
+        if (use_batch_attn_h24) {
+            auto* dst_descs = static_cast<BatchAttnStreamDescHost*>(batch_attn_descs_.host_ptr);
+            const uint32_t nv = static_cast<uint32_t>(mcfg.visits.size());
+            for (uint32_t vi = 0u; vi < nv && use_batch_attn_h24; ++vi) {
+                const bool is_full_v = mcfg.visits[vi].is_full;
+                for (uint32_t b = 0u; b < num_streams; ++b) {
+                    const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], mcfg.visits[vi].visit_idx);
+                    if (kv.conv_ring_k.gpu_addr == 0 || kv.conv_ring_v.gpu_addr == 0 ||
+                        kv.kv_cache_k.gpu_addr == 0 || kv.kv_cache_v.gpu_addr == 0 ||
+                        (is_full_v && kv.page_table.gpu_addr == 0)) {
+                        use_batch_attn_h24 = false;
+                        break;
+                    }
+                    BatchAttnStreamDescHost& d = dst_descs[static_cast<size_t>(vi) * 16u + b];
+                    d.conv_ring_k = kv.conv_ring_k.gpu_addr;
+                    d.conv_ring_v = kv.conv_ring_v.gpu_addr;
+                    d.kv_cache_k  = kv.kv_cache_k.gpu_addr;
+                    d.kv_cache_v  = kv.kv_cache_v.gpu_addr;
+                    d.page_table  = is_full_v ? kv.page_table.gpu_addr : batch_dummy_.view().gpu_addr;
+                    d.pos0        = positions[b];
+                    for (int k = 0; k < 5; ++k) d.pad[k] = 0u;
+                }
+            }
+        }
     }
 
     Status st = stream_.begin_frame();
@@ -3423,7 +3485,57 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
         }
         bp_flush(1);
 
-        // Per-sequence attention (independent across b = 0..num_streams-1)
+        // Per-sequence attention (1 batched launch for B=2..16 BF16 decode, or per-stream fallback)
+        if (use_batch_attn_h24) {
+            struct BatchAttnDecodeParams {
+                uint32_t R, H, Hk, Dh, d_rel, E_rel, window, ring_cap, page_tokens, conv_rr, pos0, flags;
+                uint32_t kv_dtype, nq_stride, pkv_stride, num_splits, max_vis, tau_floor;
+                float    qk_clip, rel_clip, eps, src_eps, scale, cscale, tau_alpha;
+                uint32_t split_keys;
+                uint32_t pad[2];
+                uint32_t ancestor_mask[16];
+                uint32_t pos_lane[16];
+                uint32_t tree_parent[4];
+            };
+            BatchAttnDecodeParams ap{};
+            ap.R           = num_streams;
+            ap.H           = kNumQHeads;
+            ap.Hk          = kNumKVHeads;
+            ap.Dh          = kHeadDim;
+            ap.d_rel       = kDRel;
+            ap.E_rel       = kRelExtent;
+            ap.window      = ve.is_full ? 0u : kSlidingWindow;
+            ap.ring_cap    = kSlidingWindow + kRingMargin;
+            ap.page_tokens = cfg_.kv_page_tokens;
+            ap.conv_rr     = kSConvHistory + kRingMargin;
+            ap.flags       = (ve.is_full ? 1u : 0u) | (!ve.is_full ? 16u : 0u);
+            ap.kv_dtype    = 0u;
+            ap.nq_stride   = kQDim;
+            ap.pkv_stride  = kKVDim;
+            ap.num_splits  = 1u;
+            ap.tau_floor   = kLogScalingNFloor;
+            ap.qk_clip     = kQkL2Clip;
+            ap.rel_clip    = kRelL2Clip;
+            ap.eps         = mcfg.dims.rms_norm_eps;
+            ap.src_eps     = kSrcEps;
+            ap.scale       = 0.08838834764831845f;
+            ap.cscale      = ve.is_full ? (1.0f / 3.0f) : kConvScaleStatic;
+            ap.tau_alpha   = kLogScalingAlpha;
+
+            const BufferView visit_descs = batch_attn_descs_.view(
+                static_cast<uint64_t>(vi) * 16ULL * 64ULL, 16ULL * 64ULL);
+            const BufferView abufs[15] = {
+                scratch_q_, scratch_r_, scratch_gate_, scratch_sink_,
+                scratch_k_, scratch_v_,
+                safe_bv(scratch_k_taps_), safe_bv(scratch_v_taps_),
+                safe_bv(lw.q_l2_clip), safe_bv(lw.rel_l2_clip), safe_bv(lw.rel_proj_t),
+                safe_bv(lw.k_sconv), safe_bv(lw.v_sconv),
+                visit_descs,
+                scratch_attn_gated_,
+            };
+            stream_.dispatch_threadgroups(pl_batch_attn_m1_h24_, kNumQHeads, 1u, num_streams,
+                                          256u, 1u, 1u, abufs, 15u, &ap, sizeof(ap));
+        } else {
         const uint64_t split_per_row = is_verify ? (scratch_split_kv_.size / std::max<uint32_t>(total_rows, 1u)) : split_kv_per_seq_;
         for (uint32_t b = 0; b < num_streams; ++b) {
             const uint32_t roff = row_offsets[b];
@@ -3472,6 +3584,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             if (is_verify && rcnt > 1u && positions[b] > 8192u && (b + 1u < num_streams)) {
                 stream_.stage_barrier(StageBarrier::DispatchToDispatch);
             }
+        }
         }
         stream_.stage_barrier(StageBarrier::DispatchToDispatch);
         bp_flush(2);
@@ -3547,15 +3660,31 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             rp.grid_y_w13  = (kW13Rows + 31u) / 32u;
             rp.grid_y_w2   = (D + 15u) / 16u;
             rp.route_scale = mcfg.dims.route_scale;
-            const BufferView rb[9] = {
-                scratch_mlp_in_, lw.router_w, lw.router_bias,
-                scratch_expert_ids_, scratch_expert_wts_,
-                scratch_union_table_, scratch_indirect_grid_,
-                batch_route_logits_.view(), batch_ctr_.view(64ULL, 4ULL),
-            };
-            stream_.dispatch_threadgroups(pl_batch_route_union_, (rp.E + 7u) / 8u, 1u, 1u, 256u, 1u, 1u,
-                                          rb, 9u, &rp, sizeof(rp));
-            stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            static const bool kNoBatchRouteSplit = (std::getenv("DYNAMO_NO_BATCH_ROUTE_SPLIT") != nullptr);
+            if (has_batch_route_split_ && !kNoBatchRouteSplit && total_rows >= 4u) {
+                const BufferView rlb[3] = {
+                    scratch_mlp_in_, lw.router_w, batch_route_logits_.view(),
+                };
+                stream_.dispatch_threadgroups(pl_batch_route_logits_nc_, (rp.E + 3u) / 4u, 1u, 1u, 128u, 1u, 1u,
+                                              rlb, 3u, &rp, sizeof(rp));
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+                const BufferView tkb[4] = {
+                    batch_route_logits_.view(), lw.router_bias, scratch_expert_ids_, scratch_expert_wts_,
+                };
+                stream_.dispatch_threadgroups(pl_batch_topk_only_, total_rows, 1u, 1u, 32u, 1u, 1u,
+                                              tkb, 4u, &rp, sizeof(rp));
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            } else {
+                const BufferView rb[9] = {
+                    scratch_mlp_in_, lw.router_w, lw.router_bias,
+                    scratch_expert_ids_, scratch_expert_wts_,
+                    scratch_union_table_, scratch_indirect_grid_,
+                    batch_route_logits_.view(), batch_ctr_.view(64ULL, 4ULL),
+                };
+                stream_.dispatch_threadgroups(pl_batch_route_union_, (rp.E + 3u) / 4u, 1u, 1u, 128u, 1u, 1u,
+                                              rb, 9u, &rp, sizeof(rp));
+                stream_.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
         } else {
             for (uint32_t b = 0; b < num_streams; ++b) {
                 const uint32_t roff = row_offsets[b];
@@ -4912,6 +5041,7 @@ ServerInfo InklingEngine::server_info() const {
             info.spec_mode = "dflash-chain";
         }
         info.spec_max_k = graph_->dflash_k();
+        info.dflash_prec = graph_->dflash_prec_name();
     } else {
         info.spec_mode  = spec_mode_name(cfg_.spec.mode);
         info.spec_max_k = cfg_.spec.max_draft_k;
@@ -4923,6 +5053,12 @@ ServerInfo InklingEngine::server_info() const {
     info.busy_chunk         = cfg_.busy_chunk;
     info.ssd_cache_on       = !cfg_.ssd_cache_dir.empty();
     return info;
+}
+
+const char* InklingGraph::dflash_prec_name() const noexcept {
+    if (!use_dflash_) return "";
+    const auto* comp = dynamic_cast<const CompositeKernelRegistry*>(&kernels_);
+    return (comp && comp->dflash().is_ready()) ? comp->dflash().prec_name() : "";
 }
 
 uint32_t next_adaptive_draft_k(float* k_ema,

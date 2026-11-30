@@ -3349,6 +3349,115 @@ void bench_m5_max_bandwidth_and_nax(MetalDevice& dev, MetalCommandStream& s, Moe
         std::printf("[BENCH MoE NAX T=2048] NVFP4 = %.3f ms/visit (%.2f TFLOP/s, 44v=%.1f ms) | MXFP8 = %.3f ms/visit (%.2f TFLOP/s, 4v=%.1f ms)\n",
                     nv_v_ms, moe_visit_tflop / (nv_v_ms * 1e-3), nv_v_ms * 44.0,
                     mx_v_ms, moe_visit_tflop / (mx_v_ms * 1e-3), mx_v_ms * 4.0);
+
+        // EXL3 K2/K3 Grouped Prefill NAX A/B (`T=2048`, within-process paired: M32 vs M64-BK32)
+        {
+            MetalPipeline p_grp, p_had, p_comb;
+            MetalPipeline p_gu_k2_32, p_dn_k2_32, p_gu_k2_64, p_dn_k2_64;
+            MetalPipeline p_gu_k3_32, p_dn_k3_32, p_gu_k3_64, p_dn_k3_64;
+            if (dev.get_pipeline("ink_moe_group_pairs", &p_grp).ok() &&
+                dev.get_pipeline("exl3_had128_in_dual", &p_had).ok() &&
+                dev.get_pipeline("ink_moe_combine_prefill", &p_comb).ok() &&
+                dev.get_pipeline("exl3_moe_nax_gu_k2", &p_gu_k2_32).ok() &&
+                dev.get_pipeline("exl3_moe_nax_dn_k2", &p_dn_k2_32).ok() &&
+                dev.get_pipeline("exl3_moe_nax_gu_k2_m64", &p_gu_k2_64).ok() &&
+                dev.get_pipeline("exl3_moe_nax_dn_k2_m64", &p_dn_k2_64).ok() &&
+                dev.get_pipeline("exl3_moe_nax_gu_k3", &p_gu_k3_32).ok() &&
+                dev.get_pipeline("exl3_moe_nax_dn_k3", &p_dn_k3_32).ok() &&
+                dev.get_pipeline("exl3_moe_nax_gu_k3_m64", &p_gu_k3_64).ok() &&
+                dev.get_pipeline("exl3_moe_nax_dn_k3_m64", &p_dn_k3_64).ok()) {
+                const size_t w13_k2_u32 = size_t(E) * (I / 128u) * 2u * (D / 16u) * 8u * 16u;
+                const size_t w2_k2_u32  = size_t(E) * (D / 128u) * (I / 16u) * 8u * 16u;
+                const size_t w13_k3_u32 = size_t(E) * (I / 128u) * 2u * (D / 16u) * 8u * 24u;
+                const size_t w2_k3_u32  = size_t(E) * (D / 128u) * (I / 16u) * 8u * 24u;
+                MetalBuffer b_ew13_k2, b_ew2_k2, b_ew13_k3, b_ew2_k3, b_esvh13, b_esuh13, b_esvh2, b_esuh2, b_xrot, b_etmap;
+                dev.alloc_shared(w13_k2_u32 * 4, 16384, &b_ew13_k2);
+                dev.alloc_shared(w2_k2_u32  * 4, 16384, &b_ew2_k2);
+                dev.alloc_shared(w13_k3_u32 * 4, 16384, &b_ew13_k3);
+                dev.alloc_shared(w2_k3_u32  * 4, 16384, &b_ew2_k3);
+                dev.alloc_shared(size_t(E) * 2u * I * 2, 128, &b_esvh13);
+                dev.alloc_shared(2u * D * 2,             128, &b_esuh13);
+                dev.alloc_shared(size_t(E) * D * 2,      128, &b_esvh2);
+                dev.alloc_shared(size_t(E) * I * 2,      128, &b_esuh2);
+                dev.alloc_shared(2ULL * T_nax * D * 2,   16384, &b_xrot);
+                dev.alloc_shared(65536,                  128, &b_etmap);
+                std::memset(b_ew13_k2.host_ptr, 0x5A, b_ew13_k2.size);
+                std::memset(b_ew2_k2.host_ptr,  0x5A, b_ew2_k2.size);
+                std::memset(b_ew13_k3.host_ptr, 0x5A, b_ew13_k3.size);
+                std::memset(b_ew2_k3.host_ptr,  0x5A, b_ew2_k3.size);
+                std::memset(b_esvh13.host_ptr,  0x30, b_esvh13.size);
+                std::memset(b_esuh13.host_ptr,  0x3C, b_esuh13.size);
+                std::memset(b_esvh2.host_ptr,   0x30, b_esvh2.size);
+                std::memset(b_esuh2.host_ptr,   0x3C, b_esuh2.size);
+                (void)dev.warmup_wire_buffer(b_ew13_k2.view());
+                (void)dev.warmup_wire_buffer(b_ew2_k2.view());
+                (void)dev.warmup_wire_buffer(b_ew13_k3.view());
+                (void)dev.warmup_wire_buffer(b_ew2_k3.view());
+
+                const uint32_t P_ex = T_nax * K;
+                const uint64_t pb   = ((uint64_t(P_ex) * 4ULL) + 15ULL) & ~15ULL;
+                BufferView pairs_v = b_grp_nax.view(0, P_ex * 4ULL);
+                BufferView inv_v   = b_grp_nax.view(pb, P_ex * 4ULL);
+                BufferView off_v   = b_grp_nax.view(2ULL * pb, (E + 1u) * 4ULL);
+                BufferView tiles_v = b_grp_nax.view(2ULL * pb + (E + 1u) * 4ULL, (E + 1u) * 4ULL);
+                BufferView ind_v   = b_etmap.view(0, 32);
+                BufferView tmap_v  = b_etmap.view(32, 2044ULL * 8ULL);
+                BufferView mid_v   = b_mid.view(0, uint64_t(P_ex) * I * 2ULL);
+                BufferView yp_v    = b_mid.view(uint64_t(P_ex) * I * 2ULL, uint64_t(P_ex) * D * 2ULL);
+
+                auto run_exl3_cfg = [&](uint32_t tile_m, uint32_t gx, bool is_k3,
+                                        const MetalPipeline& p_gu, const MetalPipeline& p_dn) -> double {
+                    return measure_gpu_ms(s, 2, 5, [&] {
+                        for (int v = 0; v < 4; ++v) {
+                            struct { uint32_t R, E, K, tm, gx_gu, gx_dn, max_t, gx_swz; } gp{T_nax, E, K, tile_m, I / 128u, D / 128u, 2044u, gx};
+                            BufferView gb[7] = {b_ids_nax.view(), pairs_v, off_v, tiles_v, tmap_v, ind_v, inv_v};
+                            s.dispatch_threadgroups(p_grp, 1u, 1u, 1u, 256u, 1u, 1u, gb, 7u, &gp, sizeof(gp));
+                            struct { uint32_t R, H, p0, p1; } hp{T_nax, D, 0u, 0u};
+                            BufferView hb[3] = {b_x.view(0, size_t(T_nax) * D * 2), b_esuh13.view(), b_xrot.view()};
+                            s.dispatch_threadgroups(p_had, D / 128u, T_nax, 2u, 32u, 1u, 1u, hb, 3u, &hp, sizeof(hp));
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                            struct { uint32_t R, E, K, H, I, max_t; float gcap, ucap; uint32_t gx_swz, pad[3]; }
+                                ep{T_nax, E, K, D, I, 2044u, 4.0f, 25.0f, gx, {0u, 0u, 0u}};
+                            BufferView gub[10] = {b_xrot.view(), pairs_v, off_v, tiles_v,
+                                                  is_k3 ? b_ew13_k3.view() : b_ew13_k2.view(),
+                                                  b_esvh13.view(), b_esuh2.view(), b_wts_nax.view(), mid_v, tmap_v};
+                            s.dispatch_threadgroups_indirect(p_gu, ind_v.gpu_addr, 256u, 1u, 1u, gub, 10u, &ep, sizeof(ep));
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                            BufferView dnb[7] = {mid_v, off_v, tiles_v,
+                                                 is_k3 ? b_ew2_k3.view() : b_ew2_k2.view(),
+                                                 b_esvh2.view(), yp_v, tmap_v};
+                            s.dispatch_threadgroups_indirect(p_dn, ind_v.gpu_addr + 16ULL, 256u, 1u, 1u, dnb, 7u, &ep, sizeof(ep));
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+
+                            struct { uint32_t R, E, K, H, I, flags; float denom, gcap, ucap; uint32_t max_t, pad[2]; }
+                                cp{T_nax, E, K, D, I, 4u, 1.0f, 4.0f, 25.0f, 0u, {0u, 0u}};
+                            BufferView cb[4] = {yp_v, b_ids_nax.view(), b_out.view(), inv_v};
+                            s.dispatch_threadgroups(p_comb, (T_nax * (D / 8u) + 255u) / 256u, 1u, 1u, 256u, 1u, 1u, cb, 4u, &cp, sizeof(cp));
+                            s.stage_barrier(StageBarrier::DispatchToDispatch);
+                        }
+                    }) / 4.0;
+                };
+
+                const double k2_m32_1 = run_exl3_cfg(32u,  0u, false, p_gu_k2_32, p_dn_k2_32);
+                const double k2_m64_1 = run_exl3_cfg(64u, 32u, false, p_gu_k2_64, p_dn_k2_64);
+                const double k2_m64_2 = run_exl3_cfg(64u, 32u, false, p_gu_k2_64, p_dn_k2_64);
+                const double k2_m32_2 = run_exl3_cfg(32u,  0u, false, p_gu_k2_32, p_dn_k2_32);
+                const double k2_m32   = 0.5 * (k2_m32_1 + k2_m32_2);
+                const double k2_m64   = 0.5 * (k2_m64_1 + k2_m64_2);
+
+                const double k3_m32_1 = run_exl3_cfg(32u,  0u, true,  p_gu_k3_32, p_dn_k3_32);
+                const double k3_m64_1 = run_exl3_cfg(64u, 32u, true,  p_gu_k3_64, p_dn_k3_64);
+                const double k3_m64_2 = run_exl3_cfg(64u, 32u, true,  p_gu_k3_64, p_dn_k3_64);
+                const double k3_m32_2 = run_exl3_cfg(32u,  0u, true,  p_gu_k3_32, p_dn_k3_32);
+                const double k3_m32   = 0.5 * (k3_m32_1 + k3_m32_2);
+                const double k3_m64   = 0.5 * (k3_m64_1 + k3_m64_2);
+                std::printf("[BENCH MoE EXL3 T=2048 ABBA] K2: M32=%.3fms (%.2f TF/s) -> M64=%.3fms (%.2f TF/s) | K3: M32=%.3fms (%.2f TF/s) -> M64=%.3fms (%.2f TF/s)\n",
+                            k2_m32, moe_visit_tflop / (k2_m32 * 1e-3), k2_m64, moe_visit_tflop / (k2_m64 * 1e-3),
+                            k3_m32, moe_visit_tflop / (k3_m32 * 1e-3), k3_m64, moe_visit_tflop / (k3_m64 * 1e-3));
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -3953,6 +4062,46 @@ void test_moe_exl3(MetalDevice& dev, MetalCommandStream& s, MoeDispatcher& disp)
                  cc.name, min_cos_simt, min_cos_nax, rel_simt, rel_nax);
         std::printf("[PASS] EXL3 %s: R=1==R=4==R=8==R=12 0-bit-diff | SIMT cos=%.6f rel=%.5f | NAX(T=32) cos=%.6f rel=%.5f\n",
                     cc.name, min_cos_simt, rel_simt, min_cos_nax, rel_nax);
+
+        // Also verify T=260 (`BM=64` M64/BK32 path with full BM=64 tiles + partial tail tiles!) against R=1 golden!
+        {
+            constexpr uint32_t T_m64 = 260u;
+            MetalBuffer bx_m64, bids_m64, bwts_m64, bmid_m64, bout_m64;
+            dev.alloc_shared(size_t(T_m64) * D * 2,           128, &bx_m64);
+            dev.alloc_shared(size_t(T_m64) * K * 4,           128, &bids_m64);
+            dev.alloc_shared(size_t(T_m64) * K * 4,           128, &bwts_m64);
+            dev.alloc_shared(size_t(T_m64) * K * (I + D) * 2, 128, &bmid_m64);
+            dev.alloc_shared(size_t(T_m64) * D * 2,           128, &bout_m64);
+            for (uint32_t r = 0; r < T_m64; ++r) {
+                const uint32_t src_r = r % 12u;
+                std::memcpy(static_cast<uint16_t*>(bx_m64.host_ptr)   + size_t(r) * D, x_p   + size_t(src_r) * D, D * 2);
+                std::memcpy(static_cast<int32_t*>(bids_m64.host_ptr)  + size_t(r) * K, ids_p + size_t(src_r) * K, K * 4);
+                std::memcpy(static_cast<float*>(bwts_m64.host_ptr)    + size_t(r) * K, wts_p + size_t(src_r) * K, K * 4);
+            }
+            MoeExpertDispatch dm64{
+                bx_m64.view(), bids_m64.view(), bwts_m64.view(),
+                qw13, qw2, b_union.view(0, 3088), bmid_m64.view(), BufferView{},
+                bout_m64.view(), T_m64, false
+            };
+            run_sync(s, [&] { disp.encode_moe(s, dm64); });
+            const auto* o260 = static_cast<const uint16_t*>(bout_m64.host_ptr);
+            double dot_m = 0.0, n_r = 0.0, n_m = 0.0, max_e = 0.0, max_r = 1e-6;
+            for (uint32_t r = 0; r < T_m64; ++r) {
+                const uint32_t src_r = r % 12u;
+                for (uint32_t c = 0; c < D; ++c) {
+                    const double rv = double(bf16_to_f32(o1[size_t(src_r) * D + c]));
+                    const double mv = double(bf16_to_f32(o260[size_t(r) * D + c]));
+                    max_r = std::max(max_r, std::abs(rv));
+                    max_e = std::max(max_e, std::abs(mv - rv));
+                    dot_m += mv * rv; n_r += rv * rv; n_m += mv * mv;
+                }
+            }
+            const double cos_m = dot_m / std::sqrt(n_r * n_m);
+            const double rel_m = max_e / max_r;
+            CHECK_G0(cos_m > 0.99995 && rel_m < 1.5e-2,
+                     "EXL3 %s BM=64 NAX T=260 fail: cos=%.6f rel=%.5f", cc.name, cos_m, rel_m);
+            std::printf("[PASS] EXL3 %s BM=64 NAX (T=260): cos=%.6f rel=%.5f\n", cc.name, cos_m, rel_m);
+        }
     }
 }
 

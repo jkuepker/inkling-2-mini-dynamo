@@ -4297,15 +4297,15 @@ kernel void ink_mix_route_part(
     const bool is_first = (p.flags & 2u) != 0u;
     const uint NS = p.N_blocks + (is_first ? 2u : 1u);
 
-    threadgroup float part[12 * 32];
+    // Zero `xs[6][9]`, `rvals[12]`, `mv_reg[9]` stack spill (384 B + 128 B TG SRAM -> 100% occupancy!).
+    threadgroup float part[12 * 8];
     threadgroup float red[32];
 
-    float xs[6][NE];
+    float conv_reg[NE];
     for (int j = 0; j < NE; ++j) {
         const uint c = tid + uint(j) * 256u;
-        const bool on = c < D;
         float conv_v = 0.0f;
-        if (on) {
+        if (c < D) {
             const bool has_tree_conv = (p.flags & 2048u) != 0u;
             int tcur = int(t);
             float acc = 0.0f;
@@ -4334,33 +4334,33 @@ kernel void ink_mix_route_part(
                 attn_conv_ring[ulong(uint(pp) % p.Rr) * D + c] = attn_proj[ulong(t) * D + c];
             }
         }
-        for (uint n = 0u; n < p.N_blocks; ++n) {
-            xs[n][j] = on ? rn_util::bf2f(blocks[(ulong(n) * T + t) * D + c]) : 0.0f;
-        }
-        const ulong idx = ulong(t) * D + c;
-        if (is_first) {
-            xs[p.N_blocks][j]      = on ? rn_util::bf2f(partial[idx]) : 0.0f;
-            xs[p.N_blocks + 1u][j] = conv_v;
-        } else {
-            xs[p.N_blocks][j] = on ? (rn_util::bf2f(partial[idx]) + conv_v) : 0.0f;
-        }
+        conv_reg[j] = conv_v;
     }
 
-    float rvals[12];
-    for (int i = 0; i < 12; ++i) rvals[i] = 0.0f;
+    auto read_src = [&](uint n, int j, uint c) -> float {
+        if (c >= D) return 0.0f;
+        if (n < p.N_blocks) return rn_util::bf2f(blocks[(ulong(n) * T + t) * D + c]);
+        const ulong idx = ulong(t) * D + c;
+        if (is_first) {
+            return (n == p.N_blocks) ? rn_util::bf2f(partial[idx]) : conv_reg[j];
+        }
+        return rn_util::bf2f(partial[idx]) + conv_reg[j];
+    };
+
     for (uint n = 0u; n < NS; ++n) {
         float ss = 0.0f, dt = 0.0f;
         for (int j = 0; j < NE; ++j) {
             const uint c = tid + uint(j) * 256u;
-            ss = fma(xs[n][j], xs[n][j], ss);
-            dt = fma((c < D) ? mlp_query[c] : 0.0f, xs[n][j], dt);
+            const float xv = read_src(n, j, c);
+            ss = fma(xv, xv, ss);
+            dt = fma((c < D) ? mlp_query[c] : 0.0f, xv, dt);
         }
-        rvals[n]      = ss;
-        rvals[NS + n] = dt;
-    }
-    for (uint i = 0u; i < 2u * NS; ++i) {
-        const float s = simd_sum(rvals[i]);
-        if (lane == 0u) part[i * 32u + sg] = s;
+        const float s_sq = simd_sum(ss);
+        const float s_dt = simd_sum(dt);
+        if (lane == 0u) {
+            part[n * 8u + sg]        = s_sq;
+            part[(NS + n) * 8u + sg] = s_dt;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -4369,8 +4369,8 @@ kernel void ink_mix_route_part(
         float sq = 0.0f, dt = 0.0f;
         if (ok) {
             for (uint s = 0u; s < nsg; ++s) {
-                sq += part[lane * 32u + s];
-                dt += part[(NS + lane) * 32u + s];
+                sq += part[lane * 8u + s];
+                dt += part[(NS + lane) * 8u + s];
             }
         }
         const float wn = precise::rsqrt(sq / float(D) + p.src_eps);
@@ -4386,11 +4386,17 @@ kernel void ink_mix_route_part(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    float coef[6];
+    for (uint n = 0u; n < NS; ++n) coef[n] = red[n];
+
     float mix[NE];
     float ss_mix = 0.0f;
     for (int j = 0; j < NE; ++j) {
+        const uint c = tid + uint(j) * 256u;
         float a = 0.0f;
-        for (uint n = 0u; n < NS; ++n) a = fma(red[n], xs[n][j], a);
+        if (c < D) {
+            for (uint n = 0u; n < NS; ++n) a = fma(coef[n], read_src(n, j, c), a);
+        }
         mix[j] = a;
         ss_mix = fma(a, a, ss_mix);
     }
@@ -4403,23 +4409,17 @@ kernel void ink_mix_route_part(
         // Optional fused `pair` write (flags bit 8 = 256u): eliminates `pso_loop_blend_pair_` launch & dest_f32 re-read!
         if ((p.flags & 256u) != 0u) {
             device const float* mr = msg_mlp + ulong(t) * D;
-            float mv_reg[NE];
             float ss_msg = 0.0f;
-            float ss_d   = 0.0f;
             for (int j = 0; j < NE; ++j) {
                 const uint c = tid + uint(j) * 256u;
                 const float mv = (c < D) ? mr[c] : 0.0f;
-                mv_reg[j] = mv;
-                if (c < D) {
-                    ss_d   = fma(mix[j], mix[j], ss_d);
-                    ss_msg = fma(mv, mv, ss_msg);
-                }
+                ss_msg = fma(mv, mv, ss_msg);
             }
-            const float s0 = simd_sum(ss_d), s1 = simd_sum(ss_msg);
-            if (lane == 0u) { part[sg] = s0; part[32u + sg] = s1; }
+            const float s0 = simd_sum(ss_mix), s1 = simd_sum(ss_msg);
+            if (lane == 0u) { part[sg] = s0; part[8u + sg] = s1; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float tot_d = 0.0f, tot_m = 0.0f;
-            for (uint s = 0u; s < nsg; ++s) { tot_d += part[s]; tot_m += part[32u + s]; }
+            for (uint s = 0u; s < nsg; ++s) { tot_d += part[s]; tot_m += part[8u + s]; }
             const float wd = precise::rsqrt(tot_d / float(D) + p.src_eps);
             const float wm = precise::rsqrt(tot_m / float(D) + p.src_eps);
             device ushort* pr = out_pair + ulong(t) * (2u * D);
@@ -4427,7 +4427,7 @@ kernel void ink_mix_route_part(
                 const uint c = tid + uint(j) * 256u;
                 if (c < D) {
                     pr[c]     = rn_util::f2bf(mix[j] * wd);
-                    pr[D + c] = rn_util::f2bf(mv_reg[j] * wm);
+                    pr[D + c] = rn_util::f2bf(mr[c] * wm);
                 }
             }
         }

@@ -104,6 +104,7 @@ struct ServerInfo {
     std::string draft_tier;
     std::string kv_dtype;
     std::string spec_mode;
+    std::string dflash_prec;
     uint32_t    max_model_len  = 65536;
     uint32_t    max_num_seqs   = 16;
     uint32_t    prefill_chunk  = 2048;

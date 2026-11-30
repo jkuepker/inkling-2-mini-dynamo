@@ -496,9 +496,10 @@ BenchCli parse_cli(int argc, char** argv) {
                 c.dflash_prec != "mixed" && c.dflash_prec != "mixed32" &&
                 c.dflash_prec != "int4" && c.dflash_prec != "int4_g64" &&
                 c.dflash_prec != "int4_g32" && c.dflash_prec != "int4_g32_kp8" &&
-                c.dflash_prec != "int4_perrow") {
+                c.dflash_prec != "int4_perrow" && c.dflash_prec != "nvfp4" &&
+                c.dflash_prec != "nvfp4_g16") {
                 throw std::invalid_argument(
-                    "--dflash-prec must be bf16|int8|mixed|mixed32|int4|int4_g64|int4_g32|int4_g32_kp8|int4_perrow");
+                    "--dflash-prec must be bf16|int8|mixed|mixed32|int4|int4_g64|int4_g32|int4_g32_kp8|int4_perrow|nvfp4|nvfp4_g16");
             }
         } else if (a == "--draft-tier") {
             c.engine_cfg.spec.draft_tier = parse_draft_tier(need(i, "--draft-tier"));

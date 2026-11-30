@@ -339,6 +339,7 @@ public:
     bool has_pending_dspark_tap_for_slot(const SequenceKVState* slot) const noexcept;
     bool has_batched_dspark() const noexcept;
     bool has_dflash() const noexcept { return use_dflash_; }
+    const char* dflash_prec_name() const noexcept;
     bool dflash_only() const noexcept { return dflash_only_; }
     bool dflash_tree_enabled() const noexcept { return dflash_tree_enabled_; }
     bool dflash_tree_enabled_for_temp(float temperature) const noexcept {
@@ -410,9 +411,14 @@ private:
     MetalPipeline pl_batch_loop_norm_;
     MetalPipeline pl_batch_loop_gf_y_norm_;
     MetalPipeline pl_batch_route_union_;
+    MetalPipeline pl_batch_route_logits_nc_;
+    MetalPipeline pl_batch_topk_only_;
     MetalPipeline pl_batch_conv_next_mix_;
+    MetalPipeline pl_batch_attn_m1_h24_;
     bool          has_batch_pipelines_        = false;
     bool          has_batch_loop_fused_norm_  = false;
+    bool          has_batch_route_split_      = false;
+    bool          has_batch_attn_h24_         = false;
     bool          batch_weights_supported_    = false;
 
     MetalBuffer   batch_pair_buf_;
@@ -423,6 +429,7 @@ private:
     MetalBuffer   batch_route_logits_;
     MetalBuffer   batch_ctr_;
     MetalBuffer   batch_dummy_;
+    MetalBuffer   batch_attn_descs_;
 
     struct PendingTapEntry {
         SequenceKVState* slot           = nullptr;
