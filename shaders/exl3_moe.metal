@@ -54,6 +54,13 @@ struct Exl3NaxParams {
     uint  pad[3];
 };
 
+// Local 32-row union entry matching `nvfp4_moe.metal::UnionEntry32` (40 B, `R <= 32`).
+struct UnionEntry32 {
+    uint  expert_id;
+    uint  row_mask;
+    uchar slot_for_row[32];
+};
+
 // ============================================================================
 // Exact Bit-Level EXL3 `mcg` Codebook, Hoisted Lane Map & Sylvester H128
 // ============================================================================
@@ -598,11 +605,11 @@ kernel void exl3_moe_w2_r1_k3(device const half*      mid_rot    [[buffer(0)]],
 }
 
 // ============================================================================
-// 4. Multi-Row Union Decode / Verify (`R = 2..16`) — 16 SGs (512 threads):
+// 4. Multi-Row Union Decode / Verify (`R = 2..16` & `R = 2..32`) — 16 SGs (512 threads):
 //    w13: SGs 0..7 = gate, SGs 8..15 = up (half registers, contiguous streaming!)
 //    w2:  SGs 0..7 = kt[0..36), SGs 8..15 = kt[36..72) + Fused Last-TG Combine & TAIL=1!
 // ============================================================================
-template <uint K_BITS, uint MAX_W>
+template <uint K_BITS, uint MAX_W, typename ENTRY_T = UnionEntry, uint MAX_R = 16u>
 inline void exl3_moe_w13_union_impl(device const half*      x_rot,
                                     device const float*     expert_wts,
                                     device const uchar*     union_buf,
@@ -616,14 +623,15 @@ inline void exl3_moe_w13_union_impl(device const half*      x_rot,
                                     uint2 tg, uint sg, uint lane) {
     device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;
     if (tg.x >= hdr->u_count) return;
-    device const UnionEntry* entries = (device const UnionEntry*)(union_buf + sizeof(UnionTableHeader));
-    device const UnionEntry& ent = entries[tg.x];
+    device const ENTRY_T* entries = (device const ENTRY_T*)(union_buf + sizeof(UnionTableHeader));
+    device const ENTRY_T& ent = entries[tg.x];
     const uint e  = ent.expert_id;
     const uint nb = tg.y;
     const uint H  = p.hidden_size;
     const uint I  = p.inter_size;
     const uint R  = p.num_rows;
-    uint m_rem = ent.row_mask & ((R >= 16u) ? 0xFFFFu : ((1u << R) - 1u));
+    const uint full_rmask = (MAX_R >= 32u) ? 0xFFFFFFFFu : ((1u << (MAX_R & 31u)) - 1u);
+    uint m_rem = ent.row_mask & ((R >= MAX_R) ? full_rmask : ((1u << R) - 1u));
     if (m_rem == 0u || e >= p.num_experts || nb * 128u >= I) return;
 
     const uint sg_p = sg >> 3;  // 0 = gate, 1 = up
@@ -663,24 +671,45 @@ inline void exl3_moe_w13_union_impl(device const half*      x_rot,
         for (uint q = 0u; q < MAX_W; ++q) { a0[q] = 0.0f; a1[q] = 0.0f; }
 
         device const uint* pw = w13 + base;
-        if (wcnt == 1u) {
-            const ulong xrow_off = ulong(row_idx[0]) * H;
-            half2 h0 = half2(0.0h), h1 = half2(0.0h);
+        auto run_w13_q = [&](auto q_tag) {
+            constexpr uint Q = decltype(q_tag)::value;
+            device const half* xp[Q];
+            half2 h0[Q], h1[Q];
+            _Pragma("clang loop unroll(full)")
+            for (uint q = 0u; q < Q; ++q) {
+                xp[q] = x_stream + ulong(row_idx[q]) * H;
+                h0[q] = half2(0.0h); h1[q] = half2(0.0h);
+            }
             for (uint kt = 0u; kt < kt_gu; ++kt, pw += stride) {
                 const uint k0 = kt << 4;
                 half4 w0, w1;
                 exl3_decode_tile_fast<K_BITS>(pw, lm, w0, w1);
-                device const half* xr = x_stream + xrow_off + k0;
-                const half2 xlo = *(device const half2*)(xr + r0);
-                const half2 xhi = *(device const half2*)(xr + r2);
-                h0 = fma(w0.xy, xlo, fma(w0.zw, xhi, h0));
-                h1 = fma(w1.xy, xlo, fma(w1.zw, xhi, h1));
+                _Pragma("clang loop unroll(full)")
+                for (uint q = 0u; q < Q; ++q) {
+                    device const half* xr = xp[q] + k0;
+                    const half2 xlo = *(device const half2*)(xr + r0);
+                    const half2 xhi = *(device const half2*)(xr + r2);
+                    h0[q] = fma(w0.xy, xlo, fma(w0.zw, xhi, h0[q]));
+                    h1[q] = fma(w1.xy, xlo, fma(w1.zw, xhi, h1[q]));
+                }
                 if ((kt & 3u) == 3u) {
-                    a0[0] += float(h0.x) + float(h0.y);
-                    a1[0] += float(h1.x) + float(h1.y);
-                    h0 = half2(0.0h); h1 = half2(0.0h);
+                    _Pragma("clang loop unroll(full)")
+                    for (uint q = 0u; q < Q; ++q) {
+                        a0[q] += float(h0[q].x) + float(h0[q].y);
+                        a1[q] += float(h1[q].x) + float(h1[q].y);
+                        h0[q] = half2(0.0h); h1[q] = half2(0.0h);
+                    }
                 }
             }
+        };
+        if (wcnt == 1u) {
+            run_w13_q(integral_constant<uint, 1u>{});
+        } else if (wcnt == 2u) {
+            run_w13_q(integral_constant<uint, 2u>{});
+        } else if (wcnt == 3u) {
+            run_w13_q(integral_constant<uint, 3u>{});
+        } else if (wcnt == 4u) {
+            run_w13_q(integral_constant<uint, 4u>{});
         } else {
             half2 h0[MAX_W], h1[MAX_W];
             _Pragma("clang loop unroll(full)")
@@ -790,13 +819,49 @@ kernel void exl3_moe_w13_union_k3_r8(device const half* x_rot [[buffer(0)]], dev
     threadgroup float s_u[8 * 128];
     exl3_moe_w13_union_impl<3u, 8u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
 }
+kernel void exl3_moe_w13_union32_k2_r4(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[4 * 128];
+    threadgroup float s_u[4 * 128];
+    exl3_moe_w13_union_impl<2u, 4u, UnionEntry32, 32u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
+kernel void exl3_moe_w13_union32_k2_r8(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[8 * 128];
+    threadgroup float s_u[8 * 128];
+    exl3_moe_w13_union_impl<2u, 8u, UnionEntry32, 32u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
+kernel void exl3_moe_w13_union32_k3_r4(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[4 * 128];
+    threadgroup float s_u[4 * 128];
+    exl3_moe_w13_union_impl<3u, 4u, UnionEntry32, 32u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
+kernel void exl3_moe_w13_union32_k3_r8(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[8 * 128];
+    threadgroup float s_u[8 * 128];
+    exl3_moe_w13_union_impl<3u, 8u, UnionEntry32, 32u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
 
-template <uint K_BITS, uint MAX_W>
+template <uint K_BITS, uint MAX_W, typename ENTRY_T = UnionEntry, uint MAX_R = 16u>
 inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
                                    device const uchar*     union_buf,
                                    device const uint*      w2,
                                    device const half*      svh_dn,
-                                   device ushort*          y_pair,
+                                   coherent(device) device ushort* y_pair,
                                    device atomic_uint*     tile_ctr,
                                    device const int*       expert_ids,
                                    device ushort*          out_moe,
@@ -806,7 +871,7 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
                                    device ushort*          blocks,
                                    device ushort*          partial,
                                    constant Exl3SimtParams& p,
-                                   threadgroup float*      s_out, // [2 * MAX_W * 128]
+                                   threadgroup float*      s_out, // [MAX_W * 128]
                                    threadgroup uint*       s_last,
                                    uint2 tg, uint tid, uint sg, uint lane) {
     device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;
@@ -823,10 +888,11 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
     }
 
     if (u_count > 0u) {
-        device const UnionEntry* entries = (device const UnionEntry*)(union_buf + sizeof(UnionTableHeader));
-        device const UnionEntry& ent = entries[tg.x];
+        device const ENTRY_T* entries = (device const ENTRY_T*)(union_buf + sizeof(UnionTableHeader));
+        device const ENTRY_T& ent = entries[tg.x];
         const uint e = ent.expert_id;
-        uint m_rem = ent.row_mask & ((R >= 16u) ? 0xFFFFu : ((1u << R) - 1u));
+        const uint full_rmask = (MAX_R >= 32u) ? 0xFFFFFFFFu : ((1u << (MAX_R & 31u)) - 1u);
+        uint m_rem = ent.row_mask & ((R >= MAX_R) ? full_rmask : ((1u << R) - 1u));
         if (m_rem != 0u && e < p.num_experts) {
             constexpr uint WPT = 8u * K_BITS;
             const uint kt_dn   = I >> 4;
@@ -856,24 +922,45 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
                 for (uint q = 0u; q < MAX_W; ++q) { a0[q] = 0.0f; a1[q] = 0.0f; }
 
                 device const uint* pd = w2 + base_d;
-                if (wcnt == 1u) {
-                    const ulong mrow_off = ulong(pair_idx[0]) * I;
-                    half2 h0 = half2(0.0h), h1 = half2(0.0h);
+                auto run_w2_q = [&](auto q_tag) {
+                    constexpr uint Q = decltype(q_tag)::value;
+                    device const half* mp[Q];
+                    half2 h0[Q], h1[Q];
+                    _Pragma("clang loop unroll(full)")
+                    for (uint q = 0u; q < Q; ++q) {
+                        mp[q] = mid_rot + ulong(pair_idx[q]) * I;
+                        h0[q] = half2(0.0h); h1[q] = half2(0.0h);
+                    }
                     for (uint kt = 0u; kt < kt_dn; ++kt, pd += stride) {
                         const uint k0 = kt << 4;
                         half4 wd0, wd1;
                         exl3_decode_tile_fast<K_BITS>(pd, lm, wd0, wd1);
-                        device const half* mr = mid_rot + mrow_off + k0;
-                        const half2 xlo = *(device const half2*)(mr + r0);
-                        const half2 xhi = *(device const half2*)(mr + r2);
-                        h0 = fma(wd0.xy, xlo, fma(wd0.zw, xhi, h0));
-                        h1 = fma(wd1.xy, xlo, fma(wd1.zw, xhi, h1));
+                        _Pragma("clang loop unroll(full)")
+                        for (uint q = 0u; q < Q; ++q) {
+                            device const half* mr = mp[q] + k0;
+                            const half2 xlo = *(device const half2*)(mr + r0);
+                            const half2 xhi = *(device const half2*)(mr + r2);
+                            h0[q] = fma(wd0.xy, xlo, fma(wd0.zw, xhi, h0[q]));
+                            h1[q] = fma(wd1.xy, xlo, fma(wd1.zw, xhi, h1[q]));
+                        }
                         if ((kt & 3u) == 3u) {
-                            a0[0] += float(h0.x) + float(h0.y);
-                            a1[0] += float(h1.x) + float(h1.y);
-                            h0 = half2(0.0h); h1 = half2(0.0h);
+                            _Pragma("clang loop unroll(full)")
+                            for (uint q = 0u; q < Q; ++q) {
+                                a0[q] += float(h0[q].x) + float(h0[q].y);
+                                a1[q] += float(h1[q].x) + float(h1[q].y);
+                                h0[q] = half2(0.0h); h1[q] = half2(0.0h);
+                            }
                         }
                     }
+                };
+                if (wcnt == 1u) {
+                    run_w2_q(integral_constant<uint, 1u>{});
+                } else if (wcnt == 2u) {
+                    run_w2_q(integral_constant<uint, 2u>{});
+                } else if (wcnt == 3u) {
+                    run_w2_q(integral_constant<uint, 3u>{});
+                } else if (wcnt == 4u) {
+                    run_w2_q(integral_constant<uint, 4u>{});
                 } else {
                     half2 h0[MAX_W], h1[MAX_W];
                     _Pragma("clang loop unroll(full)")
@@ -924,7 +1011,7 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
                     const float4 raw = float4(sor[col + 0u], sor[col + 1u], sor[col + 2u], sor[col + 3u]);
                     const float4 h = exl3_had128_sg(raw, lane);
                     device const half* sv = svh_dn + ulong(e) * H + nb * 128u + col;
-                    device ushort* dst = y_pair + ulong(pair_idx[sg]) * H + nb * 128u + col;
+                    coherent(device) device ushort* dst = y_pair + ulong(pair_idx[sg]) * H + nb * 128u + col;
                     dst[0] = f2bf(h.x * float(sv[0]));
                     dst[1] = f2bf(h.y * float(sv[1]));
                     dst[2] = f2bf(h.z * float(sv[2]));
@@ -939,44 +1026,47 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
     if (u_count > 1u && !ink_moe_rt_last(tile_ctr + nb, u_count, tid, s_last)) return;
     if (u_count <= 1u) threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-    if (tid < 128u) {
+    const uint R_cap = min(R, MAX_R);
+    const bool fuse_tail = (p.flags & 1u) != 0u;
+    if (!fuse_tail) {
+        const uint c_loc = tid & 127u;
+        const uint r_grp = tid >> 7; // 0 or 1 across 256 threads!
+        const uint c = nb * 128u + c_loc;
+        if (c < H) {
+            for (uint r = r_grp; r < R_cap; r += 2u) {
+                float sum_c = 0.0f;
+                for (uint k = 0u; k < p.topk; ++k) {
+                    const int id = expert_ids[r * p.topk + k];
+                    if (id < 0 || uint(id) >= p.num_experts) continue;
+                    sum_c += bf2f(y_pair[(ulong(r) * p.topk + k) * H + c]);
+                }
+                out_moe[ulong(r) * H + c] = f2bf(sum_c);
+            }
+        }
+    } else if (tid < 128u) {
         const uint c = nb * 128u + tid;
         if (c < H) {
-            const uint R_cap = min(R, 16u);
-            const bool fuse_tail = (p.flags & 1u) != 0u;
-            if (!fuse_tail) {
-                for (uint r = 0u; r < R_cap; ++r) {
-                    float sum_c = 0.0f;
-                    for (uint k = 0u; k < p.topk; ++k) {
-                        const int id = expert_ids[r * p.topk + k];
-                        if (id < 0 || uint(id) >= p.num_experts) continue;
-                        sum_c += bf2f(y_pair[(ulong(r) * p.topk + k) * H + c]);
-                    }
-                    out_moe[ulong(r) * H + c] = f2bf(sum_c);
+            ushort moe_col[MAX_R];
+            for (uint r = 0u; r < R_cap; ++r) {
+                float sum_c = 0.0f;
+                for (uint k = 0u; k < p.topk; ++k) {
+                    const int id = expert_ids[r * p.topk + k];
+                    if (id < 0 || uint(id) >= p.num_experts) continue;
+                    sum_c += bf2f(y_pair[(ulong(r) * p.topk + k) * H + c]);
                 }
-            } else {
-                ushort moe_col[16];
-                for (uint r = 0u; r < R_cap; ++r) {
-                    float sum_c = 0.0f;
-                    for (uint k = 0u; k < p.topk; ++k) {
-                        const int id = expert_ids[r * p.topk + k];
-                        if (id < 0 || uint(id) >= p.num_experts) continue;
-                        sum_c += bf2f(y_pair[(ulong(r) * p.topk + k) * H + c]);
-                    }
-                    moe_col[r] = f2bf(sum_c);
-                }
-                exl3_apply_moe_tail_channel(R_cap, H, p.pos0, p.ring_rows, p.num_blocks,
-                                           (p.flags & 2u) != 0u, (p.flags & 32u) != 0u, p.tree_parent, c, moe_col,
-                                           sconv_w, conv_ring, attn_out, blocks, partial);
+                moe_col[r] = f2bf(sum_c);
             }
+            exl3_apply_moe_tail_channel(R_cap, H, p.pos0, p.ring_rows, p.num_blocks,
+                                       (p.flags & 2u) != 0u, (p.flags & 32u) != 0u, p.tree_parent, c, moe_col,
+                                       sconv_w, conv_ring, attn_out, blocks, partial);
         }
     }
 }
 
-#define DEFINE_EXL3_W2_UNION(NAME, KBITS, MAXW)                                                           \
+#define DEFINE_EXL3_W2_UNION(NAME, KBITS, MAXW, ENTRY_T, MAXR)                                            \
 kernel void NAME(device const half* mid_rot [[buffer(0)]], device const uchar* union_buf [[buffer(1)]],   \
                  device const uint* w2 [[buffer(2)]], device const half* svh_dn [[buffer(3)]],            \
-                 device ushort* y_pair [[buffer(4)]], device atomic_uint* tile_ctr [[buffer(5)]],         \
+                 coherent(device) device ushort* y_pair [[buffer(4)]], device atomic_uint* tile_ctr [[buffer(5)]], \
                  device const int* expert_ids [[buffer(6)]], device ushort* out_moe [[buffer(7)]],        \
                  device const ushort* sconv_w [[buffer(8)]], device ushort* conv_ring [[buffer(9)]],      \
                  device const ushort* attn_out [[buffer(10)]], device ushort* blocks [[buffer(11)]],      \
@@ -985,15 +1075,19 @@ kernel void NAME(device const half* mid_rot [[buffer(0)]], device const uchar* u
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {   \
     threadgroup float s_out[(MAXW) * 128];                                                                \
     threadgroup uint  s_last;                                                                             \
-    exl3_moe_w2_union_impl<(KBITS), (MAXW)>(mid_rot, union_buf, w2, svh_dn, y_pair, tile_ctr,             \
-                                            expert_ids, out_moe, sconv_w, conv_ring, attn_out, blocks,    \
-                                            partial, p, s_out, &s_last, tg, tid, sg, lane);               \
+    exl3_moe_w2_union_impl<(KBITS), (MAXW), ENTRY_T, (MAXR)>(mid_rot, union_buf, w2, svh_dn, y_pair,      \
+                                            tile_ctr, expert_ids, out_moe, sconv_w, conv_ring, attn_out,  \
+                                            blocks, partial, p, s_out, &s_last, tg, tid, sg, lane);       \
 }
 
-DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k2_r4, 2u, 4u)
-DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k2_r8, 2u, 8u)
-DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k3_r4, 3u, 4u)
-DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k3_r8, 3u, 8u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k2_r4,   2u, 4u, UnionEntry,   16u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k2_r8,   2u, 8u, UnionEntry,   16u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k3_r4,   3u, 4u, UnionEntry,   16u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union_k3_r8,   3u, 8u, UnionEntry,   16u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k2_r4, 2u, 4u, UnionEntry32, 32u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k2_r8, 2u, 8u, UnionEntry32, 32u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k3_r4, 3u, 4u, UnionEntry32, 32u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k3_r8, 3u, 8u, UnionEntry32, 32u)
 
 // ============================================================================
 // 5. Grouped Prefill NAX (`T >= 17`): Metal 4 `mpp::tensor_ops::matmul2d` (`half x half -> float`)

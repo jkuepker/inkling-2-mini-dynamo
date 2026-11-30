@@ -71,6 +71,14 @@ struct MoeNaxParams {
     uint  pad[2];
 };
 
+// Local 32-row union entry (keeps shared `common.metal::UnionEntry` ABI untouched for R <= 16).
+// 40 bytes/entry -> 16 + 256 * 40 = 10,256 B (16B aligned for trailing IndirectGridArgs[2]).
+struct UnionEntry32 {
+    uint  expert_id;
+    uint  row_mask;         // Full 32-bit mask for R = 1..32
+    uchar slot_for_row[32]; // k in 0..topk-1 for each active row bit
+};
+
 // ============================================================================
 // 1. On-Device Union Builder (`ink_moe_build_union`, 1 TG of 128 threads)
 //    Handles standard distinct top-8 AND intra-row duplicate/invalid IDs!
@@ -271,6 +279,132 @@ kernel void ink_moe_split_union_w4(device const uchar*          src_union     [[
                 sub.row_mask = sub_mask;
                 if (out_idx < 128u) dentries[out_idx] = sub;
                 ++out_idx;
+            }
+        }
+    }
+}
+
+// 1b. On-Device 32-Row Union Builder (`ink_moe_build_union32`, 1 TG of 128 threads, R = 1..32):
+//     Emits up to 256 `UnionEntry32` entries (40 B each, `<= 10,256 B`) + 32 B `IndirectGridArgs`.
+//     Supports intra-row duplicate/invalid IDs and optional `max_w` splitting via `p.pad[0]` (0 = auto).
+kernel void ink_moe_build_union32(device const int*          expert_ids    [[buffer(0)]],
+                                  device uchar*              union_buf     [[buffer(1)]],
+                                  device IndirectGridArgs*   indirect_args [[buffer(2)]],
+                                  constant MoeBuildUnionParams& p          [[buffer(3)]],
+                                  uint tid  [[thread_index_in_threadgroup]],
+                                  uint sg   [[simdgroup_index_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint s_sg_sum[4];
+
+    const uint R = min(p.num_rows, 32u);
+    const uint E = min(p.num_experts, 128u);
+    const uint K = p.topk;
+
+    uint max_dup_in_row = 0u;
+    if (tid < E) {
+        for (uint r = 0u; r < R; ++r) {
+            uint dup = 0u;
+            for (uint k = 0u; k < K; ++k) {
+                if (expert_ids[r * K + k] == int(tid)) ++dup;
+            }
+            max_dup_in_row = max(max_dup_in_row, dup);
+        }
+    }
+    const uint raw_sg_tot = simd_sum(max_dup_in_row);
+    if (lane == 0u) s_sg_sum[sg] = raw_sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint u_raw  = s_sg_sum[0] + s_sg_sum[1] + s_sg_sum[2] + s_sg_sum[3];
+    const uint auto_w = (R >= 5u && u_raw <= 20u) ? 4u : ((R >= 9u && u_raw <= 44u) ? 8u : 32u);
+    const uint max_w  = (p.pad[0] != 0u) ? p.pad[0] : auto_w;
+
+    uint total_chunks = 0u;
+    if (tid < E) {
+        if (max_w >= 32u) {
+            total_chunks = max_dup_in_row;
+        } else {
+            for (uint occ = 0u; occ < max_dup_in_row; ++occ) {
+                uint cnt_occ = 0u;
+                for (uint r = 0u; r < R; ++r) {
+                    uint seen = 0u;
+                    for (uint k = 0u; k < K; ++k) {
+                        if (expert_ids[r * K + k] == int(tid)) {
+                            if (seen == occ) { ++cnt_occ; break; }
+                            ++seen;
+                        }
+                    }
+                }
+                total_chunks += (cnt_occ + max_w - 1u) / max_w;
+            }
+        }
+    }
+
+    const uint sg_pre = simd_prefix_exclusive_sum(total_chunks);
+    const uint sg_tot = simd_sum(total_chunks);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 0u) s_sg_sum[sg] = sg_tot;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint sg_base = 0u, acc = 0u;
+    _Pragma("clang loop unroll(full)")
+    for (uint s = 0u; s < 4u; ++s) {
+        if (s < sg) sg_base += s_sg_sum[s];
+        acc += s_sg_sum[s];
+    }
+    uint out_idx = sg_base + sg_pre;
+
+    if (tid == 0u) {
+        device UnionTableHeader* hdr = (device UnionTableHeader*)union_buf;
+        const uint u_cap = min(acc, 256u);
+        hdr->u_count  = u_cap;
+        hdr->num_rows = R;
+        hdr->pad[0]   = 0u;
+        hdr->pad[1]   = 0u;
+
+        const uint gx = max(u_cap, 1u);
+        indirect_args[0] = IndirectGridArgs{gx, p.grid_y_w13, 1u, 0u};
+        indirect_args[1] = IndirectGridArgs{gx, p.grid_y_w2,  1u, 0u};
+    }
+
+    if (tid < E && total_chunks > 0u) {
+        device UnionEntry32* entries = (device UnionEntry32*)(union_buf + sizeof(UnionTableHeader));
+        for (uint occ = 0u; occ < max_dup_in_row; ++occ) {
+            UnionEntry32 full_ent;
+            full_ent.expert_id = tid;
+            full_ent.row_mask  = 0u;
+            for (uint i = 0u; i < 32u; ++i) full_ent.slot_for_row[i] = 0xFFu;
+
+            for (uint r = 0u; r < R; ++r) {
+                uint seen = 0u;
+                for (uint k = 0u; k < K; ++k) {
+                    if (expert_ids[r * K + k] == int(tid)) {
+                        if (seen == occ) {
+                            full_ent.row_mask |= (1u << r);
+                            full_ent.slot_for_row[r] = uchar(k);
+                            break;
+                        }
+                        ++seen;
+                    }
+                }
+            }
+            if (max_w >= 32u) {
+                if (out_idx < 256u) entries[out_idx] = full_ent;
+                ++out_idx;
+            } else {
+                uint rem = full_ent.row_mask;
+                while (rem != 0u) {
+                    UnionEntry32 sub = full_ent;
+                    uint sub_mask = 0u;
+                    for (uint q = 0u; q < max_w && rem != 0u; ++q) {
+                        const uint b = rem & (~rem + 1u);
+                        sub_mask |= b;
+                        rem ^= b;
+                    }
+                    sub.row_mask = sub_mask;
+                    if (out_idx < 256u) {
+                        entries[out_idx] = sub;
+                    }
+                    ++out_idx;
+                }
             }
         }
     }
@@ -1089,6 +1223,282 @@ kernel void nv_moe_w13_situ_union(device const ushort*   x          [[buffer(0)]
 }
 
 // ============================================================================
+// 4c. 32-Row Single-Pass (`MAX_W <= 8`, 8-bit `m` + 16-bit `pr`) Union `w13 + SiTU` (`R = 1..32`):
+//     Zero truncation on rows 16..31; bit-exact mod-8 `STEP_C` matching `R = 1`!
+// ============================================================================
+inline uint nv_unpack_m32(uint2 pk, int q) { return (pk[q >> 2] >> (8 * (q & 3))) & 0xFFu; }
+inline uint nv_unpack_p32(uint4 pk, int q) { return (pk[q >> 1] >> (16 * (q & 1))) & 0xFFFFu; }
+
+template <uint MAX_W>
+inline void nv_pop_union_window32(device const UnionEntry32& ent, thread uint& m_rem, uint topk,
+                                  thread uint2& packed_m, thread uint4& packed_p, thread uint& win_cnt) {
+    packed_m = uint2(0u);
+    packed_p = uint4(0u);
+    win_cnt  = 0u;
+    const uint m0  = uint(ctz(m_rem));
+    const uint pr0 = m0 * topk + uint(ent.slot_for_row[m0]);
+    _Pragma("clang loop unroll(full)")
+    for (uint q = 0u; q < MAX_W; ++q) {
+        uint m  = m0;
+        uint pr = pr0;
+        if (m_rem != 0u) {
+            m = uint(ctz(m_rem));
+            m_rem &= (m_rem - 1u);
+            pr = m * topk + uint(ent.slot_for_row[m]);
+            ++win_cnt;
+        }
+        packed_m[q >> 2] |= (m  & 0xFFu)   << (8u  * (q & 3u));
+        packed_p[q >> 1] |= (pr & 0xFFFFu) << (16u * (q & 1u));
+    }
+}
+
+template <int Q, uint STEP_C, bool FULL_ROW, bool CLAMPED>
+inline void nv_w13_union32_lg8(device const ushort* x,
+                               device const float*  expert_wts,
+                               float gs_g, float gs_u,
+                               uint2 packed_m, uint4 packed_p, uint win_cnt,
+                               device const uchar*  wg,
+                               device const uchar*  wu,
+                               device const uchar*  sgp,
+                               device const uchar*  sup,
+                               device ushort*       mid_out,
+                               threadgroup uint4*   s_buf,
+                               uint H, uint I, uint nc32, uint r, uint tid, uint li,
+                               bool r_ok, bool x_a16, bool w_a16, bool s_even,
+                               float gate_cap, float up_cap) {
+    float ag[Q], au[Q];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) {
+        ag[q] = 0.0f;
+        au[q] = 0.0f;
+    }
+
+    if constexpr (FULL_ROW) {
+        const uint m0 = nv_unpack_m32(packed_m, 0);
+        device const ushort* xm0 = x + ulong(m0) * H;
+        if (H <= 2304u) {
+            const uint k8 = H >> 3;
+            for (uint i = tid; i < k8; i += 128u) {
+                s_buf[i] = bf_load8(xm0 + i * 8u, x_a16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (r_ok) {
+            for (uint c = li; c < nc32; c += NV_LG8) {
+                const uint   bo  = c * 16u;
+                const uint   so  = c * 2u;
+                const uint4  wg4 = nv_load_w16(wg + bo, w_a16);
+                const uint4  wu4 = nv_load_w16(wu + bo, w_a16);
+                const ushort sg2 = nv_load_s2(sgp + so, s_even);
+                const ushort su2 = nv_load_s2(sup + so, s_even);
+
+                float4 xa0, xa1, xb0, xb1, w0, w1, w2v, w3v;
+                {
+                    const uint4 x0 = (H <= 2304u) ? s_buf[4u * c + 0u] : bf_load8(xm0 + (4u * c + 0u) * 8u, x_a16);
+                    const uint4 x1 = (H <= 2304u) ? s_buf[4u * c + 1u] : bf_load8(xm0 + (4u * c + 1u) * 8u, x_a16);
+                    bf_unpack8_f4(x0, xa0, xa1); bf_unpack8_f4(x1, xb0, xb1);
+                    nv_unpack8_f4(wg4.x, w0, w1); nv_unpack8_f4(wg4.y, w2v, w3v);
+                    ag[0] = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg2 & 0xFFu), xa0, xa1, xb0, xb1, ag[0]);
+                    nv_unpack8_f4(wu4.x, w0, w1); nv_unpack8_f4(wu4.y, w2v, w3v);
+                    au[0] = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su2 & 0xFFu), xa0, xa1, xb0, xb1, au[0]);
+                }
+                {
+                    const uint4 x2 = (H <= 2304u) ? s_buf[4u * c + 2u] : bf_load8(xm0 + (4u * c + 2u) * 8u, x_a16);
+                    const uint4 x3 = (H <= 2304u) ? s_buf[4u * c + 3u] : bf_load8(xm0 + (4u * c + 3u) * 8u, x_a16);
+                    bf_unpack8_f4(x2, xa0, xa1); bf_unpack8_f4(x3, xb0, xb1);
+                    nv_unpack8_f4(wg4.z, w0, w1); nv_unpack8_f4(wg4.w, w2v, w3v);
+                    ag[0] = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg2 >> 8), xa0, xa1, xb0, xb1, ag[0]);
+                    nv_unpack8_f4(wu4.z, w0, w1); nv_unpack8_f4(wu4.w, w2v, w3v);
+                    au[0] = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su2 >> 8), xa0, xa1, xb0, xb1, au[0]);
+                }
+            }
+        }
+    } else {
+        constexpr uint ROW_STRIDE = STEP_C * 4u;
+        for (uint c0 = 0u; c0 < nc32; c0 += STEP_C) {
+            const uint blk_c  = min(STEP_C, nc32 - c0);
+            const uint blk_u4 = blk_c * 4u;
+            const uint tot_u4 = win_cnt * blk_u4;
+            for (uint idx = tid; idx < tot_u4; idx += 128u) {
+                const uint q   = idx / blk_u4;
+                const uint u4i = idx - q * blk_u4;
+                const uint m   = nv_unpack_m32(packed_m, int(q));
+                s_buf[q * ROW_STRIDE + u4i] = bf_load8(x + ulong(m) * H + (c0 * 4u + u4i) * 8u, x_a16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (r_ok) {
+                for (uint c_loc = li; c_loc < blk_c; c_loc += NV_LG8) {
+                    const uint   c   = c0 + c_loc;
+                    const uint   bo  = c * 16u;
+                    const uint   so  = c * 2u;
+                    const uint4  wg4 = nv_load_w16(wg + bo, w_a16);
+                    const uint4  wu4 = nv_load_w16(wu + bo, w_a16);
+                    const ushort sg2 = nv_load_s2(sgp + so, s_even);
+                    const ushort su2 = nv_load_s2(sup + so, s_even);
+                    const float  scg0 = nv_e4m3_scale_folded(sg2 & 0xFFu);
+                    const float  scg1 = nv_e4m3_scale_folded(sg2 >> 8);
+                    const float  scu0 = nv_e4m3_scale_folded(su2 & 0xFFu);
+                    const float  scu1 = nv_e4m3_scale_folded(su2 >> 8);
+                    float4 wg0, wg1, wg2, wg3, wu0, wu1, wu2, wu3, xa0, xa1, xb0, xb1;
+
+                    nv_unpack8_f4(wg4.x, wg0, wg1); nv_unpack8_f4(wg4.y, wg2, wg3);
+                    nv_unpack8_f4(wu4.x, wu0, wu1); nv_unpack8_f4(wu4.y, wu2, wu3);
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < Q; ++q) {
+                        const uint qs = CLAMPED ? min(uint(q), win_cnt - 1u) : uint(q);
+                        threadgroup const uint4* xp = s_buf + qs * ROW_STRIDE + 4u * c_loc;
+                        bf_unpack8_f4(xp[0], xa0, xa1); bf_unpack8_f4(xp[1], xb0, xb1);
+                        ag[q] = nv_dot16_decoded(wg0, wg1, wg2, wg3, scg0, xa0, xa1, xb0, xb1, ag[q]);
+                        au[q] = nv_dot16_decoded(wu0, wu1, wu2, wu3, scu0, xa0, xa1, xb0, xb1, au[q]);
+                    }
+                    nv_unpack8_f4(wg4.z, wg0, wg1); nv_unpack8_f4(wg4.w, wg2, wg3);
+                    nv_unpack8_f4(wu4.z, wu0, wu1); nv_unpack8_f4(wu4.w, wu2, wu3);
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < Q; ++q) {
+                        const uint qs = CLAMPED ? min(uint(q), win_cnt - 1u) : uint(q);
+                        threadgroup const uint4* xp = s_buf + qs * ROW_STRIDE + 4u * c_loc;
+                        bf_unpack8_f4(xp[2], xa0, xa1); bf_unpack8_f4(xp[3], xb0, xb1);
+                        ag[q] = nv_dot16_decoded(wg0, wg1, wg2, wg3, scg1, xa0, xa1, xb0, xb1, ag[q]);
+                        au[q] = nv_dot16_decoded(wu0, wu1, wu2, wu3, scu1, xa0, xa1, xb0, xb1, au[q]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!r_ok) return;
+    if (((H & 16u) != 0u) && (li == 0u)) {
+        const uint u = nc32 * 2u;
+        const uint2 w_g = nv_load_w8(wg + u * 8u, false);
+        const uint2 w_u = nv_load_w8(wu + u * 8u, false);
+        const float sc_g = nv_e4m3_scale_folded(sgp[u]);
+        const float sc_u = nv_e4m3_scale_folded(sup[u]);
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            if (!CLAMPED || uint(q) < win_cnt) {
+                const uint m = nv_unpack_m32(packed_m, q);
+                const uint4 x0 = bf_load8(x + ulong(m) * H + u * 16u,      x_a16);
+                const uint4 x1 = bf_load8(x + ulong(m) * H + u * 16u + 8u, x_a16);
+                ag[q] = nv_dot16_u2(w_g, sc_g, x0, x1, ag[q]);
+                au[q] = nv_dot16_u2(w_u, sc_u, x0, x1, au[q]);
+            }
+        }
+    }
+
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) {
+        ag[q] = nv_reduce8(ag[q]);
+        au[q] = nv_reduce8(au[q]);
+    }
+    if (li == 0u) {
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            if (!CLAMPED || uint(q) < win_cnt) {
+                const ulong pi = ulong(nv_unpack_p32(packed_p, q));
+                mid_out[pi * I + r] = ink_situ_bf16(ag[q] * gs_g, au[q] * gs_u, expert_wts[pi], gate_cap, up_cap);
+            }
+        }
+    }
+}
+
+template <uint MAX_W>
+inline void nv_moe_w13_situ_union32_impl(device const ushort*   x,
+                                         device const float*    expert_wts,
+                                         device const uchar*    union_buf,
+                                         device const uchar*    w13,
+                                         device const uchar*    s13,
+                                         device const float*    amax13,
+                                         device ushort*         mid_out,
+                                         threadgroup uint4*     s_buf,
+                                         constant MoeSimtParams& p,
+                                         uint2 tg, uint tid, uint sg, uint lane) {
+    device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;
+    if (tg.x >= hdr->u_count) return;
+    device const UnionEntry32* entries = (device const UnionEntry32*)(union_buf + sizeof(UnionTableHeader));
+    device const UnionEntry32& ent = entries[tg.x];
+    const uint e = ent.expert_id;
+    uint m_rem = ent.row_mask & ((p.num_rows >= 32u) ? 0xFFFFFFFFu : ((1u << p.num_rows) - 1u));
+    const uint H = p.hidden_size;
+    const uint I = p.inter_size;
+    if (m_rem == 0u || e >= p.num_experts || tg.y * 16u >= I) return;
+
+    const uint  r         = tg.y * 16u + sg * 4u + (lane >> 3);
+    const uint  li        = lane & 7u;
+    const bool  r_ok      = (r < I);
+    const uint  nc32      = H >> 5;
+    const uint  nb16      = H >> 4;
+    const ulong roww      = ulong(nb16) * 8ul;
+    const bool  x_a16     = ((p.flags & 4u) != 0u) && ((H & 7u) == 0u);
+    const bool  w_a16     = ((p.flags & 8u) != 0u) && ((H & 31u) == 0u);
+    const bool  s_even    = ((ulong(s13) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+    const bool  amax_pair = (p.flags & 16u) != 0u;
+    const ulong rg        = ulong(e) * 2ul * I + min(r, I - 1u);
+    device const uchar* wg  = w13 + rg * roww;
+    device const uchar* wu  = w13 + (rg + I) * roww;
+    device const uchar* sgp = s13 + rg * nb16;
+    device const uchar* sup = s13 + (rg + I) * nb16;
+    const float gs_g = nv_global_scale(amax13[amax_pair ? (2u * e) : e], p.outer_denom);
+    const float gs_u = nv_global_scale(amax13[amax_pair ? (2u * e + 1u) : e], p.outer_denom);
+
+    while (m_rem != 0u) {
+        uint2 packed_m;
+        uint4 packed_p;
+        uint  win_cnt;
+        nv_pop_union_window32<MAX_W>(ent, m_rem, p.topk, packed_m, packed_p, win_cnt);
+
+        if (win_cnt == 1u) {
+            nv_w13_union32_lg8<1, 72u, true, false>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, win_cnt, wg, wu, sgp, sup, mid_out, s_buf, H, I, nc32, r, tid, li, r_ok, x_a16, w_a16, s_even, p.gate_cap, p.up_cap);
+            if (m_rem != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else if (win_cnt <= 2u) {
+            nv_w13_union32_lg8<2, 40u, false, true>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, win_cnt, wg, wu, sgp, sup, mid_out, s_buf, H, I, nc32, r, tid, li, r_ok, x_a16, w_a16, s_even, p.gate_cap, p.up_cap);
+        } else if constexpr (MAX_W <= 4u) {
+            nv_w13_union32_lg8<4, 24u, false, true>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, win_cnt, wg, wu, sgp, sup, mid_out, s_buf, H, I, nc32, r, tid, li, r_ok, x_a16, w_a16, s_even, p.gate_cap, p.up_cap);
+        } else {
+            if (win_cnt <= 4u) {
+                nv_w13_union32_lg8<4, 32u, false, true>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, win_cnt, wg, wu, sgp, sup, mid_out, s_buf, H, I, nc32, r, tid, li, r_ok, x_a16, w_a16, s_even, p.gate_cap, p.up_cap);
+            } else {
+                nv_w13_union32_lg8<8, 16u, false, true>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, win_cnt, wg, wu, sgp, sup, mid_out, s_buf, H, I, nc32, r, tid, li, r_ok, x_a16, w_a16, s_even, p.gate_cap, p.up_cap);
+            }
+        }
+    }
+}
+
+kernel void nv_moe_w13_situ_union32_r4(device const ushort*   x          [[buffer(0)]],
+                                       device const float*    expert_wts [[buffer(1)]],
+                                       device const uchar*    union_buf  [[buffer(2)]],
+                                       device const uchar*    w13        [[buffer(3)]],
+                                       device const uchar*    s13        [[buffer(4)]],
+                                       device const float*    amax13     [[buffer(5)]],
+                                       device ushort*         mid_out    [[buffer(6)]],
+                                       constant MoeSimtParams& p         [[buffer(7)]],
+                                       uint2 tg   [[threadgroup_position_in_grid]],
+                                       uint  tid  [[thread_index_in_threadgroup]],
+                                       uint  sg   [[simdgroup_index_in_threadgroup]],
+                                       uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 s_buf[384];
+    nv_moe_w13_situ_union32_impl<4u>(x, expert_wts, union_buf, w13, s13, amax13, mid_out, s_buf, p, tg, tid, sg, lane);
+}
+
+kernel void nv_moe_w13_situ_union32_r8(device const ushort*   x          [[buffer(0)]],
+                                       device const float*    expert_wts [[buffer(1)]],
+                                       device const uchar*    union_buf  [[buffer(2)]],
+                                       device const uchar*    w13        [[buffer(3)]],
+                                       device const uchar*    s13        [[buffer(4)]],
+                                       device const float*    amax13     [[buffer(5)]],
+                                       device ushort*         mid_out    [[buffer(6)]],
+                                       constant MoeSimtParams& p         [[buffer(7)]],
+                                       uint2 tg   [[threadgroup_position_in_grid]],
+                                       uint  tid  [[thread_index_in_threadgroup]],
+                                       uint  sg   [[simdgroup_index_in_threadgroup]],
+                                       uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 s_buf[512];
+    nv_moe_w13_situ_union32_impl<8u>(x, expert_wts, union_buf, w13, s13, amax13, mid_out, s_buf, p, tg, tid, sg, lane);
+}
+
+// ============================================================================
 // 5. Single-Pass (`MAX_W <= 16`!) `LG = 8, NR = 1` Union `w2` (`R = 2..16`, `grid_y = 144` ABI, `tg = 128`)!
 // ============================================================================
 template <int Q, uint STEP_C, bool FULL_ROW, bool CLAMPED>
@@ -1403,6 +1813,295 @@ kernel void nv_moe_w2_union(device const ushort*            mid_in     [[buffer(
 }
 
 // ============================================================================
+// 5b. 32-Row Union `w2` + Self-Resetting Last-TG Combine & Optional TAIL=1 (`R = 1..32`):
+// ============================================================================
+template <int Q, uint STEP_C, bool FULL_ROW, bool CLAMPED>
+inline void nv_w2_union32_lg8(device const ushort*            mid_in,
+                              uint4                           packed_p,
+                              uint                            win_cnt,
+                              device const uchar*             wr,
+                              device const uchar*             sr,
+                              float                           gs2,
+                              coherent(device) device ushort* y_pair,
+                              threadgroup uint4*              s_buf,
+                              uint H, uint I, uint nc32, uint n, uint tid, uint li,
+                              bool n_ok, bool m_a16, bool w_a16, bool s_even) {
+    float acc[Q];
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) acc[q] = 0.0f;
+
+    if constexpr (FULL_ROW) {
+        const uint pr0 = nv_unpack_p32(packed_p, 0);
+        device const ushort* mr0 = mid_in + ulong(pr0) * I;
+        if (I <= 1152u) {
+            const uint i8 = I >> 3;
+            for (uint i = tid; i < i8; i += 128u) {
+                s_buf[i] = bf_load8(mr0 + i * 8u, m_a16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (n_ok) {
+            for (uint c = li; c < nc32; c += NV_LG8) {
+                const uint4  w4  = nv_load_w16(wr + c * 16u, w_a16);
+                const ushort s16 = nv_load_s2(sr + c * 2u, s_even);
+                float4 ha0, ha1, hb0, hb1, w0, w1, w2v, w3v;
+                {
+                    const uint4 h0 = (I <= 1152u) ? s_buf[4u * c + 0u] : bf_load8(mr0 + (4u * c + 0u) * 8u, m_a16);
+                    const uint4 h1 = (I <= 1152u) ? s_buf[4u * c + 1u] : bf_load8(mr0 + (4u * c + 1u) * 8u, m_a16);
+                    bf_unpack8_f4(h0, ha0, ha1); bf_unpack8_f4(h1, hb0, hb1);
+                    nv_unpack8_f4(w4.x, w0, w1); nv_unpack8_f4(w4.y, w2v, w3v);
+                    acc[0] = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s16 & 0xFFu), ha0, ha1, hb0, hb1, acc[0]);
+                }
+                {
+                    const uint4 h2 = (I <= 1152u) ? s_buf[4u * c + 2u] : bf_load8(mr0 + (4u * c + 2u) * 8u, m_a16);
+                    const uint4 h3 = (I <= 1152u) ? s_buf[4u * c + 3u] : bf_load8(mr0 + (4u * c + 3u) * 8u, m_a16);
+                    bf_unpack8_f4(h2, ha0, ha1); bf_unpack8_f4(h3, hb0, hb1);
+                    nv_unpack8_f4(w4.z, w0, w1); nv_unpack8_f4(w4.w, w2v, w3v);
+                    acc[0] = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s16 >> 8), ha0, ha1, hb0, hb1, acc[0]);
+                }
+            }
+        }
+    } else {
+        constexpr uint ROW_STRIDE = STEP_C * 4u;
+        for (uint c0 = 0u; c0 < nc32; c0 += STEP_C) {
+            const uint blk_c  = min(STEP_C, nc32 - c0);
+            const uint blk_u4 = blk_c * 4u;
+            const uint tot_u4 = win_cnt * blk_u4;
+            for (uint idx = tid; idx < tot_u4; idx += 128u) {
+                const uint q   = idx / blk_u4;
+                const uint u4i = idx - q * blk_u4;
+                const uint pr  = nv_unpack_p32(packed_p, int(q));
+                s_buf[q * ROW_STRIDE + u4i] = bf_load8(mid_in + ulong(pr) * I + (c0 * 4u + u4i) * 8u, m_a16);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (n_ok) {
+                for (uint c_loc = li; c_loc < blk_c; c_loc += NV_LG8) {
+                    const uint   c   = c0 + c_loc;
+                    const uint4  w4  = nv_load_w16(wr + c * 16u, w_a16);
+                    const ushort s16 = nv_load_s2(sr + c * 2u, s_even);
+                    const float  sc0 = nv_e4m3_scale_folded(s16 & 0xFFu);
+                    const float  sc1 = nv_e4m3_scale_folded(s16 >> 8);
+                    float4 w0, w1, w2v, w3v, ha0, ha1, hb0, hb1;
+
+                    nv_unpack8_f4(w4.x, w0, w1); nv_unpack8_f4(w4.y, w2v, w3v);
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < Q; ++q) {
+                        const uint qs = CLAMPED ? min(uint(q), win_cnt - 1u) : uint(q);
+                        threadgroup const uint4* hp = s_buf + qs * ROW_STRIDE + 4u * c_loc;
+                        bf_unpack8_f4(hp[0], ha0, ha1); bf_unpack8_f4(hp[1], hb0, hb1);
+                        acc[q] = nv_dot16_decoded(w0, w1, w2v, w3v, sc0, ha0, ha1, hb0, hb1, acc[q]);
+                    }
+                    nv_unpack8_f4(w4.z, w0, w1); nv_unpack8_f4(w4.w, w2v, w3v);
+                    _Pragma("clang loop unroll(full)")
+                    for (int q = 0; q < Q; ++q) {
+                        const uint qs = CLAMPED ? min(uint(q), win_cnt - 1u) : uint(q);
+                        threadgroup const uint4* hp = s_buf + qs * ROW_STRIDE + 4u * c_loc;
+                        bf_unpack8_f4(hp[2], ha0, ha1); bf_unpack8_f4(hp[3], hb0, hb1);
+                        acc[q] = nv_dot16_decoded(w0, w1, w2v, w3v, sc1, ha0, ha1, hb0, hb1, acc[q]);
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!n_ok) return;
+    if (((I & 16u) != 0u) && (li == 0u)) {
+        const uint u = nc32 * 2u;
+        const uint2 wv = nv_load_w8(wr + u * 8u, false);
+        const float sc = nv_e4m3_scale_folded(sr[u]);
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            if (!CLAMPED || uint(q) < win_cnt) {
+                const uint pr = nv_unpack_p32(packed_p, q);
+                const uint4 h0 = bf_load8(mid_in + ulong(pr) * I + u * 16u,      m_a16);
+                const uint4 h1 = bf_load8(mid_in + ulong(pr) * I + u * 16u + 8u, m_a16);
+                acc[q] = nv_dot16_u2(wv, sc, h0, h1, acc[q]);
+            }
+        }
+    }
+
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) {
+        acc[q] = nv_reduce8(acc[q]);
+    }
+    if (li == 0u) {
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            if (!CLAMPED || uint(q) < win_cnt) {
+                const ulong pi = ulong(nv_unpack_p32(packed_p, q));
+                y_pair[pi * H + n] = f2bf(acc[q] * gs2);
+            }
+        }
+    }
+}
+
+template <uint MAX_W>
+inline void nv_moe_w2_union32_impl(device const ushort*            mid_in,
+                                   device const uchar*             union_buf,
+                                   device const uchar*             w2,
+                                   device const uchar*             s2,
+                                   device const float*             amax2,
+                                   coherent(device) device ushort* y_pair,
+                                   device atomic_uint*             tile_ctr,
+                                   device const int*               expert_ids,
+                                   device ushort*                  out_moe,
+                                   device const ushort*            sconv_w,
+                                   device ushort*                  conv_ring,
+                                   device const ushort*            attn_out,
+                                   device ushort*                  blocks,
+                                   device ushort*                  partial,
+                                   constant MoeSimtParams&         p,
+                                   threadgroup uint*               s_last,
+                                   threadgroup uint4*              s_buf,
+                                   uint2 tg, uint tid, uint sg, uint lane) {
+    const uint H = p.hidden_size;
+    const uint I = p.inter_size;
+    if (tg.y * 16u >= H) return;
+
+    device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;
+    const uint u_cnt = hdr->u_count;
+    const uint n     = tg.y * 16u + sg * 4u + (lane >> 3);
+    const uint li    = lane & 7u;
+
+    if (tg.x < u_cnt) {
+        device const UnionEntry32* entries = (device const UnionEntry32*)(union_buf + sizeof(UnionTableHeader));
+        device const UnionEntry32& ent = entries[tg.x];
+        const uint e = ent.expert_id;
+        uint m_rem = ent.row_mask & ((p.num_rows >= 32u) ? 0xFFFFFFFFu : ((1u << p.num_rows) - 1u));
+
+        if (m_rem != 0u && e < p.num_experts) {
+            const bool  n_ok   = (n < H);
+            const uint  nc32   = I >> 5;
+            const uint  nb16   = I >> 4;
+            const ulong roww   = ulong(nb16) * 8ul;
+            const bool  m_a16  = ((p.flags & 4u) != 0u) && ((I & 7u) == 0u);
+            const bool  w_a16  = ((p.flags & 8u) != 0u) && ((I & 31u) == 0u);
+            const bool  s_even = ((ulong(s2) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+            const ulong rn     = ulong(e) * H + min(n, H - 1u);
+            device const uchar* wr = w2 + rn * roww;
+            device const uchar* sr = s2 + rn * nb16;
+            const float gs2 = nv_global_scale(amax2[e], p.outer_denom);
+
+            while (m_rem != 0u) {
+                uint2 packed_m;
+                uint4 packed_p;
+                uint  win_cnt;
+                nv_pop_union_window32<MAX_W>(ent, m_rem, p.topk, packed_m, packed_p, win_cnt);
+                (void)packed_m;
+
+                if (win_cnt == 1u) {
+                    nv_w2_union32_lg8<1, 36u, true, false>(mid_in, packed_p, win_cnt, wr, sr, gs2, y_pair, s_buf, H, I, nc32, n, tid, li, n_ok, m_a16, w_a16, s_even);
+                    if (m_rem != 0u) {
+                        threadgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                } else if (win_cnt <= 2u) {
+                    nv_w2_union32_lg8<2, 40u, false, true>(mid_in, packed_p, win_cnt, wr, sr, gs2, y_pair, s_buf, H, I, nc32, n, tid, li, n_ok, m_a16, w_a16, s_even);
+                } else if constexpr (MAX_W <= 4u) {
+                    nv_w2_union32_lg8<4, 24u, false, true>(mid_in, packed_p, win_cnt, wr, sr, gs2, y_pair, s_buf, H, I, nc32, n, tid, li, n_ok, m_a16, w_a16, s_even);
+                } else {
+                    if (win_cnt <= 4u) {
+                        nv_w2_union32_lg8<4, 32u, false, true>(mid_in, packed_p, win_cnt, wr, sr, gs2, y_pair, s_buf, H, I, nc32, n, tid, li, n_ok, m_a16, w_a16, s_even);
+                    } else {
+                        nv_w2_union32_lg8<8, 16u, false, true>(mid_in, packed_p, win_cnt, wr, sr, gs2, y_pair, s_buf, H, I, nc32, n, tid, li, n_ok, m_a16, w_a16, s_even);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!ink_moe_rt_last(tile_ctr + tg.y, max(u_cnt, 1u), tid, s_last)) return;
+    threadgroup ushort* s_moe_flat = (threadgroup ushort*)s_buf; // 1,024 B (R<=32) << s_buf (disjoint from s_last at end!)
+    const uint R     = min(p.num_rows, 32u);
+    const uint K     = p.topk;
+    const uint E     = p.num_experts;
+    const uint c_loc = tid & 15u;
+    const uint r_grp = tid >> 4;
+    const uint c     = tg.y * 16u + c_loc;
+    const bool fuse_tail = (p.flags & 1u) != 0u;
+
+    if (c < H) {
+        for (uint r_i = r_grp; r_i < R; r_i += 8u) {
+            float sum_c = 0.0f;
+            for (uint k = 0u; k < K; ++k) {
+                const int id = expert_ids[r_i * K + k];
+                if (id < 0 || uint(id) >= E) continue;
+                sum_c += bf2f(y_pair[(ulong(r_i) * K + k) * H + c]);
+            }
+            const ushort m_bf = f2bf(sum_c);
+            if (!fuse_tail) {
+                out_moe[ulong(r_i) * H + c] = m_bf;
+            } else {
+                s_moe_flat[r_i * 16u + c_loc] = m_bf;
+            }
+        }
+    }
+    if (fuse_tail) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 16u && c < H) {
+            ushort moe_col[32];
+            for (uint r_i = 0u; r_i < R; ++r_i) moe_col[r_i] = s_moe_flat[r_i * 16u + c_loc];
+            ink_apply_moe_tail_channel(R, H, p.pos0, p.ring_rows, p.num_blocks,
+                                       (p.flags & 2u) != 0u, (p.flags & 32u) != 0u, p.tree_parent, c, moe_col,
+                                       sconv_w, conv_ring, attn_out, blocks, partial);
+        }
+    }
+}
+
+kernel void nv_moe_w2_union32_r4(device const ushort*            mid_in     [[buffer(0)]],
+                                 device const uchar*             union_buf  [[buffer(1)]],
+                                 device const uchar*             w2         [[buffer(2)]],
+                                 device const uchar*             s2         [[buffer(3)]],
+                                 device const float*             amax2      [[buffer(4)]],
+                                 coherent(device) device ushort* y_pair     [[buffer(5)]],
+                                 device atomic_uint*             tile_ctr   [[buffer(6)]],
+                                 device const int*               expert_ids [[buffer(7)]],
+                                 device ushort*                  out_moe    [[buffer(8)]],
+                                 device const ushort*            sconv_w    [[buffer(9)]],
+                                 device ushort*                  conv_ring  [[buffer(10)]],
+                                 device const ushort*            attn_out   [[buffer(11)]],
+                                 device ushort*                  blocks     [[buffer(12)]],
+                                 device ushort*                  partial    [[buffer(13)]],
+                                 constant MoeSimtParams&         p          [[buffer(14)]],
+                                 uint2 tg   [[threadgroup_position_in_grid]],
+                                 uint  tid  [[thread_index_in_threadgroup]],
+                                 uint  sg   [[simdgroup_index_in_threadgroup]],
+                                 uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint  s_last;
+    threadgroup uint4 s_buf[384];
+    nv_moe_w2_union32_impl<4u>(mid_in, union_buf, w2, s2, amax2, y_pair, tile_ctr, expert_ids,
+                               out_moe, sconv_w, conv_ring, attn_out, blocks, partial, p,
+                               &s_last, s_buf, tg, tid, sg, lane);
+}
+
+kernel void nv_moe_w2_union32_r8(device const ushort*            mid_in     [[buffer(0)]],
+                                 device const uchar*             union_buf  [[buffer(1)]],
+                                 device const uchar*             w2         [[buffer(2)]],
+                                 device const uchar*             s2         [[buffer(3)]],
+                                 device const float*             amax2      [[buffer(4)]],
+                                 coherent(device) device ushort* y_pair     [[buffer(5)]],
+                                 device atomic_uint*             tile_ctr   [[buffer(6)]],
+                                 device const int*               expert_ids [[buffer(7)]],
+                                 device ushort*                  out_moe    [[buffer(8)]],
+                                 device const ushort*            sconv_w    [[buffer(9)]],
+                                 device ushort*                  conv_ring  [[buffer(10)]],
+                                 device const ushort*            attn_out   [[buffer(11)]],
+                                 device ushort*                  blocks     [[buffer(12)]],
+                                 device ushort*                  partial    [[buffer(13)]],
+                                 constant MoeSimtParams&         p          [[buffer(14)]],
+                                 uint2 tg   [[threadgroup_position_in_grid]],
+                                 uint  tid  [[thread_index_in_threadgroup]],
+                                 uint  sg   [[simdgroup_index_in_threadgroup]],
+                                 uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 s_buf[512];
+    nv_moe_w2_union32_impl<8u>(mid_in, union_buf, w2, s2, amax2, y_pair, tile_ctr, expert_ids,
+                               out_moe, sconv_w, conv_ring, attn_out, blocks, partial, p,
+                               ((threadgroup uint*)s_buf) + (512u * 4u - 1u), s_buf, tg, tid, sg, lane);
+}
+
+// ============================================================================
 // Tail Gather after `nv_moe_w2_union` / `mx_moe_w2_union` (1 thread per output channel c in 0..2303: grid=(72,1,1), tg=(32,1,1)).
 kernel void ink_moe_gather_tail(device const ushort*   y_pair     [[buffer(0)]],
                                 device const int*      expert_ids [[buffer(1)]],
@@ -1434,8 +2133,8 @@ kernel void ink_moe_gather_tail(device const ushort*   y_pair     [[buffer(0)]],
         return;
     }
 
-    ushort moe_col[16];
-    const uint R_cap = min(R, 16u);
+    ushort moe_col[32];
+    const uint R_cap = min(R, 32u);
     for (uint r = 0u; r < R_cap; ++r) {
         float sum_c = 0.0f;
         for (uint k = 0u; k < K; ++k) {
@@ -1451,7 +2150,7 @@ kernel void ink_moe_gather_tail(device const ushort*   y_pair     [[buffer(0)]],
                                sconv_w, conv_ring, attn_out, blocks, partial);
 }
 
-// Fused `w2 + combine + optional TAIL=1` requiring ZERO `y_pair` scratch (R = 1..16 fallback):
+// Fused `w2 + combine + optional TAIL=1` requiring ZERO `y_pair` scratch (R = 1..32 fallback):
 // Grid = (R or 1, ceil(H / 16) = 144, 1), TG = (128, 1, 1) (`LG = 8` -> 0 bit diffs vs `w2_r1` & `w2_union`!).
 kernel void nv_moe_w2_tail_mr(device const ushort*   mid_in     [[buffer(0)]],
                               device const int*      expert_ids [[buffer(1)]],
@@ -1469,13 +2168,13 @@ kernel void nv_moe_w2_tail_mr(device const ushort*   mid_in     [[buffer(0)]],
                               uint  tid  [[thread_index_in_threadgroup]],
                               uint  sg   [[simdgroup_index_in_threadgroup]],
                               uint  lane [[thread_index_in_simdgroup]]) {
-    threadgroup ushort s_moe[16][16];
+    threadgroup ushort s_moe[32][16];
 
     const uint H = p.hidden_size;
     const uint I = p.inter_size;
     const uint K = p.topk;
     const uint E = p.num_experts;
-    const uint R = min(p.num_rows, 16u);
+    const uint R = min(p.num_rows, 32u);
     if (tg.y * 16u >= H) return;
 
     const uint  col_loc   = sg * 4u + (lane >> 3);
@@ -1537,7 +2236,7 @@ kernel void nv_moe_w2_tail_mr(device const ushort*   mid_in     [[buffer(0)]],
     if (fuse_tail) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < 16u && (tg.y * 16u + tid) < H) {
-            ushort moe_col[16];
+            ushort moe_col[32];
             for (uint r = 0u; r < R; ++r) moe_col[r] = s_moe[r][tid];
             ink_apply_moe_tail_channel(R, H, p.pos0, p.ring_rows, p.num_blocks,
                                        (p.flags & 2u) != 0u, (p.flags & 32u) != 0u, p.tree_parent, tg.y * 16u + tid, moe_col,
