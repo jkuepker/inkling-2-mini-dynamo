@@ -833,7 +833,7 @@ void OpenAiApiHandler::handle_props(HttpResponse* resp) {
 void OpenAiApiHandler::handle_version(HttpResponse* resp) {
     ServerInfo info = engine_.server_info();
     std::string out;
-    out.append("{\"version\":\"0.1.0\",\"git_sha\":");
+    out.append("{\"version\":\"0.2.0\",\"git_sha\":");
     detail::append_json_string(info.git_sha, &out);
     out.push_back('}');
     resp->status = 200;
