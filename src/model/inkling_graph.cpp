@@ -482,7 +482,8 @@ InklingGraph::InklingGraph(const EngineConfig& cfg,
       }() ? std::max<uint32_t>({cfg.prefill_chunk, cfg.busy_chunk, cfg.max_num_seqs,
                                 static_cast<uint32_t>(std::strtoul(std::getenv("DYNAMO_MAX_CHUNK_ROWS"), nullptr, 10))})
           : std::max<uint32_t>({cfg.prefill_chunk, cfg.busy_chunk, cfg.max_num_seqs,
-                                (cfg.prefill_chunk >= 2048u) ? 2080u : 16u})) {}
+                                (cfg.prefill_chunk > 2080u) ? (cfg.prefill_chunk + 128u)
+                                                            : ((cfg.prefill_chunk >= 2048u) ? 2080u : 16u)})) {}
 
 Status InklingGraph::init() {
     // Load lightweight embed_norm + rmsnorm pipelines if metallib is loaded (graceful in mock tests)
@@ -911,19 +912,21 @@ Status InklingGraph::encode_forward_48_visits(SequenceKVState& slot,
             ip.exact_rows      = exact_rows;
         };
 
-        static const bool kProfEnv = (std::getenv("DYNAMO_PROFILE_STAGES") != nullptr);
-        static uint32_t s_prof_calls_r[17] = {};
+        static const char* kProfEnvStr = std::getenv("DYNAMO_PROFILE_STAGES");
+        static const bool kProfEnv = (kProfEnvStr != nullptr);
+        static const bool kProfPrefill = (kProfEnv && std::strcmp(kProfEnvStr, "prefill") == 0);
+        static uint32_t s_prof_calls_r[18] = {};
         static double s_prof_us[8] = {};
         static uint32_t s_prof_disp[8] = {};
-        const bool want_prof_row = (num_tokens >= 1u && num_tokens <= 16u);
+        const bool want_prof_row = kProfPrefill ? (num_tokens >= 64u) : (num_tokens >= 1u && num_tokens <= 16u);
+        const uint32_t rk = kProfPrefill ? 17u : num_tokens;
         if (kProfEnv && want_prof_row && vi == 0u) {
-            const uint32_t rk = num_tokens;
             ++s_prof_calls_r[rk];
-            if (s_prof_calls_r[rk] == 3u) {
+            if (s_prof_calls_r[rk] == (kProfPrefill ? 2u : 3u)) {
                 for (int k = 0; k < 8; ++k) { s_prof_us[k] = 0.0; s_prof_disp[k] = 0; }
             }
         }
-        const bool prof_this = kProfEnv && want_prof_row && (s_prof_calls_r[num_tokens] == 3u);
+        const bool prof_this = kProfEnv && want_prof_row && (s_prof_calls_r[rk] == (kProfPrefill ? 2u : 3u));
         auto prof_flush = [&](int bucket) {
             if (!prof_this) return;
             s_prof_disp[bucket] += stream_.dispatches_in_current_frame();
@@ -1756,7 +1759,7 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
     bool any_export_dspark = false;
     for (uint32_t b = 0u; b < num_streams; ++b) {
         if (!slots[b] || !all_tokens[b] || !samplings[b] || chunk_lens[b] == 0u ||
-            chunk_lens[b] > 2048u || positions[b] >= total_lens[b] ||
+            chunk_lens[b] > max_chunk_rows_ || positions[b] >= total_lens[b] ||
             positions[b] + chunk_lens[b] > total_lens[b]) {
             return Status::Err(ErrorCode::InvalidArgument, "Invalid packed prefill stream bounds");
         }
@@ -6189,9 +6192,21 @@ void InklingEngine::worker_loop() {
         // 1035-tok prompts never slice into 512+512+11 or 1013+22 tails!), while still interleaving
         // active decodes cleanly on genuine long (> prefill_chunk) prefills.
         if (!prefill_idxs.empty()) {
+            const uint32_t env_max_chunk = []() -> uint32_t {
+                if (const char* s = std::getenv("DYNAMO_MAX_CHUNK_ROWS")) {
+                    const uint32_t v = static_cast<uint32_t>(std::strtoul(s, nullptr, 10));
+                    if (v >= 16u && v <= 8192u) return v;
+                }
+                return 0u;
+            }();
+            const uint32_t default_packed_rows = (cfg_.prefill_chunk > 2080u)
+                ? (cfg_.prefill_chunk + 128u)
+                : ((cfg_.prefill_chunk >= 2048u) ? 2080u : cfg_.prefill_chunk);
+            const uint32_t max_packed_rows = env_max_chunk ? std::max(env_max_chunk, cfg_.prefill_chunk)
+                                                           : default_packed_rows;
             bool has_long_prefill = false;
             for (size_t pi : prefill_idxs) {
-                if ((active[pi].prompt_len - active[pi].prefill_pos) > cfg_.prefill_chunk) {
+                if ((active[pi].prompt_len - active[pi].prefill_pos) > max_packed_rows) {
                     has_long_prefill = true;
                     break;
                 }
@@ -6214,16 +6229,9 @@ void InklingEngine::worker_loop() {
             }
 
             static const bool kNoPackedPrefill = (std::getenv("DYNAMO_NO_PACKED_PREFILL") != nullptr);
-            static const uint32_t kMaxPackedChunkRows = []() -> uint32_t {
-                if (const char* s = std::getenv("DYNAMO_MAX_CHUNK_ROWS")) {
-                    const uint32_t v = static_cast<uint32_t>(std::strtoul(s, nullptr, 10));
-                    if (v >= 16u && v <= 8192u) return v;
-                }
-                return 2080u;
-            }();
             const uint32_t packed_chunk_cap = (!kNoPackedPrefill && (decode_idxs.empty() || defer_decode_for_burst) &&
                                                cfg_.prefill_chunk >= 2048u)
-                ? std::max<uint32_t>(chunk_cap, kMaxPackedChunkRows)
+                ? std::max<uint32_t>(chunk_cap, max_packed_rows)
                 : chunk_cap;
             if (kNoPackedPrefill) {
                 uint32_t prefill_budget_used = 0u;
@@ -6295,7 +6303,8 @@ void InklingEngine::worker_loop() {
                         next_prefill_rr = cand;
                         break;
                     }
-                    const uint32_t want = std::min({rem, packed_chunk_cap - prefill_budget_used, 2048u});
+                    const uint32_t per_seq_cap = (rem <= packed_chunk_cap) ? packed_chunk_cap : chunk_cap;
+                    const uint32_t want = std::min({rem, packed_chunk_cap - prefill_budget_used, per_seq_cap});
                     if (want == 0u) break;
                     p_idxs.push_back(cand);
                     p_wants.push_back(want);

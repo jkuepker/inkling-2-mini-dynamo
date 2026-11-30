@@ -37,7 +37,7 @@ struct MoeGroupParams {
     uint grid_x_gu;
     uint grid_x_dn;
     uint max_tiles;
-    uint pad;
+    uint gx_swizzle;
 };
 
 struct MoeSimtParams {
@@ -354,8 +354,15 @@ kernel void ink_moe_group_pairs(device const int*        expert_ids [[buffer(0)]
             off[E]   = int(all_o);
             tiles[E] = int(all_t);
             const uint gy = max(all_t, 1u);
-            ind_args[0] = IndirectGridArgs{p.grid_x_gu, gy, 1u, 0u};
-            ind_args[1] = IndirectGridArgs{p.grid_x_dn, gy, 1u, 0u};
+            if (p.gx_swizzle > 0u) {
+                const uint gx = p.gx_swizzle;
+                const uint tg_groups = (gy + gx - 1u) / gx;
+                ind_args[0] = IndirectGridArgs{gx, tg_groups * p.grid_x_gu, 1u, 0u};
+                ind_args[1] = IndirectGridArgs{gx, tg_groups * p.grid_x_dn, 1u, 0u};
+            } else {
+                ind_args[0] = IndirectGridArgs{p.grid_x_gu, gy, 1u, 0u};
+                ind_args[1] = IndirectGridArgs{p.grid_x_dn, gy, 1u, 0u};
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

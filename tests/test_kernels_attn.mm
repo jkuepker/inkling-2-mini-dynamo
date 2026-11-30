@@ -2682,6 +2682,63 @@ bool test_attn_prefill_nax_and_int8_qk(std::mt19937& rng, MetalDevice& dev, Meta
                      k_sw, v_sw, q_sc, r_sc, rproj, ref_t95);
         ok &= check_bf16_g0("Prefill NAX Full s12 row95 vs FP64", ref_t95,
                             static_cast<const uint16_t*>(b_o_f16.host_ptr) + (T - 1) * H * Dh);
+
+        // 2b. SWA `s12` (`T = 96 >= 64`, `is_full = false`, `rel_on_the_fly = true`) vs FP64 reference!
+        MetalBuffer b_rk_swa = alloc_zero(dev, Hk * ring_cap * Dh * 2);
+        MetalBuffer b_rv_swa = alloc_zero(dev, Hk * ring_cap * Dh * 2);
+        MetalBuffer b_kr_swa = alloc_zero(dev, 19 * Hk * Dh * 2), b_vr_swa = alloc_zero(dev, 19 * Hk * Dh * 2);
+        MetalBuffer b_o_swa  = alloc_zero(dev, T * H * Dh * 2);
+        AttnPrefillNaxDispatch ap_swa{};
+        ap_swa.q_raw = b_q.view(); ap_swa.r_raw = b_r.view(); ap_swa.gate = b_g.view(); ap_swa.sink = b_s.view();
+        ap_swa.k_raw = b_k.view(); ap_swa.v_raw = b_v.view();
+        ap_swa.q_l2_scale = b_qsc.view(); ap_swa.rel_l2_scale = b_rsc.view(); ap_swa.rel_proj_t = b_rpj.view();
+        ap_swa.k_sconv_w = b_ksw.view(); ap_swa.v_sconv_w = b_vsw.view();
+        ap_swa.conv_ring_k = b_kr_swa.view(); ap_swa.conv_ring_v = b_vr_swa.view();
+        ap_swa.kv_cache_k = b_rk_swa.view(); ap_swa.kv_cache_v = b_rv_swa.view();
+        ap_swa.out_gated = b_o_swa.view(); ap_swa.scratch = b_ws.view();
+        ap_swa.pos0 = 0; ap_swa.num_tokens = T; ap_swa.ring_capacity = ring_cap;
+        ap_swa.is_full_visit = false; ap_swa.int8_qk = false; ap_swa.rel_on_the_fly = true;
+        (void)strm.begin_frame();
+        disp.encode_attn_prefill_nax(strm, ap_swa);
+        (void)strm.commit(&ev); (void)strm.wait_event(ev);
+
+        std::vector<uint16_t> kh_s(T * Hk * Dh), vh_s(T * Hk * Dh);
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t kvh = 0; kvh < Hk; ++kvh) {
+                std::vector<double> kc(Dh, 0.0), vc(Dh, 0.0);
+                for (uint32_t l = 0; l < 4u; ++l) {
+                    if (int(t) - int(l) < 0) continue;
+                    const uint32_t tp = t - l;
+                    for (uint32_t d = 0; d < Dh; ++d) {
+                        const double xk = bf2f(k_raw[(tp * Hk + kvh) * Dh + d]);
+                        const double xv = bf2f(v_raw[(tp * Hk + kvh) * Dh + d]);
+                        const double wk = bf2f(k_sw[(l * Hk + kvh) * Dh + d]) + (l == 0 ? 1.0 : 0.0);
+                        const double wv = bf2f(v_sw[(l * Hk + kvh) * Dh + d]) + (l == 0 ? 1.0 : 0.0);
+                        kc[d] += wk * xk; vc[d] += wv * xv;
+                    }
+                }
+                double kss = 0.0, vss = 0.0;
+                for (uint32_t d = 0; d < Dh; ++d) {
+                    kc[d] = rA(float(kc[d] / std::sqrt(5.0)));
+                    vc[d] = rA(float(vc[d] / std::sqrt(5.0)));
+                    kss += kc[d] * kc[d]; vss += vc[d] * vc[d];
+                }
+                const double km = std::min(double(kQkL2Clip) / (std::sqrt(kss) + 1e-6), 1.0);
+                const double vi = 1.0 / std::sqrt(vss / Dh + 1e-6);
+                for (uint32_t d = 0; d < Dh; ++d) {
+                    kh_s[(t * Hk + kvh) * Dh + d] = f2bf_u16(float(kc[d] * km));
+                    vh_s[(t * Hk + kvh) * Dh + d] = f2bf_u16(float(vc[d] * vi));
+                }
+            }
+        }
+        std::vector<double> ref_swa95;
+        std::vector<uint16_t> kh_s95(kh_s.begin(), kh_s.begin() + (T - 1) * Hk * Dh);
+        std::vector<uint16_t> vh_s95(vh_s.begin(), vh_s.begin() + (T - 1) * Hk * Dh);
+        cpu_attn_ref(1, T - 1u, H, Hk, Dh, d_rel, E_rel, W, false, 8192u, 0.1f, p95, m95,
+                     q95, r95, g95, s95, kh_s95, vh_s95, kc95, vc95, {}, {}, kr95, vr95,
+                     k_sw, v_sw, q_sc, r_sc, rproj, ref_swa95);
+        ok &= check_bf16_g0("Prefill NAX SWA  s12 row95 vs FP64", ref_swa95,
+                            static_cast<const uint16_t*>(b_o_swa.host_ptr) + (T - 1) * H * Dh);
     }
 
     // 3. Unaligned Full prefix-cache suffix (`pos0 = 97, T = 32`, `pos0 % 32 != 0`, `!staged`, `kv_end = 129`):
@@ -5136,9 +5193,9 @@ void run_bench(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, At
             }
         }
 
-        // Prefill chunk T=2048 microbenchmarks (SWA vs Full @ pos0=0, 2048, 14336 + LoopBlend T=2048)
-        std::printf("\n=== PREFILL CHUNK T=2048 BENCH ===\n");
-        const uint32_t Tp = 2048u;
+        // Prefill chunk T=4096/2048/1024 microbenchmarks
+        std::printf("\n=== PREFILL CHUNK T=1024/2048/4096 BENCH ===\n");
+        const uint32_t Tp = 4096u;
         MetalBuffer bp_q  = alloc_fill(dev, rand_bf16(rng, Tp * H * Dh, 1.0f));
         MetalBuffer bp_r  = alloc_fill(dev, rand_bf16(rng, Tp * H * d_rel, 1.0f));
         MetalBuffer bp_g  = alloc_fill(dev, rand_bf16(rng, Tp * H * Dh, 0.5f));
@@ -5148,14 +5205,16 @@ void run_bench(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, At
         MetalBuffer bp_kt = alloc_fill(dev, rand_bf16(rng, Tp * Hk * 4, 0.1f));
         MetalBuffer bp_vt = alloc_fill(dev, rand_bf16(rng, Tp * Hk * 4, 0.1f));
         MetalBuffer bp_o  = alloc_zero(dev, Tp * H * Dh * 2);
-        MetalBuffer bp_ws = alloc_zero(dev, 96ull * 1024 * 1024);
+        MetalBuffer bp_ws = alloc_zero(dev, 384ull * 1024 * 1024);
 
-        struct PCfg { uint32_t T; uint32_t pos0; bool full; bool i8; };
+        struct PCfg { uint32_t T; uint32_t pos0; bool full; bool i8; bool otf; };
         const PCfg pcfgs[] = {
-            {2048, 0, false, false}, {2048, 14336, false, false},
-            {2048, 0, true, false},  {2048, 2048, true, false},  {2048, 14336, true, false},
-            {2048, 0, true, true},   {2048, 2048, true, true},   {2048, 14336, true, true},
-            {17,   16368, false, false}, {17, 16368, true, false},
+            {1024, 0, false, false, true},  {1024, 0, false, true, true},
+            {1024, 0, true,  false, true},  {1024, 0, true,  true, true},
+            {4096, 0, false, false, true},  {4096, 0, false, true, true},  {4096, 0, false, false, false},
+            {4096, 4096, false, false, true}, {4096, 4096, false, true, true},
+            {4096, 0, true,  false, true},  {4096, 0, true,  true, true},
+            {4096, 12288, true, true, true},
         };
         for (const PCfg& pc : pcfgs) {
             AttnPrefillNaxDispatch ap{};
@@ -5170,15 +5229,15 @@ void run_bench(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, At
             ap.kv_cache_v = pc.full ? b_pg_v.view() : b_ring_v.view();
             ap.page_table = b_pt.view(); ap.out_gated = bp_o.view(0, pc.T * H * Dh * 2); ap.scratch = bp_ws.view();
             ap.pos0 = pc.pos0; ap.num_tokens = pc.T; ap.ring_capacity = ring_cap; ap.page_tokens = page_tok;
-            ap.is_full_visit = pc.full; ap.int8_qk = pc.i8; ap.rel_on_the_fly = true;
+            ap.is_full_visit = pc.full; ap.int8_qk = pc.i8; ap.rel_on_the_fly = pc.otf;
             uint32_t nd = 0;
             const double us = bench_frame_us(strm, [&] {
                 disp.encode_attn_prefill_nax(strm, ap);
                 strm.stage_barrier(StageBarrier::DispatchToDispatch);
                 nd = strm.dispatches_in_current_frame();
-            }, 4, 2);
-            std::printf("  prefill_attn T=%-4u pos0=%-5u %-4s i8=%d : %8.1f us/visit (%u disp)\n",
-                        pc.T, pc.pos0, pc.full ? "full" : "swa", int(pc.i8), us, nd);
+            }, 3, 1);
+            std::printf("  prefill_attn T=%-4u pos0=%-5u %-4s i8=%d otf=%d : %8.1f us/visit (%u disp)\n",
+                        pc.T, pc.pos0, pc.full ? "full" : "swa", int(pc.i8), int(pc.otf), us, nd);
         }
 
         // MixRouteFused & ConvNextMixFused at T=2048 (looped P12 controllers!)

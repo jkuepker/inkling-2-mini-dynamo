@@ -18,7 +18,7 @@ constexpr uint64_t kRingSlots         = 64;
 constexpr uint64_t kRingSlotBytes     = 1536ull * 1024ull; // 1.5 MiB x 64 = 96 MiB
 constexpr uint64_t kScratchTotalBytes = kRingSlots * kRingSlotBytes;
 constexpr uint32_t kLoopBlendChunkRows = 128;
-constexpr uint32_t kLoopNaxChunkRows   = 2048;
+constexpr uint32_t kLoopNaxChunkRows   = 4224;
 constexpr uint32_t kConvRingRows       = kSConvHistory + 16; // 19
 constexpr float    kAttnScale          = 0.08838834764831845f; // 1 / sqrt(128)
 constexpr float    kConvScaleStatic    = 0.4472135955f;        // 1 / sqrt(5)
@@ -1899,10 +1899,10 @@ void AttnDispatcher::encode_attn_prefill_nax(MetalCommandStream& s, const AttnPr
             safe_view(p.kv_hot_bf16), safe_view(p.page_table),
             k_proc, v_proc, safe_view(p.out_gated), split_ml, split_acc,
         };
-        // SWA layers have `window == E_rel == 1024`, so every tile computes Toeplitz rel-pos:
-        // `s6` (`WCOLS=48`) runs single-pass rel-pos with half the barriers of `s12` (`WCOLS=32`), giving +6.7% E2E 4K prefill!
-        static const bool kForceSwaBq64 = (std::getenv("DYNAMO_SWA_BQ64") != nullptr);
-        const bool use_bq64 = (is_full || kForceSwaBq64 || kForceBq64) && (n_pf_splits == 1u) && (T >= 64u);
+        // v2 `s12` (`BQ=64`, 12 SGs, 1-pass `(lr, tk)` rel_sg, zero-TG register softmax & `p_ct`)
+        // wins both SWA and Full across T >= 64 (0.5x KV reads + 2x warps/core vs `s6`).
+        static const bool kForceSwaBq32 = (std::getenv("DYNAMO_SWA_BQ32") != nullptr);
+        const bool use_bq64 = (is_full || !kForceSwaBq32 || kForceBq64) && (n_pf_splits == 1u) && (T >= 64u);
         if (use_bq64) {
             s.dispatch_threadgroups(pso_prefill_nax_s12_, ceil_div(T, 64u), Hk, 1,
                                     384, 1, 1, att_bufs, 19, &ap, sizeof(ap));

@@ -165,12 +165,12 @@ private:
     MetalPipeline p_nax_half_fp8_sc_f32_64_,  p_nax_half_fp8_sc_f32_32_;
     MetalPipeline p_nax_inproj_uni_half_fp8_;
     MetalPipeline p_nax_inproj_main_half_fp8_;
-    MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_64_;
+    MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_64_, p_nax_nv_moe_gu_96_;
     MetalPipeline p_nax_nv_moe_gu_f16_64_;
-    MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_64_;
+    MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_64_, p_nax_nv_moe_dn_96_;
     MetalPipeline p_nax_nv_moe_dn_f16_64_;
-    MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_;
-    MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_;
+    MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_, p_nax_mx_moe_gu_f16_96_;
+    MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_, p_nax_mx_moe_dn_f16_96_;
 
     // Exact FP8 HeadScreen pipelines (`lm_head_screen.metal` & `dense_proj.metal`)
     MetalPipeline p_screen_fp8_gemv_;
