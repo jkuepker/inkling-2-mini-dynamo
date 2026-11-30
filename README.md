@@ -14,17 +14,33 @@ Zero Python, zero MLX, and zero garbage collection in the serving hot path — e
 
 ## Benchmarks (Apple M5 Max · 128 GB Unified Memory · macOS)
 
-All speed and accuracy metrics below were verified end-to-end on Apple M5 Max with 45-second thermal cooldowns and `macmon` power/clock telemetry, with **60/60 bitwise exact parity** across plain, DSpark, DFlash2 chain, and DFlash2 tree decoding (`T=0`) and **zero-bias Plackett-Luce Mode B** rejection sampling (`T=1.0`).
+### Head-to-Head Engine Comparison (Nov 29, 2026 · Same Machine · 64K BF16 KV)
 
-| Engine / Weight Tier | Bundle Size | Plain Decode | Real-Prompt Decode (`DFlash2`) | `GSM8K(25)` Speed (Score) | `IFEval(25)` / `MMLU 8×10` | Cold Prefill (`1K..16K`) | `c=4` / `c=16` Agg | Long Context (`32K` / `64K`) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `llama.cpp` | — | `33 tok/s` | — | — | — | `124 tok/s` | — | — |
-| `oMLX` | — | `41–51 tok/s` | — | — | — | `1,310 tok/s` | — | — |
-| `mlx-serve` | — | `62–71 tok/s` | `74–86 tok/s` | — | baseline | `~1,800 tok/s` | `— / 138.6` | — |
-| **Dynamo `p12`** *(100% lossless + SSD)* | `19.4 GB` | `73.8 tok/s` | **`146.0 tok/s`** (`109.9` @ `T=1.0`) | **`140.9 tok/s`** (`96.0%`) | `88–92%` / `92.5%` | `2,187–2,560` (`3,311` marg / `2,934` bench) | `118 / 171` (`183` DSpark, `245` bench) | `32K` BF16: `80.7`<br>`64K` WHT: **`54.0`** |
-| **Dynamo `fp8attn`** *(G2 KL21 `0.0040`)* | `19.1 GB` | `82.5 tok/s` | **`167.3 tok/s`** (`252` count) | — | G2 `0/360` misses | `2,208–2,368` (`2,955` bench) | `117 / 179` (`261` bench) | `32K` BF16: **`100.9`** |
-| **Dynamo `turbo-v4`** *(G3 KL21 `0.0073`)* | `17.7 GB` | `86.4 tok/s` | `151.7 tok/s` (**`119.3`** @ `T=1.0`) | **`153.9 tok/s`** (`96.0%`) | G3 `0/364` & `0/1206` misses | **`2,403–2,667`** (`3,430` marg / `3,028` bench) | **`134 / 192`** (`261` bench, `269` dec phase) | `32K` BF16: `81.4`<br>`64K` WHT: `41.7` |
-| **Dynamo `turbo-v5`** *(24/24 MoE NVFP4)* | **`16.2 GB`** | **`86.4 tok/s`** (`10.33 ms` step) | `144.3–150 tok/s` (`102.7` @ `T=1.0`) | **`96.0%`** (`+8.7%` vs `p12` @ matched clock) | **`92.0%` / `88.8%`** *(within 2·SE of `p12`)* | `2,087–2,643` (warm `1.3 GHz`) | **`266.1 tok/s`** `c=16` bench (`+4.7%` vs `v4`) | `16K` SSD reload: `157–186 ms` |
+All five engines were benchmarked back-to-back on the **same Apple M5 Max (18-Core CPU / 40-Core GPU NAX / 128 GB Unified Memory)** with **64K BF16 KV cache** (`32 KiB/token`: `512 MiB` @ 16K, `2.0 GiB` @ 64K), 45-second idle thermal cooldowns, `macmon` clock telemetry, and identical streamed OpenAI HTTP workloads (`128..16K` nonce-prefixed cold prompts × 256 output tokens × 3 reps + warmup, `c=4` & `c=16` concurrent streams, plus pinned 25-problem `GSM8K` real-prompt decode & accuracy). Every engine ran its latest Nov 26–29 release and fastest supported native speculative decoder on `inkling2_loop`:
+
+| Engine (Version · Weights · Spec) | Size | `GSM8K-25` Decode *(Score · TTFT)* | Sweep Decode `128 / 1K / 4K / 16K` *(Peak)* | Cold Prefill `1K / 4K / 16K` *(Marg)* | `c=4` / `c=16` Agg |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `llama.cpp b12849` *(IQ4_NL · plain)* | `17.6 GB` | `42.5 tok/s` *(`96%` · `3.07 s`)* | `48.1 / 46.8 / 43.1 / 39.0` *(`61.8`)* | `418 / 218 / 134` *(`464`)* | `19.7 / 34.9 tok/s` |
+| `MTPLX v2.13.3` *(Opt Speed · DSpark)* | `17.2 GB` | `107.4 tok/s` *(`96%` · `0.43 s`)* | `78.8 / 81.1 / 88.0 / 74.9` *(`145.6`)* | `1,559 / 2,072 / 2,213` *(`2,329`)* | `66.3 / 68.3 tok/s` |
+| `mlx-serve v26.11.4` *(oQ4e · DSpark)* | `16.9 GB` | `105.0 tok/s` *(`96%` · `0.45 s`)* | `98.1 / 81.2 / 60.8 / 48.4` *(`172.4`)* | `2,548 / 3,084 / 1,774` *(`4,265`)* | `82.5 / 121.4 tok/s` |
+| `oMLX v0.8.4` *(oQ4e · DSpark)* | `16.9 GB` | `107.2 tok/s` *(`96%` · `0.37 s`)* | `97.4 / 77.8 / 91.3 / 77.0` *(`142.9`)* | `2,063 / 2,389 / 2,470` *(`3,068`)* | `77.5 / 131.9 tok/s` |
+| **Dynamo `p12`** *(100% Lossless · DFlash2)* | `19.4 GB` | **`137.5 tok/s`** *(`96%` · **`0.25 s`**)* | `97.1 / 101.9 / 97.4 / 87.0` *(`159.9`)* | `2,366 / 2,283 / 2,125` *(`3,071`)* | `115.3 / 171.9 tok/s` |
+| **Dynamo `turbo-v4`** *(G3 KL `0.0073` · DFlash2)* | `17.7 GB` | **`144.0 tok/s`** *(`96%` · **`0.25 s`**)* | **`117.3 / 109.6 / 100.0 / 89.0`** *(**`194.3`**)* | `2,248 / 2,250 / 2,136` *(`2,781`)* | **`118.2 / 175.5 tok/s`** |
+
+- **Real-Prompt Decode (`GSM8K-25`, all `96.0%`):** Dynamo `turbo-v4` hits **`144.0 tok/s`** (**`+34%`** faster than the fastest MLX engine and **`3.4×`** faster than `llama.cpp`) with **`0.25 s`** TTFT (**32–44% lower latency**). Even **100% bit-exact lossless** Dynamo `p12` (`137.5 tok/s`) outperforms every 4-bit quantized MLX engine by **`+28%`**.
+- **Long-Context & Concurrent Batching:** At `16K` BF16 context, Dynamo sustains **`89.0 tok/s`** (`+16%` vs `oMLX`, **`1.84×`** vs `mlx-serve`). Under `c=16` concurrent load, Dynamo reaches **`175.5 tok/s`** (**`+33%`** vs `oMLX`, **`+45%`** vs `mlx-serve`, **`2.57×`** vs `MTPLX`, **`5.0×`** vs `llama.cpp`).
+- **Prefill & Warm SSD Cache:** On cold HTTP prefill, `mlx-serve` peaks at `3,084 tok/s` at 4K (dropping to `1,774` at 16K) and `oMLX` reaches `2,470` at 16K, while Dynamo sustains `2,125–2,366` cold HTTP (`3,071` marginal, `3,028` native bench) with async writeback feeding its **`12.8 GB/s` 16K NVMe SSD prefix cache** (`157–186 ms` warm TTFT from 0% RAM).
+
+### Dynamo Weight Tiers, Speculative Modes & Quality Verification
+
+All tiers maintain **60/60 bitwise exact parity** across plain, DSpark, DFlash2 chain, and DFlash2 tree decoding (`T=0`) and **zero-bias Plackett-Luce Mode B** rejection sampling (`T=1.0`, analytic bias `1.11e-16`):
+
+| Dynamo Weight Tier | Size | Plain Decode | Real-Prompt `T=0` / `T=1.0` *(DFlash2)* | Accuracy (`GSM8K` / `IFEval` / `MMLU 8×10`) | Native `dynamo-bench` Prefill / `c=16` | Long Context (`32K` / `64K`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`p12`** *(100% bit-exact lossless)* | `19.4 GB` | `73.8 tok/s` | **`146.0`** / `109.9 tok/s` | `96.0%` / `88–92%` / `92.5%` | `2,934` / `245 tok/s` | `32K` BF16: `80.7`<br>`64K` WHT: **`54.0`** |
+| **`fp8attn`** *(G2 KL21 `0.0040`)* | `19.1 GB` | `82.5 tok/s` | **`167.3 tok/s`** *(`252` burst)* | G2 `0/360` misses | `2,955` / `261 tok/s` | `32K` BF16: **`100.9`** |
+| **`turbo-v4`** *(G3 KL21 `0.0073`)* | `17.7 GB` | `86.4 tok/s` | `151.7` / **`119.3 tok/s`** | `96.0%` / G3 `0/364` & `0/1206` misses | **`3,028`** / `261 tok/s` *(`269` dec)* | `32K` BF16: `81.4`<br>`64K` WHT: `41.7` |
+| **`turbo-v5`** *(24/24 MoE NVFP4)* | **`16.2 GB`** | **`86.4 tok/s`** *(`10.33 ms`)* | `144.3–150` / `102.7 tok/s` | **`96.0%`** / **`92.0%`** / `88.8%` *(within 2·SE)* | `2,643` / **`266.1 tok/s`** | `16K` SSD reload: `157–186 ms` |
 
 ### Hardware Roofline Utilization (Apple M5 Max)
 
