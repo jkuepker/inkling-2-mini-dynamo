@@ -5671,3 +5671,1435 @@ kernel void ink_attn_prefill_int8_nax_s6_v2(
     write_o64(o0, 0u);
     write_o64(o1, 64u);
 }
+
+// ============================================================================
+// v0.8.0 Goldmine 1: High-Throughput Prefill Loop Blend (`dest_uh` + `BK=64`
+// LoopDown v2 + 0-Spill 1-Barrier `NSG=8` LoopGF v4 + 1-Pass Norm/NormRoute)
+// & Fast `DqBf128x128` Split `in_proj` for `VisitPrepInProj` (`R >= 32`)!
+// ============================================================================
+
+namespace ap_loop {
+
+constant constexpr float NV_FOLD = 4194304.0f;
+
+struct ApAttnResParams {
+    uint  T;
+    uint  D;
+    uint  N_blocks;
+    uint  Q;
+    uint  S;
+    uint  Sd;
+    uint  G;
+    uint  flags;
+    uint  q_down;
+    uint  q_gain;
+    uint  q_forget;
+    uint  row_offset;
+    uint  n_rows_chunk;
+    uint  stream_idx;
+    float eps;
+    float src_eps;
+};
+
+struct ApRouterNormParams {
+    uint  T;
+    uint  D;
+    uint  E;
+    uint  K_top;
+    uint  N_blocks;
+    uint  Rr;
+    uint  pos0;
+    uint  n_wo_tgs;
+    uint  flags;
+    uint  wo_quant;
+    uint  ctrl_down_quant;
+    uint  ctrl_gain_quant;
+    uint  ctrl_forget_quant;
+    uint  grid_y_w13;
+    uint  grid_y_w2;
+    uint  row_offset;
+    float route_scale;
+    float cscale;
+    float eps;
+    float src_eps;
+    float wo_outer_denom;
+    uint  pad[3];
+    uint  tree_parent[4];
+};
+
+struct ApVisitInProjParams {
+    uint  T;
+    uint  D;
+    uint  N_blocks;
+    uint  S;
+    uint  flags;
+    uint  n_q;
+    uint  n_r;
+    uint  n_gate;
+    uint  n_sink;
+    uint  n_k;
+    uint  n_v;
+    uint  n_kt;
+    uint  n_vt;
+    uint  quant_main;
+    uint  quant_r;
+    uint  quant_sink;
+    uint  quant_taps;
+    uint  g_main;
+    uint  g_r;
+    uint  g_sink;
+    uint  g_taps;
+    uint  gtot;
+    float outer_denom;
+    float eps;
+    float src_eps;
+    uint  pad[3];
+};
+
+struct P12Row {
+    device const uint2* a;
+    device const uint*  b;
+    uint                bb;
+    device const uint*  side;
+    uint                ns;
+};
+
+inline P12Row p12_row(device const uchar* codes, device const uint* aux, uint nrows, uint r, uint k8) {
+    P12Row w;
+    device const uchar* base = codes + ulong(r) * (12u * k8);
+    w.a    = (device const uint2*)base;
+    w.b    = (device const uint*)(base + 8u * k8);
+    const uint m0 = aux[r];
+    const uint m1 = aux[r + 1u];
+    w.bb   = (m0 & 0xFFu) * 0x00800080u;
+    w.side = aux + nrows + 1u + (m0 >> 8);
+    w.ns   = (m1 >> 8) - (m0 >> 8);
+    return w;
+}
+
+inline uint4 p12_load(thread const P12Row& w, uint c) {
+    const uint2 a = w.a[c];
+    const uint  b = w.b[c];
+    const uint q3 = ((a.x >> 11) & 0x000F000Fu)
+                  | ((a.y >>  7) & 0x00F000F0u)
+                  | ((b   >>  3) & 0x07000700u)
+                  | ((b   <<  1) & 0x80008000u);
+    uint4 v = uint4((a.x & 0x87FF87FFu) + w.bb,
+                    (a.y & 0x87FF87FFu) + w.bb,
+                    (b   & 0x87FF87FFu) + w.bb,
+                    q3 + w.bb);
+    if (w.ns != 0u) {
+        if (w.ns <= 16u) {
+            for (uint e = 0u; e < w.ns; ++e) {
+                const uint ent = w.side[e];
+                const uint col = ent >> 16;
+                if ((col >> 3) == c) {
+                    const uint j  = (col >> 1) & 3u;
+                    const uint sh = (col & 1u) * 16u;
+                    v[j] = (v[j] & ~(0xFFFFu << sh)) | ((ent & 0xFFFFu) << sh);
+                }
+            }
+        } else {
+            uint lo = 0u, hi = w.ns;
+            while (lo < hi) {
+                const uint mid = (lo + hi) >> 1;
+                if ((w.side[mid] >> 19) < c) lo = mid + 1u;
+                else hi = mid;
+            }
+            for (uint e = lo; e < w.ns; ++e) {
+                const uint ent = w.side[e];
+                const uint col = ent >> 16;
+                if ((col >> 3) != c) break;
+                const uint j  = (col >> 1) & 3u;
+                const uint sh = (col & 1u) * 16u;
+                v[j] = (v[j] & ~(0xFFFFu << sh)) | ((ent & 0xFFFFu) << sh);
+            }
+        }
+    }
+    return v;
+}
+
+inline float2 fp8_x2(uint t) {
+    const uint h = ((t & 0x007F007Fu) << 7) | ((t & 0x00800080u) << 8);
+    return float2(as_type<half2>(h));
+}
+
+inline uint4 unpack_w8(uint quant, device const uchar* wd, thread const P12Row& pr,
+                       uint row, uint k8, uint chunk_idx, float fp8_mul) {
+    if (quant == 0u) return ((device const uint4*)wd)[ulong(row) * k8 + chunk_idx];
+    if (quant == 3u) return p12_load(pr, chunk_idx);
+    const uint2 w2 = ((device const uint2*)wd)[ulong(row) * k8 + chunk_idx];
+    const float2 a0 = fp8_x2(w2.x) * fp8_mul, b0 = fp8_x2(w2.x >> 8) * fp8_mul;
+    const float2 a1 = fp8_x2(w2.y) * fp8_mul, b1 = fp8_x2(w2.y >> 8) * fp8_mul;
+    return uint4(uint(ap_util::f2bf_u(a0.x)) | (uint(ap_util::f2bf_u(b0.x)) << 16),
+                 uint(ap_util::f2bf_u(a0.y)) | (uint(ap_util::f2bf_u(b0.y)) << 16),
+                 uint(ap_util::f2bf_u(a1.x)) | (uint(ap_util::f2bf_u(b1.x)) << 16),
+                 uint(ap_util::f2bf_u(a1.y)) | (uint(ap_util::f2bf_u(b1.y)) << 16));
+}
+
+inline float log1p_p(float z) {
+    const float u = 1.0f + z;
+    return (u == 1.0f) ? z : (precise::log(u) * precise::divide(z, u - 1.0f));
+}
+
+inline float logsigmoid_p(float z) {
+    if (z >= 0.0f) return -log1p_p(precise::exp(-z));
+    return z - log1p_p(precise::exp(z));
+}
+
+inline float sigmoid_p(float z) {
+    return precise::divide(1.0f, 1.0f + precise::exp(-z));
+}
+
+inline bool route_better(float v1, uint i1, float v2, uint i2) {
+    if (i2 == 0xFFFFFFFFu) return (i1 != 0xFFFFFFFFu) && !isnan(v1);
+    if (i1 == 0xFFFFFFFFu || isnan(v1)) return false;
+    if (isnan(v2)) return true;
+    return (v1 > v2) || (v1 == v2 && i1 < i2);
+}
+
+inline void route_topk8_sg(thread const float* logits_4,
+                           device const float* bias,
+                           device int* out_ids,
+                           device float* out_wts,
+                           uint E, uint K_top, float route_scale, uint lane) {
+    const uint NJ = (E + 31u) / 32u;
+    float raw_l[4];
+    float sel[4];
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint e = lane + 32u * j;
+        if (j < NJ && e < E) {
+            raw_l[j] = logits_4[j];
+            sel[j]   = sigmoid_p(raw_l[j]) + bias[e];
+        } else {
+            raw_l[j] = 0.0f;
+            sel[j]   = -INFINITY;
+        }
+    }
+    uint taken_mask = 0u;
+    float pick_logit = 0.0f;
+    for (uint k = 0u; k < K_top; ++k) {
+        float bv = -INFINITY;
+        float bl = 0.0f;
+        uint  bi = 0xFFFFFFFFu;
+        for (uint j = 0u; j < NJ; ++j) {
+            const uint e = lane + 32u * j;
+            if (e < E && (taken_mask & (1u << j)) == 0u) {
+                if (route_better(sel[j], e, bv, bi)) {
+                    bv = sel[j]; bl = raw_l[j]; bi = e;
+                }
+            }
+        }
+        for (ushort off = 16; off > 0; off >>= 1) {
+            const float ov = simd_shuffle_xor(bv, off);
+            const float ol = simd_shuffle_xor(bl, off);
+            const uint  oi = simd_shuffle_xor(bi, off);
+            if (route_better(ov, oi, bv, bi)) {
+                bv = ov; bl = ol; bi = oi;
+            }
+        }
+        if (bi != 0xFFFFFFFFu && (bi % 32u) == lane) {
+            taken_mask |= (1u << (bi / 32u));
+        }
+        if (lane == k) {
+            pick_logit = bl;
+            out_ids[k] = (bi == 0xFFFFFFFFu) ? 0 : int(bi);
+        }
+    }
+    const bool active = lane < K_top;
+    const float ls = active ? logsigmoid_p(pick_logit) : -INFINITY;
+    float mx = ls;
+    for (ushort off = 4; off > 0; off >>= 1) mx = max(mx, simd_shuffle_xor(mx, off));
+    const float ex = active ? precise::exp(ls - mx) : 0.0f;
+    float se = ex;
+    for (ushort off = 4; off > 0; off >>= 1) se += simd_shuffle_xor(se, off);
+    if (active) out_wts[lane] = route_scale * precise::divide(ex, se);
+}
+
+inline float nv_global_scale_nofold(float amax, float denom) {
+    return precise::divide(precise::divide(amax * 2688.0f, denom), 2688.0f);
+}
+
+inline uint2 swizzle_tile(uint2 tg, uint M, uint N, uint BM, uint BN, uint swz_log) {
+    if (swz_log == 0u) return tg;
+    const uint tiles_m = (M + BM - 1u) / BM;
+    const uint tiles_n = (N + BN - 1u) / BN;
+    const uint swz     = 1u << swz_log;
+    const uint ty      = (tg.y << swz_log) + (tg.x & (swz - 1u));
+    const uint tx      = tg.x >> swz_log;
+    if (tx >= tiles_n || ty >= tiles_m) return uint2(0xFFFFFFFFu, 0xFFFFFFFFu);
+    return uint2(tx, ty);
+}
+
+inline void nv_dequant_blk16_store_bf16(uint2 raw, uint s_byte, device uint4* dp) {
+    if (__builtin_expect((s_byte & 0x7Fu) == 0x7Fu, 0)) {
+        dp[0] = uint4(0x7FC07FC0u);
+        dp[1] = uint4(0x7FC07FC0u);
+        return;
+    }
+    const float sf = float(as_type<half>(ushort(((s_byte & 0x7Fu) << 7) | ((s_byte & 0x80u) << 8)))) * NV_FOLD;
+    const uint w2[2] = {raw.x, raw.y};
+    uint o[8];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint v = w2[i];
+        const float2 c0 = float2(as_type<half2>(((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12))) * sf;
+        const float2 c1 = float2(as_type<half2>(((v & 0x00700070u) << 5) | ((v & 0x00800080u) <<  8))) * sf;
+        const float2 c2 = float2(as_type<half2>(((v & 0x07000700u) << 1) | ((v & 0x08000800u) <<  4))) * sf;
+        const float2 c3 = float2(as_type<half2>(((v & 0x70007000u) >> 3) |  (v & 0x80008000u)))       * sf;
+        o[4 * i + 0] = (as_type<uint>(c0.x) >> 16) | (as_type<uint>(c1.x) & 0xFFFF0000u);
+        o[4 * i + 1] = (as_type<uint>(c2.x) >> 16) | (as_type<uint>(c3.x) & 0xFFFF0000u);
+        o[4 * i + 2] = (as_type<uint>(c0.y) >> 16) | (as_type<uint>(c1.y) & 0xFFFF0000u);
+        o[4 * i + 3] = (as_type<uint>(c2.y) >> 16) | (as_type<uint>(c3.y) & 0xFFFF0000u);
+    }
+    dp[0] = uint4(o[0], o[1], o[2], o[3]);
+    dp[1] = uint4(o[4], o[5], o[6], o[7]);
+}
+
+template <typename OpT, typename SA, typename SW, typename SC>
+inline void vp_inproj_finish_store(thread OpT& op, thread SA& sA, thread SW& sW, thread SC& sC,
+                                   threadgroup const float* s_ws,
+                                   uint rows_m, uint cols_n,
+                                   bool is_nv, bool per_row, float gs_uni) {
+    if (!is_nv) {
+        op.run(sA, sW, sC);
+        return;
+    }
+    auto ct = op.template get_destination_cooperative_tensor<SA, SW, float>();
+    op.run(sA, sW, ct);
+    auto cb = op.template get_destination_cooperative_tensor<SA, SW, bfloat>();
+    #pragma unroll
+    for (uint16_t i = 0; i < ct.get_capacity(); ++i) {
+        if (ct.is_valid_element(i)) {
+            if (!per_row) {
+                cb[i] = bfloat(ct[i] * gs_uni);
+            } else {
+                const auto coords = ct.get_multidimensional_index(i);
+                const uint c_loc = uint(coords[0]), r_loc = uint(coords[1]);
+                cb[i] = (r_loc < rows_m && c_loc < cols_n) ? bfloat(ct[i] * s_ws[c_loc]) : bfloat(0.0f);
+            }
+        }
+    }
+    cb.store(sC);
+}
+
+} // namespace ap_loop
+
+// ----------------------------------------------------------------------------
+// 1. v0.8.0 Direct NAX LoopDown v2 (`BK=64` = 2x fewer barriers, reads compact
+//    unit-RMS `dest_uh` half -> 0 wd mul, writes `y_scale = max(inv_wd, inv_wm)`!)
+// Grid: (S, ceil(bt / BM), 1), 128 threads/TG (`BM = 32` or `BM = 16`).
+// ----------------------------------------------------------------------------
+template <int BM>
+inline void loop_down_nax_direct_v2_impl(device const bfloat* dest_uh,
+                                         device const float* inv_wd,
+                                         device const float* msg,
+                                         device const uchar* d0,
+                                         device const uchar* s0,
+                                         device const uchar* d1,
+                                         device const uchar* s1,
+                                         device const uchar* d2,
+                                         device const uchar* s2,
+                                         device bfloat*      h_out,
+                                         device float*       y_scale_out,
+                                         constant ap_loop::ApAttnResParams& p,
+                                         threadgroup bfloat* a_tile,  // BM * 64 bfloat
+                                         threadgroup bfloat* w_tile,  // 64 * 64 bfloat
+                                         threadgroup float*  row_sc,  // 64 floats
+                                         uint2 tg, uint tid, uint sg) {
+    const uint s = tg.x;
+    const int M = int(p.T), D = int(p.D);
+    constexpr int BK = 64, LD = 64;
+    const int m0 = int(tg.y) * BM;
+    if (s >= p.S || m0 >= M) return;
+
+    const uint T_tot = (p.n_rows_chunk != 0u) ? p.n_rows_chunk : p.T;
+    const bool dest_local = (p.flags & 64u) != 0u;
+    const uint ds = (p.Sd == 1u) ? 0u : s;
+    device const uchar* wd = (s == 0u) ? d0 : ((s == 1u) ? d1 : d2);
+    device const uchar* ws = (s == 0u) ? s0 : ((s == 1u) ? s1 : s2);
+    device bfloat* ho = h_out + ulong(s) * ulong(M) * 64ul;
+
+    const uint k8_full = uint(2 * D) / 8u;
+    const uint lr      = tid >> 1u;         // 0..63
+    const uint c_half  = (tid & 1u) * 4u;   // 0 or 4 chunks of 8
+    ap_loop::P12Row pr;
+    if (p.q_down == 3u) {
+        pr = ap_loop::p12_row(wd, (device const uint*)ws, 64u, lr, k8_full);
+    }
+
+    array<int, 2> st = {1, LD};
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tW_dev((device bfloat*)wd, dextents<int, 2>(2 * D, 64));
+
+    if constexpr (BM == 32) {
+        using ext_a = extents<int, BK, 32>;
+        using ten_a = tensor<threadgroup bfloat, ext_a, tensor_inline>;
+        using ext_b = extents<int, BK, 64>;
+        using ten_b = tensor<threadgroup bfloat, ext_b, tensor_inline>;
+        constexpr auto desc_k = matmul2d_descriptor(32, 64, BK, false, true, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_k, execution_simdgroups<4>> op;
+        auto cT = op.template get_destination_cooperative_tensor<ten_a, ten_b, float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        }
+        ten_a tA_tg(a_tile, ext_a(), st);
+        ten_b tB_tg(w_tile, ext_b(), st);
+
+        const uint ar = tid >> 2u;         // 0..31
+        const uint ak = (tid & 3u) * 16u;  // 0, 16, 32, 48
+        const bool a_valid = (m0 + int(ar)) < M;
+        const ulong gm_safe = ulong(min(m0 + int(ar), M - 1));
+        const ulong t_gl = ulong(p.row_offset) + gm_safe;
+        const ulong d_row = dest_local ? (ulong(ds) * ulong(M) + gm_safe)
+                                       : (ulong(ds) * ulong(T_tot) + t_gl);
+        const ulong m_row = ulong(s) * ulong(T_tot) + t_gl;
+
+        // Pass 1: Right half (`msg @ W_R^T`) + free `ss_m` & `y_scale` computation!
+        float ss_m = 0.0f;
+        for (int k0 = 0; k0 < D; k0 += BK) {
+            threadgroup uint2* da = (threadgroup uint2*)(a_tile + ar * uint(LD) + ak);
+            if (a_valid) {
+                device const float4* mr4 = (device const float4*)(msg + m_row * ulong(D) + uint(k0) + ak);
+                const float4 v0 = mr4[0], v1 = mr4[1], v2 = mr4[2], v3 = mr4[3];
+                ss_m += dot(v0, v0) + dot(v1, v1) + dot(v2, v2) + dot(v3, v3);
+                da[0] = as_type<uint2>(bfloat4(v0));
+                da[1] = as_type<uint2>(bfloat4(v1));
+                da[2] = as_type<uint2>(bfloat4(v2));
+                da[3] = as_type<uint2>(bfloat4(v3));
+            } else {
+                da[0] = uint2(0u); da[1] = uint2(0u); da[2] = uint2(0u); da[3] = uint2(0u);
+            }
+            if (p.q_down != 0u) {
+                const uint cb0 = uint((D + k0) >> 3) + c_half;
+                threadgroup uint4* dw = (threadgroup uint4*)(w_tile + lr * uint(LD) + c_half * 8u);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    dw[j] = ap_loop::unpack_w8(p.q_down, wd, pr, lr, k8_full, cb0 + j, 1.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (p.q_down == 0u) {
+                auto sW = tW_dev.slice(D + k0, 0);
+                op.run(tA_tg, sW, cT);
+            } else {
+                op.run(tA_tg, tB_tg, cT);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        ss_m += simd_shuffle_xor(ss_m, ushort(1));
+        ss_m += simd_shuffle_xor(ss_m, ushort(2));
+        if ((tid & 3u) == 0u) {
+            const float mean_sq = ss_m / float(D) + p.src_eps;
+            row_sc[ar] = precise::rsqrt(mean_sq);
+            if (a_valid) {
+                y_scale_out[ulong(s) * ulong(M) + gm_safe] = max(inv_wd[d_row], precise::sqrt(mean_sq));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                const auto idx = cT.get_multidimensional_index(i);
+                cT[i] *= row_sc[idx[1]];
+            }
+        }
+
+        // Pass 2: Left half (`dest_uh @ W_L^T`, unit-RMS half -> 0 `wd` multiply, 50% less traffic!)
+        for (int k0 = 0; k0 < D; k0 += BK) {
+            threadgroup uint2* da = (threadgroup uint2*)(a_tile + ar * uint(LD) + ak);
+            if (a_valid) {
+                device const uint2* db4 = (device const uint2*)(dest_uh + d_row * ulong(D) + uint(k0) + ak);
+                da[0] = db4[0];
+                da[1] = db4[1];
+                da[2] = db4[2];
+                da[3] = db4[3];
+            } else {
+                da[0] = uint2(0u); da[1] = uint2(0u); da[2] = uint2(0u); da[3] = uint2(0u);
+            }
+            if (p.q_down != 0u) {
+                const uint cb0 = uint(k0 >> 3) + c_half;
+                threadgroup uint4* dw = (threadgroup uint4*)(w_tile + lr * uint(LD) + c_half * 8u);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    dw[j] = ap_loop::unpack_w8(p.q_down, wd, pr, lr, k8_full, cb0 + j, 1.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (p.q_down == 0u) {
+                auto sW = tW_dev.slice(k0, 0);
+                op.run(tA_tg, sW, cT);
+            } else {
+                op.run(tA_tg, tB_tg, cT);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (p.q_down == 4u) {
+            if (tid < 64u) row_sc[tid] = ((device const float*)ws)[tid] * 256.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        auto cb = op.template get_destination_cooperative_tensor<ten_a, ten_b, bfloat>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i];
+                if (p.q_down == 4u) {
+                    const auto idx = cT.get_multidimensional_index(i);
+                    v *= row_sc[idx[0]];
+                }
+                cb[i] = bfloat(v);
+            }
+        }
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tC(ho, dextents<int, 2>(64, M));
+        cb.store(tC.slice(0, m0));
+        (void)sg;
+    } else {
+        const int sc = int(sg) * 16;
+        using ext_a = extents<int, BK, 16>;
+        using ten_a = tensor<threadgroup bfloat, ext_a, tensor_inline>;
+        using ext_b = extents<int, BK, 16>;
+        using ten_b = tensor<threadgroup bfloat, ext_b, tensor_inline>;
+        constexpr auto desc_k = matmul2d_descriptor(16, 16, BK, false, true, false,
+                                                    matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d<desc_k, execution_simdgroup> op;
+        auto cT = op.template get_destination_cooperative_tensor<ten_a, ten_b, float>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        }
+        ten_a tA_tg(a_tile, ext_a(), st);
+        ten_b tB_tg(w_tile + uint(sc * LD), ext_b(), st);
+
+        const uint ar = tid >> 3u;         // 0..15
+        const uint ak = (tid & 7u) * 8u;   // 0, 8, ..., 56
+        const bool a_valid = (m0 + int(ar)) < M;
+        const ulong gm_safe = ulong(min(m0 + int(ar), M - 1));
+        const ulong t_gl = ulong(p.row_offset) + gm_safe;
+        const ulong d_row = dest_local ? (ulong(ds) * ulong(M) + gm_safe)
+                                       : (ulong(ds) * ulong(T_tot) + t_gl);
+        const ulong m_row = ulong(s) * ulong(T_tot) + t_gl;
+
+        float ss_m = 0.0f;
+        for (int k0 = 0; k0 < D; k0 += BK) {
+            threadgroup uint2* da = (threadgroup uint2*)(a_tile + ar * uint(LD) + ak);
+            if (a_valid) {
+                device const float4* mr4 = (device const float4*)(msg + m_row * ulong(D) + uint(k0) + ak);
+                const float4 v0 = mr4[0], v1 = mr4[1];
+                ss_m += dot(v0, v0) + dot(v1, v1);
+                da[0] = as_type<uint2>(bfloat4(v0));
+                da[1] = as_type<uint2>(bfloat4(v1));
+            } else {
+                da[0] = uint2(0u); da[1] = uint2(0u);
+            }
+            if (p.q_down != 0u) {
+                const uint cb0 = uint((D + k0) >> 3) + c_half;
+                threadgroup uint4* dw = (threadgroup uint4*)(w_tile + lr * uint(LD) + c_half * 8u);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    dw[j] = ap_loop::unpack_w8(p.q_down, wd, pr, lr, k8_full, cb0 + j, 1.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (p.q_down == 0u) {
+                auto sW = tW_dev.slice(D + k0, sc);
+                op.run(tA_tg, sW, cT);
+            } else {
+                op.run(tA_tg, tB_tg, cT);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        ss_m += simd_shuffle_xor(ss_m, ushort(1));
+        ss_m += simd_shuffle_xor(ss_m, ushort(2));
+        ss_m += simd_shuffle_xor(ss_m, ushort(4));
+        if ((tid & 7u) == 0u) {
+            const float mean_sq = ss_m / float(D) + p.src_eps;
+            row_sc[ar] = precise::rsqrt(mean_sq);
+            if (a_valid) {
+                y_scale_out[ulong(s) * ulong(M) + gm_safe] = max(inv_wd[d_row], precise::sqrt(mean_sq));
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                const auto idx = cT.get_multidimensional_index(i);
+                cT[i] *= row_sc[idx[1]];
+            }
+        }
+
+        for (int k0 = 0; k0 < D; k0 += BK) {
+            threadgroup uint2* da = (threadgroup uint2*)(a_tile + ar * uint(LD) + ak);
+            if (a_valid) {
+                device const uint2* db4 = (device const uint2*)(dest_uh + d_row * ulong(D) + uint(k0) + ak);
+                da[0] = db4[0];
+                da[1] = db4[1];
+            } else {
+                da[0] = uint2(0u); da[1] = uint2(0u);
+            }
+            if (p.q_down != 0u) {
+                const uint cb0 = uint(k0 >> 3) + c_half;
+                threadgroup uint4* dw = (threadgroup uint4*)(w_tile + lr * uint(LD) + c_half * 8u);
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    dw[j] = ap_loop::unpack_w8(p.q_down, wd, pr, lr, k8_full, cb0 + j, 1.0f);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (p.q_down == 0u) {
+                auto sW = tW_dev.slice(k0, sc);
+                op.run(tA_tg, sW, cT);
+            } else {
+                op.run(tA_tg, tB_tg, cT);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (p.q_down == 4u) {
+            if (tid < 64u) row_sc[tid] = ((device const float*)ws)[tid] * 256.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        auto cb = op.template get_destination_cooperative_tensor<ten_a, ten_b, bfloat>();
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                float v = cT[i];
+                if (p.q_down == 4u) {
+                    const auto idx = cT.get_multidimensional_index(i);
+                    v *= row_sc[uint(sc) + idx[0]];
+                }
+                cb[i] = bfloat(v);
+            }
+        }
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tC(ho, dextents<int, 2>(64, M));
+        cb.store(tC.slice(sc, m0));
+    }
+}
+
+kernel void ink_loop_down_nax_direct_v2(device const bfloat* dest_uh     [[buffer(0)]],
+                                        device const float* inv_wd      [[buffer(1)]],
+                                        device const float* msg         [[buffer(2)]],
+                                        device const uchar* d0          [[buffer(3)]],
+                                        device const uchar* s0          [[buffer(4)]],
+                                        device const uchar* d1          [[buffer(5)]],
+                                        device const uchar* s1          [[buffer(6)]],
+                                        device const uchar* d2          [[buffer(7)]],
+                                        device const uchar* s2          [[buffer(8)]],
+                                        device bfloat*      h_out       [[buffer(9)]],
+                                        device float*       y_scale_out [[buffer(10)]],
+                                        constant ap_loop::ApAttnResParams& p [[buffer(11)]],
+                                        uint2 tg  [[threadgroup_position_in_grid]],
+                                        uint  tid [[thread_index_in_threadgroup]],
+                                        uint  sg  [[simdgroup_index_in_threadgroup]]) {
+    alignas(16) threadgroup bfloat a_tile[32 * 64];
+    alignas(16) threadgroup bfloat w_tile[64 * 64];
+    threadgroup float row_sc[64];
+    loop_down_nax_direct_v2_impl<32>(dest_uh, inv_wd, msg, d0, s0, d1, s1, d2, s2, h_out, y_scale_out,
+                                     p, a_tile, w_tile, row_sc, tg, tid, sg);
+}
+
+kernel void ink_loop_down_nax_direct_v2_bm16(device const bfloat* dest_uh     [[buffer(0)]],
+                                             device const float* inv_wd      [[buffer(1)]],
+                                             device const float* msg         [[buffer(2)]],
+                                             device const uchar* d0          [[buffer(3)]],
+                                             device const uchar* s0          [[buffer(4)]],
+                                             device const uchar* d1          [[buffer(5)]],
+                                             device const uchar* s1          [[buffer(6)]],
+                                             device const uchar* d2          [[buffer(7)]],
+                                             device const uchar* s2          [[buffer(8)]],
+                                             device bfloat*      h_out       [[buffer(9)]],
+                                             device float*       y_scale_out [[buffer(10)]],
+                                             constant ap_loop::ApAttnResParams& p [[buffer(11)]],
+                                             uint2 tg  [[threadgroup_position_in_grid]],
+                                             uint  tid [[thread_index_in_threadgroup]],
+                                             uint  sg  [[simdgroup_index_in_threadgroup]]) {
+    alignas(16) threadgroup bfloat a_tile[16 * 64];
+    alignas(16) threadgroup bfloat w_tile[64 * 64];
+    threadgroup float row_sc[64];
+    loop_down_nax_direct_v2_impl<16>(dest_uh, inv_wd, msg, d0, s0, d1, s1, d2, s2, h_out, y_scale_out,
+                                     p, a_tile, w_tile, row_sc, tg, tid, sg);
+}
+
+// ----------------------------------------------------------------------------
+// 2. v0.8.0 Zero-Spill 1-Barrier `NSG=8` LoopGF v4 (`-ffast-math`!)
+// - Unpacks P12/FP8/BF16 `W_g` (8 KB) & `W_f` (8 KB) ONCE into exact 16 KB SRAM
+//   (2 TGs/core x 8 warps/TG = 16 warps/core!) -> 1 SINGLE barrier for ALL M_PER_TG rows!
+// - Zero `tg_f` spill: register-direct `ap_nax_frag16_coord` `bfloat4`/`float4` blend!
+// - NaN-proof clamped fast-math `tanh` + exact scale-normalized `y_half` (`|y/y_scale| <= 144`)
+//   + 2-shuffle `ss_part[S, bt, 36]` (eliminates RMS reduction pass in LoopNorm!).
+// Grid: (S, ceil(D / 64) = 36, ceil(bt / M_PER_TG)), 256 threads/TG (`p.G = M_PER_TG`).
+// ----------------------------------------------------------------------------
+kernel void ink_loop_gf_y_nax_v4(device const bfloat* dest_uh [[buffer(0)]],
+                                 device const float* inv_wd  [[buffer(1)]],
+                                 device const float* msg     [[buffer(2)]],
+                                 device const float* y_scale [[buffer(3)]],
+                                 device bfloat*      h_in    [[buffer(4)]],
+                                 device const uchar* g0d     [[buffer(5)]],
+                                 device const uchar* g0s     [[buffer(6)]],
+                                 device const uchar* f0d     [[buffer(7)]],
+                                 device const uchar* f0s     [[buffer(8)]],
+                                 device const uchar* g1d     [[buffer(9)]],
+                                 device const uchar* g1s     [[buffer(10)]],
+                                 device const uchar* f1d     [[buffer(11)]],
+                                 device const uchar* f1s     [[buffer(12)]],
+                                 device const uchar* g2d     [[buffer(13)]],
+                                 device const uchar* g2s     [[buffer(14)]],
+                                 device const uchar* f2d     [[buffer(15)]],
+                                 device const uchar* f2s     [[buffer(16)]],
+                                 device half*        y_half  [[buffer(17)]],
+                                 device float*       ss_part [[buffer(18)]],
+                                 constant ap_loop::ApAttnResParams& p [[buffer(19)]],
+                                 uint3 tg   [[threadgroup_position_in_grid]],
+                                 uint  tid  [[thread_index_in_threadgroup]],
+                                 uint  sg   [[simdgroup_index_in_threadgroup]],
+                                 uint  lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup bfloat w_g[64 * 64]; // 8,192 B
+    alignas(16) threadgroup bfloat w_f[64 * 64]; // 8,192 B -> exact 16,384 B = 2 TGs/core x 8 warps = 16 warps/core!
+
+    const uint s = tg.x;
+    const uint tile_n = tg.y;
+    const int D = int(p.D), M = int(p.T);
+    const int n0 = int(tile_n) * 64;
+    const int m_per_tg = (p.G >= 128u) ? int(p.G) : 128;
+    const int m_start  = int(tg.z) * m_per_tg;
+    if (s >= p.S || n0 >= D || m_start >= M) return;
+
+    device const uchar* gd = (s == 0u) ? g0d : ((s == 1u) ? g1d : g2d);
+    device const uchar* gs = (s == 0u) ? g0s : ((s == 1u) ? g1s : g2s);
+    device const uchar* fd = (s == 0u) ? f0d : ((s == 1u) ? f1d : f2d);
+    device const uchar* fs = (s == 0u) ? f0s : ((s == 1u) ? f1s : f2s);
+
+    // Step 1: 256 threads cooperatively unpack BOTH W_g (64x64) and W_f (64x64) ONCE!
+    const uint n_valid = min(64u, uint(D - n0));
+    const uint lr = tid >> 2u;         // 0..63
+    const uint c2 = (tid & 3u) * 2u;   // 0, 2, 4, 6 (chunks of 8)
+    threadgroup uint4* wg_dst = (threadgroup uint4*)(w_g + lr * 64u + c2 * 8u);
+    threadgroup uint4* wf_dst = (threadgroup uint4*)(w_f + lr * 64u + c2 * 8u);
+    if (lr < n_valid) {
+        const uint r_gl = uint(n0) + lr;
+        ap_loop::P12Row prg, prf;
+        if (p.q_gain == 3u)   prg = ap_loop::p12_row(gd, (device const uint*)gs, uint(D), r_gl, 8u);
+        if (p.q_forget == 3u) prf = ap_loop::p12_row(fd, (device const uint*)fs, uint(D), r_gl, 8u);
+        const float gm = (p.q_gain == 4u)   ? (((device const float*)gs)[r_gl] * 256.0f) : 1.0f;
+        const float fm = (p.q_forget == 4u) ? (((device const float*)fs)[r_gl] * 256.0f) : 1.0f;
+        wg_dst[0] = ap_loop::unpack_w8(p.q_gain,   gd, prg, r_gl, 8u, c2 + 0u, gm);
+        wg_dst[1] = ap_loop::unpack_w8(p.q_gain,   gd, prg, r_gl, 8u, c2 + 1u, gm);
+        wf_dst[0] = ap_loop::unpack_w8(p.q_forget, fd, prf, r_gl, 8u, c2 + 0u, fm);
+        wf_dst[1] = ap_loop::unpack_w8(p.q_forget, fd, prf, r_gl, 8u, c2 + 1u, fm);
+    } else {
+        wg_dst[0] = uint4(0u); wg_dst[1] = uint4(0u);
+        wf_dst[0] = uint4(0u); wf_dst[1] = uint4(0u);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup); // ONLY barrier in the entire kernel!
+
+    const uint T_tot = (p.n_rows_chunk != 0u) ? p.n_rows_chunk : p.T;
+    const bool dest_local = (p.flags & 64u) != 0u;
+    const bool h_global   = (p.flags & 128u) != 0u;
+    const uint ds = (p.Sd == 1u) ? 0u : s;
+    const uint n_tiles = (uint(D) + 63u) >> 6u;
+    device bfloat* ha = h_global
+        ? (h_in + (ulong(s) * ulong(T_tot) + ulong(p.row_offset)) * 64ul)
+        : (h_in + ulong(s) * ulong(M) * 64ul);
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tH(ha, dextents<int, 2>(64, M));
+    using ext_b = extents<int, 64, 32>;
+    using ten_b = tensor<threadgroup bfloat, ext_b, tensor_inline>;
+    array<int, 2> st_b = {1, 64};
+    ten_b tWG0(w_g,             ext_b(), st_b);
+    ten_b tWG1(w_g + 32u * 64u, ext_b(), st_b);
+    ten_b tWF0(w_f,             ext_b(), st_b);
+    ten_b tWF1(w_f + 32u * 64u, ext_b(), st_b);
+
+    constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> op;
+
+    const short2 sc = ap_nax_frag16_coord(lane);
+    const uint r0 = uint(sc.y), r1 = r0 + 8u, c0 = uint(sc.x);
+    const int m_end = min(M, m_start + m_per_tg);
+
+    for (int m0 = m_start; m0 < m_end; m0 += 128) {
+        const int qbase = m0 + int(sg) * 16;
+        if (qbase >= M) break;
+        const int gm0 = qbase + int(r0);
+        const int gm1 = qbase + int(r1);
+        const bool v0 = (gm0 < M);
+        const bool v1 = (gm1 < M);
+
+        const ulong t_gl0 = ulong(p.row_offset) + ulong(min(gm0, M - 1));
+        const ulong t_gl1 = ulong(p.row_offset) + ulong(min(gm1, M - 1));
+        const ulong d_row0 = dest_local ? (ulong(ds) * ulong(M) + ulong(min(gm0, M - 1)))
+                                        : (ulong(ds) * ulong(T_tot) + t_gl0);
+        const ulong d_row1 = dest_local ? (ulong(ds) * ulong(M) + ulong(min(gm1, M - 1)))
+                                        : (ulong(ds) * ulong(T_tot) + t_gl1);
+        const ulong m_row0 = ulong(s) * ulong(T_tot) + t_gl0;
+        const ulong m_row1 = ulong(s) * ulong(T_tot) + t_gl1;
+        const ulong y_row0 = ulong(s) * ulong(M) + ulong(min(gm0, M - 1));
+        const ulong y_row1 = ulong(s) * ulong(M) + ulong(min(gm1, M - 1));
+
+        const float a_m0 = v0 ? precise::divide(1.0f, y_scale[y_row0]) : 0.0f;
+        const float a_d0 = v0 ? (inv_wd[d_row0] * a_m0) : 0.0f;
+        const float a_m1 = v1 ? precise::divide(1.0f, y_scale[y_row1]) : 0.0f;
+        const float a_d1 = v1 ? (inv_wd[d_row1] * a_m1) : 0.0f;
+
+        float ss0 = 0.0f, ss1 = 0.0f;
+
+        auto run_half32 = [&](thread ten_b& tWG_h, thread ten_b& tWF_h, uint col_off) {
+            auto cG = op.template get_destination_cooperative_tensor<decltype(tH.template slice<64, 16>(0, 0)), ten_b, float>();
+            auto cF = cG;
+            if (qbase + 16 <= M) {
+                auto sH = tH.template slice<64, 16>(0, qbase);
+                op.run(sH, tWG_h, cG);
+                op.run(sH, tWF_h, cF);
+            } else {
+                auto sH = tH.slice(0, qbase);
+                op.run(sH, tWG_h, cG);
+                op.run(sH, tWF_h, cF);
+            }
+            const uint col_a = uint(n0) + col_off + c0;
+            const uint col_b = col_a + 16u;
+            if (v0) {
+                const float4 g0a = tanh(clamp(float4(cG[0],  cG[1],  cG[2],  cG[3]),  float4(-16.0f), float4(16.0f)));
+                const float4 f0a = tanh(clamp(float4(cF[0],  cF[1],  cF[2],  cF[3]),  float4(-16.0f), float4(16.0f)));
+                const float4 d0a = float4(*(device const bfloat4*)(dest_uh + d_row0 * ulong(D) + col_a)) * a_d0;
+                const float4 m0a = (*(device const float4*)(msg + m_row0 * ulong(D) + col_a)) * a_m0;
+                const float4 y0a = fma(float4(1.0f) - f0a, d0a, g0a * m0a);
+                *(device half4*)(y_half + y_row0 * ulong(D) + col_a) = half4(y0a);
+                ss0 += dot(y0a, y0a);
+
+                const float4 g0b = tanh(clamp(float4(cG[8],  cG[9],  cG[10], cG[11]), float4(-16.0f), float4(16.0f)));
+                const float4 f0b = tanh(clamp(float4(cF[8],  cF[9],  cF[10], cF[11]), float4(-16.0f), float4(16.0f)));
+                const float4 d0b = float4(*(device const bfloat4*)(dest_uh + d_row0 * ulong(D) + col_b)) * a_d0;
+                const float4 m0b = (*(device const float4*)(msg + m_row0 * ulong(D) + col_b)) * a_m0;
+                const float4 y0b = fma(float4(1.0f) - f0b, d0b, g0b * m0b);
+                *(device half4*)(y_half + y_row0 * ulong(D) + col_b) = half4(y0b);
+                ss0 += dot(y0b, y0b);
+            }
+            if (v1) {
+                const float4 g1a = tanh(clamp(float4(cG[4],  cG[5],  cG[6],  cG[7]),  float4(-16.0f), float4(16.0f)));
+                const float4 f1a = tanh(clamp(float4(cF[4],  cF[5],  cF[6],  cF[7]),  float4(-16.0f), float4(16.0f)));
+                const float4 d1a = float4(*(device const bfloat4*)(dest_uh + d_row1 * ulong(D) + col_a)) * a_d1;
+                const float4 m1a = (*(device const float4*)(msg + m_row1 * ulong(D) + col_a)) * a_m1;
+                const float4 y1a = fma(float4(1.0f) - f1a, d1a, g1a * m1a);
+                *(device half4*)(y_half + y_row1 * ulong(D) + col_a) = half4(y1a);
+                ss1 += dot(y1a, y1a);
+
+                const float4 g1b = tanh(clamp(float4(cG[12], cG[13], cG[14], cG[15]), float4(-16.0f), float4(16.0f)));
+                const float4 f1b = tanh(clamp(float4(cF[12], cF[13], cF[14], cF[15]), float4(-16.0f), float4(16.0f)));
+                const float4 d1b = float4(*(device const bfloat4*)(dest_uh + d_row1 * ulong(D) + col_b)) * a_d1;
+                const float4 m1b = (*(device const float4*)(msg + m_row1 * ulong(D) + col_b)) * a_m1;
+                const float4 y1b = fma(float4(1.0f) - f1b, d1b, g1b * m1b);
+                *(device half4*)(y_half + y_row1 * ulong(D) + col_b) = half4(y1b);
+                ss1 += dot(y1b, y1b);
+            }
+        };
+
+        run_half32(tWG0, tWF0, 0u);
+        run_half32(tWG1, tWF1, 32u);
+
+        ss0 += simd_shuffle_xor(ss0, ushort(1));
+        ss0 += simd_shuffle_xor(ss0, ushort(8));
+        ss1 += simd_shuffle_xor(ss1, ushort(1));
+        ss1 += simd_shuffle_xor(ss1, ushort(8));
+        if (c0 == 0u) {
+            if (v0) ss_part[y_row0 * n_tiles + tile_n] = ss0;
+            if (v1) ss_part[y_row1 * n_tiles + tile_n] = ss1;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 3. v0.8.0 1-Pass Streaming RMSNorm from `y_half + ss_part + y_scale`
+// Grid: (bt, S, 1), 192 threads/TG (zero reduction over D, 50% less read traffic!).
+// ----------------------------------------------------------------------------
+kernel void ink_loop_norm_y_half(device const half*   y_half  [[buffer(0)]],
+                                 device const float*  ss_part [[buffer(1)]],
+                                 device const float*  y_scale [[buffer(2)]],
+                                 device const ushort* nw0     [[buffer(3)]],
+                                 device const ushort* nw1     [[buffer(4)]],
+                                 device const ushort* nw2     [[buffer(5)]],
+                                 device ushort*       x0      [[buffer(6)]],
+                                 device ushort*       x1      [[buffer(7)]],
+                                 device ushort*       x2      [[buffer(8)]],
+                                 constant ap_loop::ApAttnResParams& p [[buffer(9)]],
+                                 uint2 tg   [[threadgroup_position_in_grid]],
+                                 uint  tid  [[thread_index_in_threadgroup]],
+                                 uint  lane [[thread_index_in_simdgroup]],
+                                 uint  sg   [[simdgroup_index_in_threadgroup]]) {
+    const uint t = tg.x, s = tg.y;
+    if (t >= p.T || s >= p.S) return;
+    const uint D = p.D, D4 = D >> 2u;
+    const uint n_tiles = (D + 63u) >> 6u; // 36
+    const ulong y_row = ulong(s) * p.T + t;
+
+    threadgroup float inv_tg[1];
+    if (sg == 0u) {
+        device const float* sp = ss_part + y_row * n_tiles;
+        float tot = 0.0f;
+        for (uint q = lane; q < n_tiles; q += 32u) tot += sp[q];
+        tot = simd_sum(tot);
+        if (lane == 0u) {
+            const float ys = y_scale[y_row];
+            inv_tg[0] = precise::rsqrt(tot / float(D) + precise::divide(p.eps, ys * ys));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float4 inv = float4(inv_tg[0]);
+    device const half4*  yh4 = (device const half4*)(y_half + y_row * D);
+    device const ushort* nw  = (s == 0u) ? nw0 : ((s == 1u) ? nw1 : nw2);
+    device ushort*       xo  = ((s == 0u) ? x0 : ((s == 1u) ? x1 : x2)) + ulong(p.row_offset + t) * D;
+    #pragma unroll
+    for (uint j = 0u; j < 3u; ++j) {
+        const uint c4 = tid + j * 192u;
+        if (c4 < D4) {
+            ap_util::st_bf4(xo + c4 * 4u, float4(yh4[c4]) * inv * ap_util::ld_bf4(nw + c4 * 4u));
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 4. v0.8.0 Fused LoopNorm + 16x128 NAX Router + Top-8 (for `mix_route loop`!)
+// Eliminates `ink_loop_norm_y_vec` dispatch + barrier + 9.4 MB `out_mlp_in` re-read!
+// Exact 8,192 B TG-SRAM = 4 TGs/core! Grid: (1, ceil(bt / 16), 1), 128 threads/TG.
+// ----------------------------------------------------------------------------
+kernel void ink_loop_norm_route_nax_topk(
+    device const half*   y_half         [[buffer(0)]],
+    device const float*  ss_part        [[buffer(1)]],
+    device const float*  y_scale        [[buffer(2)]],
+    device const ushort* mlp_norm_w     [[buffer(3)]],
+    device bfloat*       router_w       [[buffer(4)]],
+    device const float*  router_bias    [[buffer(5)]],
+    device ushort*       out_mlp_in     [[buffer(6)]],
+    device int*          out_expert_ids [[buffer(7)]],
+    device float*        out_expert_wts [[buffer(8)]],
+    constant ap_loop::ApRouterNormParams& p [[buffer(9)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup uchar smem[8192]; // Exact 8 KB = 4 TGs/core!
+    // Layout during K-loop: [0..4095] = x_tile[2][16 * 64] bfloat, [4096..4159] = inv_r[16] float.
+    // Layout after  K-loop: [0..8191] = logits_tg[16 * 128] float.
+    threadgroup bfloat* x_tile = (threadgroup bfloat*)smem;
+    threadgroup float*  inv_r  = (threadgroup float*)(smem + 4096u);
+
+    const int M = int(p.T), N = int(p.E), K = int(p.D);
+    const int m0 = int(tg.y) * 16;
+    if (m0 >= M) return;
+    const int rows_m = min(16, M - m0);
+    const uint n_tiles = (uint(K) + 63u) >> 6u; // 36
+
+    // Step 0: 4 warps compute inv_rms for all 16 rows in parallel!
+    for (int r = int(sg); r < rows_m; r += 4) {
+        const uint gr = uint(m0 + r);
+        device const float* sp = ss_part + ulong(gr) * n_tiles;
+        float tot = 0.0f;
+        for (uint q = lane; q < n_tiles; q += 32u) tot += sp[q];
+        tot = simd_sum(tot);
+        if (lane == 0u) {
+            const float ys = y_scale[gr];
+            inv_r[r] = precise::rsqrt(tot / float(K) + precise::divide(p.eps, ys * ys));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 1: Double-buffered K=64 norm + store `out_mlp_in` + NAX `16x32` router accumulate!
+    const int n0 = int(sg) * 32;
+    using ext_x = extents<int, 64, 16>;
+    using ten_x = tensor<threadgroup bfloat, ext_x, tensor_inline>;
+    array<int, 2> st_x = {1, 64};
+    ten_x tX0(x_tile,             ext_x(), st_x);
+    ten_x tX1(x_tile + 16u * 64u, ext_x(), st_x);
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tW(router_w, dextents<int, 2>(K, N));
+
+    constexpr auto desc = matmul2d_descriptor(16, 32, 64, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto cLogits = op.template get_destination_cooperative_tensor<ten_x, decltype(tW.template slice<64, 32>(0, 0)), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cLogits.get_capacity(); ++i) {
+        if (cLogits.is_valid_element(i)) cLogits[i] = 0.0f;
+    }
+
+    const uint tr = tid >> 3u;         // 0..15
+    const uint tc = (tid & 7u) * 8u;   // 0, 8, ..., 56
+    const bool r_valid = (int(tr) < rows_m);
+    const ulong gr_loc = ulong(m0) + ulong(min(int(tr), rows_m - 1));
+    const ulong gr_gl  = ulong(p.row_offset) + gr_loc;
+    const float4 v_inv = float4(r_valid ? inv_r[tr] : 0.0f);
+
+    auto stage_k64 = [&](int k0, uint buf_idx) {
+        threadgroup uint2* dx = (threadgroup uint2*)(x_tile + buf_idx * (16u * 64u) + tr * 64u + tc);
+        if (r_valid) {
+            const uint col = uint(k0) + tc;
+            device const half4* yh4 = (device const half4*)(y_half + gr_loc * ulong(K) + col);
+            const bfloat4 b0 = bfloat4(float4(yh4[0]) * v_inv * ap_util::ld_bf4(mlp_norm_w + col));
+            const bfloat4 b1 = bfloat4(float4(yh4[1]) * v_inv * ap_util::ld_bf4(mlp_norm_w + col + 4u));
+            const uint2 u0 = as_type<uint2>(b0);
+            const uint2 u1 = as_type<uint2>(b1);
+            dx[0] = u0;
+            dx[1] = u1;
+            device uint2* mo = (device uint2*)(out_mlp_in + gr_gl * ulong(K) + col);
+            mo[0] = u0;
+            mo[1] = u1;
+        } else {
+            dx[0] = uint2(0u);
+            dx[1] = uint2(0u);
+        }
+    };
+
+    stage_k64(0, 0u);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k0 = 0; k0 < K; k0 += 64) {
+        const uint cur = uint(k0 >> 6) & 1u;
+        const bool has_next = (k0 + 64 < K);
+        if (has_next) stage_k64(k0 + 64, cur ^ 1u);
+        if (n0 < N) {
+            auto sW = tW.template slice<64, 32>(k0, n0);
+            if (cur == 0u) op.run(tX0, sW, cLogits);
+            else           op.run(tX1, sW, cLogits);
+        }
+        if (has_next) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Step 2: Store cLogits into 8 KB `logits_tg` & run exact top-8 selection!
+    threadgroup float* logits_tg = (threadgroup float*)smem;
+    if (n0 < N) {
+        array<int, 2> st_c = {1, 128};
+        tensor<threadgroup float, extents<int, 32, 16>, tensor_inline> tC(
+            logits_tg + uint(n0), extents<int, 32, 16>(), st_c);
+        cLogits.store(tC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int r = int(sg); r < rows_m; r += 4) {
+        float l4[4];
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint e = lane + 32u * j;
+            l4[j] = (e < p.E) ? logits_tg[uint(r) * 128u + e] : 0.0f;
+        }
+        const ulong row_gl = ulong(p.row_offset) + ulong(m0 + r);
+        ap_loop::route_topk8_sg(l4, router_bias,
+                                out_expert_ids + row_gl * p.K_top,
+                                out_expert_wts + row_gl * p.K_top,
+                                p.E, p.K_top, p.route_scale, lane);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5. v0.8.0 Fast Split `in_proj` (`DqBf128x128` + `swz_log=3` + `cb.store`) for
+//    `encode_visit_prep_inproj` (`R >= 32`, `v0`/`v18`/`v30` -> replaces legacy `ink_in_proj_split_nax`!)
+// ----------------------------------------------------------------------------
+kernel void ink_vp_dequant_nvfp4_to_bf16(device const uchar* W     [[buffer(0)]],
+                                         device const uchar* S     [[buffer(1)]],
+                                         device uint4*       W_out [[buffer(2)]],
+                                         constant uint2&     p     [[buffer(3)]],
+                                         uint gid [[thread_position_in_grid]]) {
+    const uint b0 = gid * 2u;
+    if (b0 >= p.x) return;
+    if (b0 + 1u < p.x) {
+        device const uchar* wp = W + ulong(b0) * 8ul;
+        uint4 raw4;
+        if ((p.y & 2u) != 0u) {
+            raw4 = *(device const uint4*)wp;
+        } else if ((p.y & 1u) != 0u) {
+            const uint2 a = *(device const uint2*)wp;
+            const uint2 b = *(device const uint2*)(wp + 8u);
+            raw4 = uint4(a.x, a.y, b.x, b.y);
+        } else {
+            const uint2 a = uint2(*(device const packed_uint2*)wp);
+            const uint2 b = uint2(*(device const packed_uint2*)(wp + 8u));
+            raw4 = uint4(a.x, a.y, b.x, b.y);
+        }
+        const uint sc2 = ((p.y & 4u) != 0u) ? uint(*(device const ushort*)(S + b0))
+                                            : (uint(S[b0]) | (uint(S[b0 + 1u]) << 8));
+        device uint4* dp = W_out + ulong(b0) * 2ul;
+        ap_loop::nv_dequant_blk16_store_bf16(uint2(raw4.x, raw4.y), sc2 & 0xFFu, dp);
+        ap_loop::nv_dequant_blk16_store_bf16(uint2(raw4.z, raw4.w), sc2 >> 8,    dp + 2ul);
+    } else {
+        device const uchar* wp = W + ulong(b0) * 8ul;
+        const uint2 raw = ((p.y & 1u) != 0u) ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+        ap_loop::nv_dequant_blk16_store_bf16(raw, uint(S[b0]), W_out + ulong(b0) * 2ul);
+    }
+}
+
+kernel void ink_vp_inproj_main_dq_bf_128x128(device bfloat*      W_dq     [[buffer(0)]],
+                                             device const float* amax_s   [[buffer(1)]],
+                                             device bfloat*      x_q      [[buffer(2)]],
+                                             device bfloat*      x_k      [[buffer(3)]],
+                                             device bfloat*      x_v      [[buffer(4)]],
+                                             device bfloat*      out_q    [[buffer(5)]],
+                                             device bfloat*      out_gate [[buffer(6)]],
+                                             device bfloat*      out_k    [[buffer(7)]],
+                                             device bfloat*      out_v    [[buffer(8)]],
+                                             constant ap_loop::ApVisitInProjParams& p [[buffer(9)]],
+                                             uint2 tg  [[threadgroup_position_in_grid]],
+                                             uint  tid [[thread_index_in_threadgroup]]) {
+    constexpr int BM = 128, BN = 128, NSG = 8;
+    threadgroup float s_ws[BN];
+    const uint swz = (p.T >= 256u) ? 3u : 0u;
+    const uint n_main = p.n_q + p.n_gate + p.n_k + p.n_v;
+    const uint2 stg = ap_loop::swizzle_tile(tg, p.T, n_main, uint(BM), uint(BN), swz);
+    const uint t_q = (p.n_q + 127u) >> 7u;
+    const uint t_g = t_q + ((p.n_gate + 127u) >> 7u);
+    const uint t_k = t_g + ((p.n_k + 127u) >> 7u);
+    const uint t_all = t_k + ((p.n_v + 127u) >> 7u);
+    const uint m0 = stg.y * uint(BM);
+    if (stg.x >= t_all || m0 >= p.T) return;
+
+    uint sub_idx, wrow_off, seg_n, local_tx;
+    device bfloat* X_sel;
+    device bfloat* Y_sel;
+    if (stg.x < t_q) {
+        sub_idx = 0u; wrow_off = 0u; seg_n = p.n_q; local_tx = stg.x; X_sel = x_q; Y_sel = out_q;
+    } else if (stg.x < t_g) {
+        sub_idx = 1u; wrow_off = p.n_q; seg_n = p.n_gate; local_tx = stg.x - t_q; X_sel = x_q; Y_sel = out_gate;
+    } else if (stg.x < t_k) {
+        sub_idx = 2u; wrow_off = p.n_q + p.n_gate; seg_n = p.n_k; local_tx = stg.x - t_g; X_sel = x_k; Y_sel = out_k;
+    } else {
+        sub_idx = 3u; wrow_off = p.n_q + p.n_gate + p.n_k; seg_n = p.n_v; local_tx = stg.x - t_k; X_sel = x_v; Y_sel = out_v;
+    }
+    const uint n0 = local_tx * uint(BN);
+    if (n0 >= seg_n) return;
+
+    const int M = int(p.T), K = int(p.D), SN = int(seg_n);
+    const uint rows_m = min(uint(BM), p.T - m0);
+    const uint cols_n = min(uint(BN), seg_n - n0);
+    const bool is_nv  = (p.quant_main == 1u || p.quant_main == 6u);
+    const bool per_row = is_nv && ((p.flags & 128u) != 0u);
+    const bool seg4    = is_nv && !per_row && ((p.flags & 64u) != 0u);
+    const float gs_uni = is_nv ? (per_row ? 1.0f : ap_loop::nv_global_scale_nofold(amax_s[seg4 ? sub_idx : 0u], p.outer_denom)) : 1.0f;
+    if (per_row) {
+        if (tid < cols_n) s_ws[tid] = ap_loop::nv_global_scale_nofold(amax_s[wrow_off + n0 + tid], p.outer_denom);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(X_sel, dextents<int, 2>(K, M));
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tW(W_dq + ulong(wrow_off) * uint(K), dextents<int, 2>(K, SN));
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tC(Y_sel, dextents<int, 2>(SN, M));
+    constexpr auto desc = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false);
+    matmul2d<desc, execution_simdgroups<NSG>> op;
+
+    if (m0 + uint(BM) <= p.T && n0 + uint(BN) <= seg_n) {
+        auto sA = tA.template slice<dynamic_extent, BM>(0, int(m0));
+        auto sW = tW.template slice<dynamic_extent, BN>(0, int(n0));
+        auto sC = tC.template slice<BN, BM>(int(n0), int(m0));
+        ap_loop::vp_inproj_finish_store(op, sA, sW, sC, s_ws, rows_m, cols_n, is_nv, per_row, gs_uni);
+    } else {
+        auto sA = tA.slice(0, int(m0));
+        auto sW = tW.slice(0, int(n0));
+        auto sC = tC.slice(int(n0), int(m0));
+        ap_loop::vp_inproj_finish_store(op, sA, sW, sC, s_ws, rows_m, cols_n, is_nv, per_row, gs_uni);
+    }
+}
+
+kernel void ink_vp_inproj_aux_nax(device bfloat*      x_q       [[buffer(0)]],
+                                  device bfloat*      x_k       [[buffer(1)]],
+                                  device bfloat*      x_v       [[buffer(2)]],
+                                  device const uchar* wr_data   [[buffer(3)]],
+                                  device const uchar* wr_scales [[buffer(4)]],
+                                  device const uchar* ws_data   [[buffer(5)]],
+                                  device const uchar* ws_scales [[buffer(6)]],
+                                  device const uchar* wt_data   [[buffer(7)]],
+                                  device const uchar* wt_scales [[buffer(8)]],
+                                  device bfloat*      out_r     [[buffer(9)]],
+                                  device bfloat*      out_sink  [[buffer(10)]],
+                                  device bfloat*      out_kt    [[buffer(11)]],
+                                  device bfloat*      out_vt    [[buffer(12)]],
+                                  constant ap_loop::ApVisitInProjParams& p [[buffer(13)]],
+                                  uint2 tg  [[threadgroup_position_in_grid]],
+                                  uint  tid [[thread_index_in_threadgroup]]) {
+    constexpr int BM = 64, BN = 64, BK = 64, LD = 64;
+    const int M = int(p.T), K = int(p.D);
+    const uint m0 = tg.y * uint(BM);
+    if (int(m0) >= M) return;
+
+    const uint t_r    = (p.n_r    + 63u) >> 6u;
+    const uint t_sink = (p.n_sink + 63u) >> 6u;
+    const uint t_kt   = (p.n_kt   + 63u) >> 6u;
+
+    uint tx = tg.x;
+    device bfloat* xs = x_q;
+    device bfloat* Y  = out_r;
+    device const uchar* wd = wr_data;
+    device const uchar* ws = wr_scales;
+    uint qkind = p.quant_r, w_row0 = 0u, seg_rows = p.n_r, nrows_w = p.n_r, n0_seg = 0u;
+    if (tx < t_r) {
+        n0_seg = tx * 64u;
+    } else if ((tx -= t_r) < t_sink) {
+        Y = out_sink; wd = ws_data; ws = ws_scales; qkind = p.quant_sink;
+        w_row0 = 0u; seg_rows = p.n_sink; nrows_w = p.n_sink; n0_seg = tx * 64u;
+    } else if ((tx -= t_sink) < t_kt) {
+        xs = x_k; Y = out_kt; wd = wt_data; ws = wt_scales; qkind = p.quant_taps;
+        w_row0 = 0u; seg_rows = p.n_kt; nrows_w = p.n_kt + p.n_vt; n0_seg = tx * 64u;
+    } else {
+        tx -= t_kt;
+        xs = x_v; Y = out_vt; wd = wt_data; ws = wt_scales; qkind = p.quant_taps;
+        w_row0 = p.n_kt; seg_rows = p.n_vt; nrows_w = p.n_kt + p.n_vt; n0_seg = tx * 64u;
+    }
+    if (n0_seg >= seg_rows) return;
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(xs, dextents<int, 2>(K, M));
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tC(Y, dextents<int, 2>(int(seg_rows), M));
+    if (qkind == 0u) {
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tW(
+            (device bfloat*)wd + ulong(w_row0) * uint(K), dextents<int, 2>(K, int(seg_rows)));
+        constexpr auto desc0 = matmul2d_descriptor(BM, BN, static_cast<int>(dynamic_extent), false, true, false);
+        matmul2d<desc0, execution_simdgroups<4>> op0;
+        auto sA0 = tA.slice(0, int(m0));
+        auto sW0 = tW.slice(0, int(n0_seg));
+        auto sC0 = tC.slice(int(n0_seg), int(m0));
+        op0.run(sA0, sW0, sC0);
+        return;
+    }
+
+    alignas(16) threadgroup bfloat w_tile[BN * LD]; // 8,192 B = 4 TGs/core!
+    using ext_b = extents<int, BK, BN>;
+    using ten_b = tensor<threadgroup bfloat, ext_b, tensor_inline>;
+    array<int, 2> st_b = {1, LD};
+    ten_b tB(w_tile, ext_b(), st_b);
+
+    constexpr auto desc_k = matmul2d_descriptor(BM, BN, BK, false, true, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_k, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA.template slice<BK, BM>(0, 0)), ten_b, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    const uint n_valid = min(uint(BN), seg_rows - n0_seg);
+    const uint k8 = uint(K) >> 3u;
+    const uint lr = tid >> 1u;
+    const uint c_half = (tid & 1u) * 4u;
+    const uint r_gl = w_row0 + n0_seg + lr;
+    ap_loop::P12Row pr;
+    if (qkind == 3u && lr < n_valid) pr = ap_loop::p12_row(wd, (device const uint*)ws, nrows_w, r_gl, k8);
+    const float fp8_mul = (qkind == 4u && lr < n_valid) ? (((device const float*)ws)[r_gl] * 256.0f) : 1.0f;
+
+    for (int k0 = 0; k0 < K; k0 += BK) {
+        threadgroup uint4* dw = (threadgroup uint4*)(w_tile + lr * uint(LD) + c_half * 8u);
+        if (lr < n_valid) {
+            const uint cb0 = uint(k0 >> 3) + c_half;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; ++j) {
+                dw[j] = ap_loop::unpack_w8(qkind, wd, pr, r_gl, k8, cb0 + j, fp8_mul);
+            }
+        } else {
+            dw[0] = uint4(0u); dw[1] = uint4(0u); dw[2] = uint4(0u); dw[3] = uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        auto sA = tA.slice(k0, int(m0));
+        op.run(sA, tB, cT);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    auto cb = op.template get_destination_cooperative_tensor<decltype(tA.template slice<BK, BM>(0, 0)), ten_b, bfloat>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cb[i] = bfloat(cT[i]);
+    }
+    auto sC = tC.slice(int(n0_seg), int(m0));
+    cb.store(sC);
+}
+
+// ----------------------------------------------------------------------------
+// 6. v0.8.0 One-Shot `ctrl_down` Dequant (`W_L, W_R -> bfloat`, ~3 us, exact deferred FP8 scale!)
+//    + 4 KiB Zero-TG-Barrier `ink_loop_down_nax_direct_v3` (8 TGs/core = 16 warps/core,
+//      ZERO `tTmp` spill, direct register-accumulated `dest_u @ W_L^T` + `msg @ W_R^T`!)
+// ----------------------------------------------------------------------------
+// Grid: (S, 64, 1), 256 threads/TG. Output `w_l_bf [S, 64, D]` bfloat, `w_r_bf [S, 64, D]` bfloat.
+kernel void ink_ctrl_down_dequant(device const uchar* d0     [[buffer(0)]],
+                                  device const uchar* s0     [[buffer(1)]],
+                                  device const uchar* d1     [[buffer(2)]],
+                                  device const uchar* s1     [[buffer(3)]],
+                                  device const uchar* d2     [[buffer(4)]],
+                                  device const uchar* s2     [[buffer(5)]],
+                                  device bfloat*      w_l_bf [[buffer(6)]],
+                                  device bfloat*      w_r_bf [[buffer(7)]],
+                                  constant ap_loop::ApAttnResParams& p [[buffer(8)]],
+                                  uint2 tg  [[threadgroup_position_in_grid]],
+                                  uint  tid [[thread_index_in_threadgroup]]) {
+    const uint s = tg.x, row = tg.y;
+    const uint D = p.D;
+    if (s >= p.S || row >= 64u) return;
+    device const uchar* wd = (s == 0u) ? d0 : ((s == 1u) ? d1 : d2);
+    device const uchar* ws = (s == 0u) ? s0 : ((s == 1u) ? s1 : s2);
+    const uint k8_half = D >> 3u;       // 288
+    const uint k8_full = k8_half * 2u;  // 576
+    ap_loop::P12Row pr;
+    if (p.q_down == 3u) pr = ap_loop::p12_row(wd, (device const uint*)ws, 64u, row, k8_full);
+
+    device uint4* dl8 = (device uint4*)(w_l_bf + (ulong(s) * 64ul + row) * D);
+    device uint4* dr8 = (device uint4*)(w_r_bf + (ulong(s) * 64ul + row) * D);
+    for (uint c8 = tid; c8 < k8_half; c8 += 256u) {
+        dl8[c8] = ap_loop::unpack_w8(p.q_down, wd, pr, row, k8_full, c8, 1.0f);
+        dr8[c8] = ap_loop::unpack_w8(p.q_down, wd, pr, row, k8_full, k8_half + c8, 1.0f);
+    }
+}
+
+// Grid: (S, ceil(bt / 32), 1), 64 threads/TG (2 independent SGs x 16 rows = 32 rows/TG,
+// 4 KiB SRAM = 8 TGs/core = 16 warps/core, ZERO `threadgroup_barrier`s in the entire kernel!).
+kernel void ink_loop_down_nax_direct_v3(device bfloat*      dest_u      [[buffer(0)]],
+                                        device const float* inv_wd      [[buffer(1)]],
+                                        device const float* msg         [[buffer(2)]],
+                                        device bfloat*      w_l_bf      [[buffer(3)]],
+                                        device bfloat*      w_r_bf      [[buffer(4)]],
+                                        device const float* s0          [[buffer(5)]],
+                                        device const float* s1          [[buffer(6)]],
+                                        device const float* s2          [[buffer(7)]],
+                                        device bfloat*      h_out       [[buffer(8)]],
+                                        device float*       y_scale_out [[buffer(9)]],
+                                        constant ap_loop::ApAttnResParams& p [[buffer(10)]],
+                                        uint2 tg   [[threadgroup_position_in_grid]],
+                                        uint  sg   [[simdgroup_index_in_threadgroup]],
+                                        uint  lane [[thread_index_in_simdgroup]]) {
+    constexpr int BK = 64, LD = 64;
+    alignas(16) threadgroup bfloat a_sg[2][16 * LD]; // 4,096 B total = 8 TGs/core = 16 warps/core!
+    threadgroup float row_sc[2][16];
+    threadgroup float fp8_sc[64];
+
+    const uint s = tg.x;
+    const int M = int(p.T), D = int(p.D);
+    const int qbase = int(tg.y) * 32 + int(sg) * 16;
+    if (s >= p.S) return;
+    if (p.q_down == 4u) {
+        device const float* fs = (s == 0u) ? s0 : ((s == 1u) ? s1 : s2);
+        fp8_sc[sg * 32u + lane] = fs[sg * 32u + lane] * 256.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (qbase >= M) return;
+
+    const uint T_tot = (p.n_rows_chunk != 0u) ? p.n_rows_chunk : p.T;
+    const bool dest_local = (p.flags & 64u) != 0u;
+    const uint ds = (p.Sd == 1u) ? 0u : s;
+
+    // Pass 1: Right half (`msg @ W_R^T`), coalesced 128B loads, `simdgroup_barrier` only + free `ss_m` & `y_scale`!
+    using ext_a = extents<int, BK, 16>;
+    using ten_a = tensor<threadgroup bfloat, ext_a, tensor_inline>;
+    array<int, 2> st_a = {1, LD};
+    ten_a tA_sg(&a_sg[sg][0], ext_a(), st_a);
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tWR(
+        w_r_bf + ulong(s) * 64ul * ulong(D), dextents<int, 2>(D, 64));
+
+    constexpr auto desc_k = matmul2d_descriptor(16, 64, BK, false, true, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc_k, execution_simdgroup> op;
+    auto cR = op.template get_destination_cooperative_tensor<ten_a, decltype(tWR.template slice<BK, 64>(0, 0)), float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cR.get_capacity(); ++i) {
+        if (cR.is_valid_element(i)) cR[i] = 0.0f;
+    }
+
+    const uint ar0 = lane >> 3u;        // 0..3 (4 rows concurrently, 8 lanes/row = 128B coalesced!)
+    const uint ak  = (lane & 7u) * 4u;  // 0, 4, ..., 28
+    float ss_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool  rv[4];
+    ulong m_rows[4];
+    #pragma unroll
+    for (uint u = 0u; u < 4u; ++u) {
+        const int gm = qbase + int(u * 4u + ar0);
+        rv[u] = (gm < M);
+        const ulong gm_safe = ulong(min(gm, M - 1));
+        m_rows[u] = ulong(s) * ulong(T_tot) + ulong(p.row_offset) + gm_safe;
+    }
+
+    for (int k0 = 0; k0 < D; k0 += BK) {
+        #pragma unroll
+        for (uint u = 0u; u < 4u; ++u) {
+            const uint lr = u * 4u + ar0;
+            threadgroup uint2* da0 = (threadgroup uint2*)(&a_sg[sg][lr * uint(LD) + ak]);
+            threadgroup uint2* da1 = (threadgroup uint2*)(&a_sg[sg][lr * uint(LD) + ak + 32u]);
+            if (rv[u]) {
+                device const float* mp = msg + m_rows[u] * ulong(D) + uint(k0) + ak;
+                const float4 v0 = *(device const float4*)(mp);
+                const float4 v1 = *(device const float4*)(mp + 32u);
+                ss_m[u] += dot(v0, v0) + dot(v1, v1);
+                *da0 = as_type<uint2>(bfloat4(v0));
+                *da1 = as_type<uint2>(bfloat4(v1));
+            } else {
+                *da0 = uint2(0u);
+                *da1 = uint2(0u);
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        auto sWR = tWR.template slice<BK, 64>(k0, 0);
+        op.run(tA_sg, sWR, cR);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    #pragma unroll
+    for (uint u = 0u; u < 4u; ++u) {
+        ss_m[u] += simd_shuffle_xor(ss_m[u], ushort(1));
+        ss_m[u] += simd_shuffle_xor(ss_m[u], ushort(2));
+        ss_m[u] += simd_shuffle_xor(ss_m[u], ushort(4));
+        if ((lane & 7u) == 0u) {
+            const uint lr = u * 4u + ar0;
+            const float mean_sq = ss_m[u] / float(D) + p.src_eps;
+            row_sc[sg][lr] = precise::rsqrt(mean_sq);
+            if (rv[u]) {
+                const ulong gm = ulong(qbase + int(lr));
+                const ulong t_gl = ulong(p.row_offset) + gm;
+                const ulong d_row = dest_local ? (ulong(ds) * ulong(M) + gm)
+                                               : (ulong(ds) * ulong(T_tot) + t_gl);
+                y_scale_out[ulong(s) * ulong(M) + gm] = max(inv_wd[d_row], precise::sqrt(mean_sq));
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    #pragma unroll
+    for (uint16_t i = 0; i < cR.get_capacity(); ++i) {
+        if (cR.is_valid_element(i)) {
+            const auto idx = cR.get_multidimensional_index(i);
+            cR[i] *= row_sc[sg][idx[1]];
+        }
+    }
+
+    // Pass 2: Left half (`dest_u @ W_L^T`) — ZERO staging, ZERO barriers, directly accumulates into `cR`!
+    device bfloat* dest_base = dest_local
+        ? (dest_u + ulong(ds) * ulong(M) * ulong(D))
+        : (dest_u + (ulong(ds) * ulong(T_tot) + ulong(p.row_offset)) * ulong(D));
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tDest(dest_base, dextents<int, 2>(D, M));
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tWL(
+        w_l_bf + ulong(s) * 64ul * ulong(D), dextents<int, 2>(D, 64));
+
+    if (qbase + 16 <= M) {
+        for (int k0 = 0; k0 < D; k0 += BK) {
+            auto sD = tDest.template slice<BK, 16>(k0, qbase);
+            auto sW = tWL.template slice<BK, 64>(k0, 0);
+            op.run(sD, sW, cR);
+        }
+    } else {
+        for (int k0 = 0; k0 < D; k0 += BK) {
+            auto sD = tDest.slice(k0, qbase);
+            auto sW = tWL.template slice<BK, 64>(k0, 0);
+            op.run(sD, sW, cR);
+        }
+    }
+
+    auto cb = op.template get_destination_cooperative_tensor<ten_a, decltype(tWR.template slice<BK, 64>(0, 0)), bfloat>();
+    #pragma unroll
+    for (uint16_t i = 0; i < cR.get_capacity(); ++i) {
+        if (cR.is_valid_element(i)) {
+            float v = cR[i];
+            if (p.q_down == 4u) {
+                const auto idx = cR.get_multidimensional_index(i);
+                v *= fp8_sc[idx[0]];
+            }
+            cb[i] = bfloat(v);
+        }
+    }
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tC(
+        h_out + ulong(s) * ulong(M) * 64ul, dextents<int, 2>(64, M));
+    auto sC = tC.slice(0, qbase);
+    cb.store(sC);
+}
