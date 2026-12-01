@@ -33,7 +33,7 @@ struct TreeVerifyOutput {
     uint32_t eos_hit      = 0u;
 };
 
-// Per-stream parameters for heterogeneous batched Mode B + Greedy verification (`B <= 16, R_total <= 32`).
+// Per-stream parameters for heterogeneous batched Mode B + Greedy verification (`B <= 16, R_total <= 64`).
 struct BatchedModeBStreamParams {
     uint32_t row_offset   = 0u;
     uint32_t row_count    = 1u;
@@ -52,7 +52,7 @@ public:
     GpuSampler() = default;
     ~GpuSampler() = default;
 
-    Status init(MetalDevice& device, uint32_t max_verify_rows = 32, uint32_t max_prompt_logprobs_chunk = 256);
+    Status init(MetalDevice& device, uint32_t max_verify_rows = 64, uint32_t max_prompt_logprobs_chunk = 256);
 
     // KernelRegistry Worker-4 methods:
     void encode_sample_or_verify(MetalCommandStream& s, const SamplerDispatch& p);
@@ -82,7 +82,7 @@ public:
                                const BufferView& logits,
                                uint32_t batch_size,
                                float softcap,
-                               uint32_t ignore_eos_mask,
+                               uint64_t ignore_eos_mask,
                                BufferView* out_sampled_ids);
 
     // Fast 3-launch batched greedy speculative verify across B streams (`sum(row_count) <= max_verify_rows_`).
@@ -94,19 +94,19 @@ public:
                                       const uint32_t* row_counts,
                                       const uint32_t* pos0s,
                                       float softcap,
-                                      uint32_t row_ignore_eos_mask,
+                                      uint64_t row_ignore_eos_mask,
                                       uint32_t stream_ignore_eos_mask,
                                       const BufferView& flat_draft_ids,
                                       const BufferView& out_feedback_slots);
 
-    // Fast batched heterogeneous zero-bias Mode B + mixed Greedy speculative verify (`B <= 16, R_total <= 32`).
+    // Fast batched heterogeneous zero-bias Mode B + mixed Greedy speculative verify (`B <= 16, R_total <= 64`).
     void encode_batched_mode_b_verify(MetalCommandStream& s,
                                       const BufferView& logits,
                                       uint32_t total_rows,
                                       uint32_t num_streams,
                                       const BatchedModeBStreamParams* streams,
                                       float softcap,
-                                      uint32_t row_ignore_eos_mask,
+                                      uint64_t row_ignore_eos_mask,
                                       const BufferView& flat_draft_ids,
                                       const BufferView& flat_draft_probs,
                                       const BufferView& cand_ids,
@@ -136,7 +136,7 @@ private:
                                  bool need_softmax_stats);
 
     bool     initialized_              = false;
-    uint32_t max_verify_rows_          = 32;
+    uint32_t max_verify_rows_          = 64;
     uint32_t max_plp_chunk_            = 256;
     uint32_t tree_meta_cursor_         = 0;
 

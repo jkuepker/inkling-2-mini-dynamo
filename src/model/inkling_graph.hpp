@@ -316,7 +316,7 @@ public:
 
     void reset_dflash_slot(uint32_t slot_idx, uint32_t valid_pos_lo = 0u) noexcept;
 
-    // Batched speculative verification for `B=2..16` streams (`sum(1 + draft_ks[b]) <= 32`).
+    // Batched speculative verification for `B=2..16` streams (`sum(1 + draft_ks[b]) <= 64`).
     Status run_batched_spec_verify_step(SequenceKVState* const* slots,
                                         const int32_t* anchor_tokens,
                                         const uint32_t* positions,
@@ -423,15 +423,22 @@ private:
     MetalPipeline pl_batch_attn_m1_h24_;
     MetalPipeline pl_batch_attn_m1_g3_;
     MetalPipeline pl_batch_attn_mr2_g3_;
+    MetalPipeline pl_batch_attn_mr3_g3_;
     MetalPipeline pl_batch_attn_mr4_g3_;
+    MetalPipeline pl_batch_attn_mr6_g3_;
     bool          has_batch_pipelines_        = false;
     bool          has_batch_loop_fused_norm_  = false;
     bool          has_batch_route_split_      = false;
     bool          has_batch_attn_h24_         = false;
     bool          has_batch_attn_g3_          = false;
     bool          has_batch_attn_mr2_g3_      = false;
+    bool          has_batch_attn_mr3_g3_      = false;
     bool          has_batch_attn_mr4_g3_      = false;
+    bool          has_batch_attn_mr6_g3_      = false;
     bool          batch_weights_supported_    = false;
+    CompositeKernelRegistry* comp_kernels_    = nullptr;
+    std::vector<BufferView>  batch_conv_attn_views_;
+    std::vector<BufferView>  batch_conv_mlp_views_;
 
     MetalBuffer   batch_pair_buf_;
     MetalBuffer   batch_dest_buf_;

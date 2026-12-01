@@ -8032,11 +8032,11 @@ static int test_v050_r32_and_batched_mode_b(const std::string& metallib) {
         struct DsbLoopP      { uint32_t B, D, S, Sd, G, q_down, q_gain, q_forget; float eps, src_eps; uint32_t pad[2]; };
         struct DsbRouteP     { uint32_t B, D, E, K_top, gy13, gy2; float route_scale; uint32_t pad; };
         struct DsbBatchVisitP {
-            uint32_t pos[32];
+            uint32_t pos[64];
             uint32_t B, D, N_blocks, Rr, flags, Q, next_nb;
             float    cscale, eps, src_eps;
-            uint32_t spec_stream_bits[4];
-            uint32_t spec_local_bits[4];
+            uint32_t spec_stream_bits[8];
+            uint32_t spec_local_bits[8];
         };
 
         MetalPipeline pl_msg_pre, pl_vprep, pl_ldown, pl_lgfy, pl_lnorm, pl_lgfyn;
@@ -8973,8 +8973,8 @@ static int test_v050_r32_and_batched_mode_b(const std::string& metallib) {
     // ------------------------------------------------------------------------
     {
         GpuSampler sampler;
-        CHECK(sampler.init(*dev).ok()); // default max_verify_rows = 32!
-        CHECK(sampler.max_verify_rows() == 32u);
+        CHECK(sampler.init(*dev).ok()); // default max_verify_rows = 64!
+        CHECK(sampler.max_verify_rows() == 64u);
         CHECK(sampler.has_verify_mode_b_batch());
 
         MetalPipeline pl_sel_bat;
@@ -9514,6 +9514,1676 @@ static int test_v050_r32_and_batched_mode_b(const std::string& metallib) {
     return 0;
 }
 
+int test_v060_r64_pipeline(const std::string& metallib) {
+    auto f32_to_bf16_u16 = [](float x) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, sizeof(u));
+        const uint32_t lsb = (u >> 16) & 1u;
+        u += 0x7FFFu + lsb;
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_u16_to_f32 = [](uint16_t b) -> float {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        float x = 0.0f;
+        std::memcpy(&x, &u, sizeof(x));
+        return x;
+    };
+    auto ceil_u = [](uint32_t a, uint32_t b) -> uint32_t { return (a + b - 1u) / b; };
+
+    std::unique_ptr<MetalDevice> dev;
+    CHECK(MetalDevice::create(&dev).ok());
+    CHECK(dev->load_metallib(metallib).ok());
+    std::unique_ptr<MetalCommandStream> stream;
+    CHECK(MetalCommandStream::create(*dev, 8u, &stream).ok());
+
+    uint64_t ev = 0;
+
+    // ------------------------------------------------------------------------
+    // [V060.1a] R=48 & R=64 across ALL 7 dspark_ops Batch Kernels (0-bit-diff vs Solo)
+    // ------------------------------------------------------------------------
+    {
+        struct DsbMsgPreP    { uint32_t B, D; float src_eps; uint32_t pad; };
+        struct DsbVisitPrepP { uint32_t B, D, N_blocks, Q; float src_eps; uint32_t pad[3]; };
+        struct DsbLoopP      { uint32_t B, D, S, Sd, G, q_down, q_gain, q_forget; float eps, src_eps; uint32_t pad[2]; };
+        struct DsbRouteP     { uint32_t B, D, E, K_top, gy13, gy2; float route_scale; uint32_t pad; };
+        struct DsbBatchVisitP {
+            uint32_t pos[64];
+            uint32_t B, D, N_blocks, Rr, flags, Q, next_nb;
+            float    cscale, eps, src_eps;
+            uint32_t spec_stream_bits[8];
+            uint32_t spec_local_bits[8];
+        };
+
+        MetalPipeline pl_msg_pre, pl_vprep, pl_ldown, pl_lgfy, pl_lnorm, pl_lgfyn;
+        MetalPipeline pl_rlogits, pl_topk, pl_mix_rp, pl_conv_nx;
+        CHECK(dev->get_pipeline("dspark_batch_loop_msg_pre", &pl_msg_pre).ok());
+        CHECK(dev->get_pipeline("dspark_batch_visit_prep_pair", &pl_vprep).ok());
+        CHECK(dev->get_pipeline("dspark_batch_loop_down", &pl_ldown).ok());
+        CHECK(dev->get_pipeline("dspark_batch_loop_gf_y", &pl_lgfy).ok());
+        CHECK(dev->get_pipeline("dspark_batch_loop_norm", &pl_lnorm).ok());
+        CHECK(dev->get_pipeline("dspark_batch_loop_gf_y_norm", &pl_lgfyn).ok());
+        CHECK(dev->get_pipeline("dspark_batch_route_logits_nc", &pl_rlogits).ok());
+        CHECK(dev->get_pipeline("dspark_batch_topk_only", &pl_topk).ok());
+        CHECK(dev->get_pipeline("dspark_batch_mix_route_part", &pl_mix_rp).ok());
+        CHECK(dev->get_pipeline("dspark_batch_conv_next_mix_fused", &pl_conv_nx).ok());
+
+        constexpr uint32_t Rmax = 64u, D = 2304u, G = 64u, S = 3u, E = 128u, Ktop = 8u, Nb = 3u, Rr = 16u;
+        constexpr float kEps = 1e-6f, kSrcEps = 1e-6f;
+
+        // 1) dspark_batch_loop_msg_pre (R=48 & R=64 vs solo B=1)
+        {
+            MetalBuffer b0, b1, lq, om_bat, om_solo, b0_1, b1_1;
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b0).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b1).ok());
+            CHECK(dev->alloc_shared(48ULL * D * sizeof(float), 128ULL, &lq).ok());
+            CHECK(dev->alloc_shared(48ULL * Rmax * D * sizeof(float), 128ULL, &om_bat).ok());
+            CHECK(dev->alloc_shared(48ULL * D * sizeof(float), 128ULL, &om_solo).ok());
+            CHECK(dev->alloc_shared(D * 2ULL, 128ULL, &b0_1).ok());
+            CHECK(dev->alloc_shared(D * 2ULL, 128ULL, &b1_1).ok());
+
+            for (uint32_t i = 0; i < Rmax * D; ++i) {
+                static_cast<uint16_t*>(b0.host_ptr)[i] = f32_to_bf16_u16(0.06f * float(int((i * 13u + 5u) % 19u) - 9));
+                static_cast<uint16_t*>(b1.host_ptr)[i] = f32_to_bf16_u16(0.04f * float(int((i * 17u + 3u) % 17u) - 8));
+            }
+            for (uint32_t i = 0; i < 48u * D; ++i) {
+                static_cast<float*>(lq.host_ptr)[i] = 0.03f * float(int((i * 7u + 2u) % 13u) - 6);
+            }
+            for (uint32_t R : {48u, 64u}) {
+                DsbMsgPreP mp{R, D, kSrcEps, 0u};
+                const BufferView mb[4] = {b0.view(), b1.view(), lq.view(), om_bat.view()};
+                CHECK(stream->begin_frame().ok());
+                stream->dispatch_threadgroups(pl_msg_pre, 12u, ceil_u(R, 8u), 1u, 256u, 1u, 1u, mb, 4u, &mp, sizeof(mp));
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+
+                for (uint32_t r : {0u, 15u, 31u, 32u, 47u, R - 1u}) {
+                    std::memcpy(b0_1.host_ptr, static_cast<const uint16_t*>(b0.host_ptr) + size_t(r) * D, D * 2u);
+                    std::memcpy(b1_1.host_ptr, static_cast<const uint16_t*>(b1.host_ptr) + size_t(r) * D, D * 2u);
+                    DsbMsgPreP mp1{1u, D, kSrcEps, 0u};
+                    const BufferView mb1[4] = {b0_1.view(), b1_1.view(), lq.view(), om_solo.view()};
+                    CHECK(stream->begin_frame().ok());
+                    stream->dispatch_threadgroups(pl_msg_pre, 12u, 1u, 1u, 256u, 1u, 1u, mb1, 4u, &mp1, sizeof(mp1));
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+                    const auto* bat = static_cast<const float*>(om_bat.host_ptr);
+                    const auto* sol = static_cast<const float*>(om_solo.host_ptr);
+                    for (uint32_t q = 0; q < 48u; ++q) {
+                        for (uint32_t c = 0; c < D; ++c) {
+                            CHECK(bat[(size_t(q) * R + r) * D + c] == sol[size_t(q) * D + c]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2) dspark_batch_visit_prep_pair (R=48 & R=64 vs solo B=1)
+        {
+            MetalBuffer blks, part, aq, msgs, od_bat, op_bat, blks1, part1, msgs1, od_1, op_1;
+            CHECK(dev->alloc_shared(uint64_t(Nb) * Rmax * D * 2ULL, 128ULL, &blks).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &part).ok());
+            CHECK(dev->alloc_shared(3ULL * D * sizeof(float), 128ULL, &aq).ok());
+            CHECK(dev->alloc_shared(3ULL * Rmax * D * sizeof(float), 128ULL, &msgs).ok());
+            CHECK(dev->alloc_shared(3ULL * Rmax * D * sizeof(float), 128ULL, &od_bat).ok());
+            CHECK(dev->alloc_shared(3ULL * Rmax * 2ULL * D * 2ULL, 128ULL, &op_bat).ok());
+            CHECK(dev->alloc_shared(uint64_t(Nb) * D * 2ULL, 128ULL, &blks1).ok());
+            CHECK(dev->alloc_shared(D * 2ULL, 128ULL, &part1).ok());
+            CHECK(dev->alloc_shared(3ULL * D * sizeof(float), 128ULL, &msgs1).ok());
+            CHECK(dev->alloc_shared(3ULL * D * sizeof(float), 128ULL, &od_1).ok());
+            CHECK(dev->alloc_shared(3ULL * 2ULL * D * 2ULL, 128ULL, &op_1).ok());
+
+            for (uint32_t i = 0; i < Nb * Rmax * D; ++i)
+                static_cast<uint16_t*>(blks.host_ptr)[i] = f32_to_bf16_u16(0.05f * float(int((i * 5u + 3u) % 17u) - 8));
+            for (uint32_t i = 0; i < Rmax * D; ++i)
+                static_cast<uint16_t*>(part.host_ptr)[i] = f32_to_bf16_u16(0.07f * float(int((i * 9u + 1u) % 15u) - 7));
+            for (uint32_t i = 0; i < 3u * D; ++i)
+                static_cast<float*>(aq.host_ptr)[i] = 0.03f * float(int((i * 11u) % 11u) - 5);
+            for (uint32_t i = 0; i < 3u * Rmax * D; ++i)
+                static_cast<float*>(msgs.host_ptr)[i] = 0.04f * float(int((i * 13u + 7u) % 19u) - 9);
+
+            for (uint32_t R : {48u, 64u}) {
+                DsbVisitPrepP vp{R, D, Nb, 3u, kSrcEps, {0u, 0u, 0u}};
+                const BufferView vb[6] = {blks.view(), part.view(), aq.view(), msgs.view(), od_bat.view(), op_bat.view()};
+                CHECK(stream->begin_frame().ok());
+                stream->dispatch_threadgroups(pl_vprep, R, 1u, 1u, 256u, 1u, 1u, vb, 6u, &vp, sizeof(vp));
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+
+                for (uint32_t r : {0u, 31u, 32u, 47u, R - 1u}) {
+                    for (uint32_t n = 0; n < Nb; ++n) {
+                        std::memcpy(static_cast<uint16_t*>(blks1.host_ptr) + size_t(n) * D,
+                                    static_cast<const uint16_t*>(blks.host_ptr) + (size_t(n) * R + r) * D, D * 2u);
+                    }
+                    std::memcpy(part1.host_ptr, static_cast<const uint16_t*>(part.host_ptr) + size_t(r) * D, D * 2u);
+                    for (uint32_t s = 0; s < 3u; ++s) {
+                        std::memcpy(static_cast<float*>(msgs1.host_ptr) + size_t(s) * D,
+                                    static_cast<const float*>(msgs.host_ptr) + (size_t(s) * R + r) * D, D * sizeof(float));
+                    }
+                    DsbVisitPrepP vp1{1u, D, Nb, 3u, kSrcEps, {0u, 0u, 0u}};
+                    const BufferView vb1[6] = {blks1.view(), part1.view(), aq.view(), msgs1.view(), od_1.view(), op_1.view()};
+                    CHECK(stream->begin_frame().ok());
+                    stream->dispatch_threadgroups(pl_vprep, 1u, 1u, 1u, 256u, 1u, 1u, vb1, 6u, &vp1, sizeof(vp1));
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+                    const auto* db = static_cast<const float*>(od_bat.host_ptr);
+                    const auto* ds = static_cast<const float*>(od_1.host_ptr);
+                    const auto* pb = static_cast<const uint16_t*>(op_bat.host_ptr);
+                    const auto* ps = static_cast<const uint16_t*>(op_1.host_ptr);
+                    for (uint32_t s = 0; s < 3u; ++s) {
+                        for (uint32_t c = 0; c < D; ++c) CHECK(db[(size_t(s) * R + r) * D + c] == ds[size_t(s) * D + c]);
+                        for (uint32_t c = 0; c < 2u * D; ++c) CHECK(pb[(size_t(s) * R + r) * (2u * D) + c] == ps[size_t(s) * (2u * D) + c]);
+                    }
+                }
+            }
+        }
+
+        // 3) dspark_batch_loop_down (BF16+FP8 at R=33, 48, 49, 64) + loop_gf_y / loop_norm / loop_gf_y_norm (R=48, 64)
+        {
+            const uint32_t K = 2u * D;
+            MetalBuffer b_pair, b_pair1, b_d_bf[3], b_d_fp8[3], b_d_sc[3], b_hbat, b_hsolo;
+            MetalBuffer b_dest, b_msg, b_g[3], b_f[3], b_nw[3], b_yws, b_ss, b_x[3], b_xf[3], b_ctr;
+            MetalBuffer b_dest1, b_msg1, b_h1, b_yws1, b_ss1, b_x1[3];
+            CHECK(dev->alloc_shared(uint64_t(S) * Rmax * K * 2ULL, 128ULL, &b_pair).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * K * 2ULL, 128ULL, &b_pair1).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * Rmax * G * 2ULL, 128ULL, &b_hbat).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * G * 2ULL, 128ULL, &b_hsolo).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * Rmax * D * sizeof(float), 128ULL, &b_dest).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * Rmax * D * sizeof(float), 128ULL, &b_msg).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * Rmax * D * sizeof(float), 128ULL, &b_yws).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * Rmax * ceil_u(D, 32u) * sizeof(float), 128ULL, &b_ss).ok());
+            CHECK(dev->alloc_shared(64ULL, 128ULL, &b_ctr).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * D * sizeof(float), 128ULL, &b_dest1).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * D * sizeof(float), 128ULL, &b_msg1).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * G * 2ULL, 128ULL, &b_h1).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * D * sizeof(float), 128ULL, &b_yws1).ok());
+            CHECK(dev->alloc_shared(uint64_t(S) * ceil_u(D, 32u) * sizeof(float), 128ULL, &b_ss1).ok());
+            std::memset(b_ctr.host_ptr, 0, b_ctr.size);
+
+            for (uint32_t s = 0; s < S; ++s) {
+                CHECK(dev->alloc_shared(uint64_t(G) * K * 2ULL, 128ULL, &b_d_bf[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(G) * K, 128ULL, &b_d_fp8[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(G) * sizeof(float), 128ULL, &b_d_sc[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(D) * G * 2ULL, 128ULL, &b_g[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(D) * G * 2ULL, 128ULL, &b_f[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(D) * 2ULL, 128ULL, &b_nw[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_x[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_xf[s]).ok());
+                CHECK(dev->alloc_shared(uint64_t(D) * 2ULL, 128ULL, &b_x1[s]).ok());
+                for (uint32_t i = 0; i < G * K; ++i) {
+                    static_cast<uint16_t*>(b_d_bf[s].host_ptr)[i] = f32_to_bf16_u16(0.02f * float(int((i * 5u + s * 3u) % 13u) - 6));
+                    static constexpr uint8_t kFp8[4] = {0x38u, 0x30u, 0xB8u, 0xB0u};
+                    static_cast<uint8_t*>(b_d_fp8[s].host_ptr)[i] = kFp8[(i + s) & 3u];
+                }
+                for (uint32_t g = 0; g < G; ++g) static_cast<float*>(b_d_sc[s].host_ptr)[g] = (1.0f / 256.0f) * (0.02f + 0.004f * float(g % 7u));
+                for (uint32_t i = 0; i < D * G; ++i) {
+                    static_cast<uint16_t*>(b_g[s].host_ptr)[i] = f32_to_bf16_u16(0.03f * float(int((i * 7u + s) % 11u) - 5));
+                    static_cast<uint16_t*>(b_f[s].host_ptr)[i] = f32_to_bf16_u16(0.02f * float(int((i * 11u + s) % 13u) - 6));
+                }
+                for (uint32_t i = 0; i < D; ++i)
+                    static_cast<uint16_t*>(b_nw[s].host_ptr)[i] = f32_to_bf16_u16(0.85f + 0.02f * float((i + s) % 13u));
+            }
+            for (uint32_t i = 0; i < S * Rmax * K; ++i)
+                static_cast<uint16_t*>(b_pair.host_ptr)[i] = f32_to_bf16_u16(0.05f * float(int((i * 3u + 1u) % 17u) - 8));
+            for (uint32_t i = 0; i < S * Rmax * D; ++i) {
+                static_cast<float*>(b_dest.host_ptr)[i] = 0.06f * float(int((i * 5u + 2u) % 15u) - 7);
+                static_cast<float*>(b_msg.host_ptr)[i]  = 0.04f * float(int((i * 7u + 3u) % 13u) - 6);
+            }
+
+            // Test ALL 16-row tiled pass boundaries & tail remainders for BF16 & FP8
+            for (uint32_t qd : {0u, 4u}) {
+                for (uint32_t Rt : {33u, 48u, 49u, 64u}) {
+                    DsbLoopP lp{Rt, D, S, S, G, qd, 0u, 0u, kEps, kSrcEps, {0u, 0u}};
+                    const BufferView ldb[8] = {
+                        b_pair.view(),
+                        (qd == 0u) ? b_d_bf[0].view() : b_d_fp8[0].view(), b_d_sc[0].view(),
+                        (qd == 0u) ? b_d_bf[1].view() : b_d_fp8[1].view(), b_d_sc[1].view(),
+                        (qd == 0u) ? b_d_bf[2].view() : b_d_fp8[2].view(), b_d_sc[2].view(),
+                        b_hbat.view(),
+                    };
+                    CHECK(stream->begin_frame().ok());
+                    stream->dispatch_threadgroups(pl_ldown, G, S, 1u, 128u, 1u, 1u, ldb, 8u, &lp, sizeof(lp));
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+
+                    for (uint32_t r : {0u, 15u, 16u, 31u, 32u, Rt - 1u}) {
+                        for (uint32_t s = 0; s < S; ++s) {
+                            std::memcpy(static_cast<uint16_t*>(b_pair1.host_ptr) + size_t(s) * K,
+                                        static_cast<const uint16_t*>(b_pair.host_ptr) + (size_t(s) * Rt + r) * K, K * 2u);
+                        }
+                        DsbLoopP lp1{1u, D, S, S, G, qd, 0u, 0u, kEps, kSrcEps, {0u, 0u}};
+                        const BufferView ldb1[8] = {
+                            b_pair1.view(),
+                            (qd == 0u) ? b_d_bf[0].view() : b_d_fp8[0].view(), b_d_sc[0].view(),
+                            (qd == 0u) ? b_d_bf[1].view() : b_d_fp8[1].view(), b_d_sc[1].view(),
+                            (qd == 0u) ? b_d_bf[2].view() : b_d_fp8[2].view(), b_d_sc[2].view(),
+                            b_hsolo.view(),
+                        };
+                        CHECK(stream->begin_frame().ok());
+                        stream->dispatch_threadgroups(pl_ldown, G, S, 1u, 128u, 1u, 1u, ldb1, 8u, &lp1, sizeof(lp1));
+                        CHECK(stream->commit(&ev).ok());
+                        CHECK(stream->wait_event(ev).ok());
+
+                        const auto* hb = static_cast<const uint16_t*>(b_hbat.host_ptr);
+                        const auto* hs = static_cast<const uint16_t*>(b_hsolo.host_ptr);
+                        for (uint32_t s = 0; s < S; ++s) {
+                            for (uint32_t g = 0; g < G; ++g) {
+                                CHECK(hb[(size_t(s) * Rt + r) * G + g] == hs[size_t(s) * G + g]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // loop_gf_y + loop_norm AND loop_gf_y_norm at R=48 & R=64 (0-bit-diff fused vs unfused vs solo!)
+            for (uint32_t R : {48u, 64u}) {
+                DsbLoopP lpR{R, D, S, S, G, 0u, 0u, 0u, kEps, kSrcEps, {0u, 0u}};
+                const BufferView gfb[17] = {
+                    b_dest.view(), b_msg.view(), b_hbat.view(),
+                    b_g[0].view(), b_d_sc[0].view(), b_f[0].view(), b_d_sc[0].view(),
+                    b_g[1].view(), b_d_sc[1].view(), b_f[1].view(), b_d_sc[1].view(),
+                    b_g[2].view(), b_d_sc[2].view(), b_f[2].view(), b_d_sc[2].view(),
+                    b_yws.view(), b_ss.view(),
+                };
+                const BufferView lnb[8] = {
+                    b_yws.view(), b_ss.view(),
+                    b_nw[0].view(), b_nw[1].view(), b_nw[2].view(),
+                    b_x[0].view(), b_x[1].view(), b_x[2].view(),
+                };
+                const BufferView gfnb[24] = {
+                    b_dest.view(), b_msg.view(), b_hbat.view(),
+                    b_g[0].view(), b_d_sc[0].view(), b_f[0].view(), b_d_sc[0].view(),
+                    b_g[1].view(), b_d_sc[1].view(), b_f[1].view(), b_d_sc[1].view(),
+                    b_g[2].view(), b_d_sc[2].view(), b_f[2].view(), b_d_sc[2].view(),
+                    b_yws.view(), b_ss.view(), b_ctr.view(),
+                    b_nw[0].view(), b_nw[1].view(), b_nw[2].view(),
+                    b_xf[0].view(), b_xf[1].view(), b_xf[2].view(),
+                };
+                CHECK(stream->begin_frame().ok());
+                stream->dispatch_threadgroups(pl_lgfy, ceil_u(D, 32u), S, 1u, 256u, 1u, 1u, gfb, 17u, &lpR, sizeof(lpR));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_lnorm, R, S, 1u, 288u, 1u, 1u, lnb, 8u, &lpR, sizeof(lpR));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_lgfyn, ceil_u(D, 32u), S, 1u, 256u, 1u, 1u, gfnb, 24u, &lpR, sizeof(lpR));
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+
+                for (uint32_t s = 0; s < S; ++s) {
+                    const auto* xs = static_cast<const uint16_t*>(b_x[s].host_ptr);
+                    const auto* xf = static_cast<const uint16_t*>(b_xf[s].host_ptr);
+                    for (uint32_t i = 0; i < R * D; ++i) CHECK(xs[i] == xf[i]);
+                }
+                for (uint32_t r : {0u, 15u, 31u, 32u, 47u, R - 1u}) {
+                    for (uint32_t s = 0; s < S; ++s) {
+                        std::memcpy(static_cast<float*>(b_dest1.host_ptr) + size_t(s) * D,
+                                    static_cast<const float*>(b_dest.host_ptr) + (size_t(s) * R + r) * D, D * sizeof(float));
+                        std::memcpy(static_cast<float*>(b_msg1.host_ptr) + size_t(s) * D,
+                                    static_cast<const float*>(b_msg.host_ptr) + (size_t(s) * R + r) * D, D * sizeof(float));
+                        std::memcpy(static_cast<uint16_t*>(b_h1.host_ptr) + size_t(s) * G,
+                                    static_cast<const uint16_t*>(b_hbat.host_ptr) + (size_t(s) * R + r) * G, G * 2u);
+                    }
+                    DsbLoopP lp1{1u, D, S, S, G, 0u, 0u, 0u, kEps, kSrcEps, {0u, 0u}};
+                    const BufferView gfb1[17] = {
+                        b_dest1.view(), b_msg1.view(), b_h1.view(),
+                        b_g[0].view(), b_d_sc[0].view(), b_f[0].view(), b_d_sc[0].view(),
+                        b_g[1].view(), b_d_sc[1].view(), b_f[1].view(), b_d_sc[1].view(),
+                        b_g[2].view(), b_d_sc[2].view(), b_f[2].view(), b_d_sc[2].view(),
+                        b_yws1.view(), b_ss1.view(),
+                    };
+                    const BufferView lnb1[8] = {
+                        b_yws1.view(), b_ss1.view(),
+                        b_nw[0].view(), b_nw[1].view(), b_nw[2].view(),
+                        b_x1[0].view(), b_x1[1].view(), b_x1[2].view(),
+                    };
+                    CHECK(stream->begin_frame().ok());
+                    stream->dispatch_threadgroups(pl_lgfy, ceil_u(D, 32u), S, 1u, 256u, 1u, 1u, gfb1, 17u, &lp1, sizeof(lp1));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_lnorm, 1u, S, 1u, 288u, 1u, 1u, lnb1, 8u, &lp1, sizeof(lp1));
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+                    for (uint32_t s = 0; s < S; ++s) {
+                        const auto* xb = static_cast<const uint16_t*>(b_x[s].host_ptr);
+                        const auto* xs = static_cast<const uint16_t*>(b_x1[s].host_ptr);
+                        for (uint32_t c = 0; c < D; ++c) CHECK(xb[size_t(r) * D + c] == xs[c]);
+                    }
+                }
+            }
+        }
+
+        // 4) dspark_batch_route_logits_nc + dspark_batch_topk_only (R=33, 48, 49, 64 vs solo B=1)
+        {
+            MetalBuffer bx, bx1, brw, brb, blg_b, blg_s, bid_b, bwt_b, bid_s, bwt_s;
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &bx).ok());
+            CHECK(dev->alloc_shared(uint64_t(D) * 2ULL, 128ULL, &bx1).ok());
+            CHECK(dev->alloc_shared(uint64_t(E) * D * 2ULL, 128ULL, &brw).ok());
+            CHECK(dev->alloc_shared(uint64_t(E) * sizeof(float), 128ULL, &brb).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * E * sizeof(float), 128ULL, &blg_b).ok());
+            CHECK(dev->alloc_shared(uint64_t(E) * sizeof(float), 128ULL, &blg_s).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * Ktop * sizeof(int32_t), 128ULL, &bid_b).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * Ktop * sizeof(float), 128ULL, &bwt_b).ok());
+            CHECK(dev->alloc_shared(uint64_t(Ktop) * sizeof(int32_t), 128ULL, &bid_s).ok());
+            CHECK(dev->alloc_shared(uint64_t(Ktop) * sizeof(float), 128ULL, &bwt_s).ok());
+
+            for (uint32_t i = 0; i < Rmax * D; ++i)
+                static_cast<uint16_t*>(bx.host_ptr)[i] = f32_to_bf16_u16(0.05f * float(int((i * 7u + 5u) % 19u) - 9));
+            for (uint32_t i = 0; i < E * D; ++i)
+                static_cast<uint16_t*>(brw.host_ptr)[i] = f32_to_bf16_u16(0.03f * float(int((i * 11u + 2u) % 15u) - 7));
+            for (uint32_t e = 0; e < E; ++e)
+                static_cast<float*>(brb.host_ptr)[e] = 0.01f * float(int((e * 13u) % 17u) - 8);
+
+            for (uint32_t Rt : {33u, 48u, 49u, 64u}) {
+                DsbRouteP rp{Rt, D, E, Ktop, 1u, 1u, 2.5f, 0u};
+                const BufferView rlb[3] = {bx.view(), brw.view(), blg_b.view()};
+                const BufferView tkb[4] = {blg_b.view(), brb.view(), bid_b.view(), bwt_b.view()};
+                CHECK(stream->begin_frame().ok());
+                stream->dispatch_threadgroups(pl_rlogits, E, 1u, 1u, 128u, 1u, 1u, rlb, 3u, &rp, sizeof(rp));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_topk, Rt, 1u, 1u, 32u, 1u, 1u, tkb, 4u, &rp, sizeof(rp));
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+
+                for (uint32_t r : {0u, 15u, 16u, 31u, 32u, Rt - 1u}) {
+                    std::memcpy(bx1.host_ptr, static_cast<const uint16_t*>(bx.host_ptr) + size_t(r) * D, D * 2u);
+                    DsbRouteP rp1{1u, D, E, Ktop, 1u, 1u, 2.5f, 0u};
+                    const BufferView rlb1[3] = {bx1.view(), brw.view(), blg_s.view()};
+                    const BufferView tkb1[4] = {blg_s.view(), brb.view(), bid_s.view(), bwt_s.view()};
+                    CHECK(stream->begin_frame().ok());
+                    stream->dispatch_threadgroups(pl_rlogits, E, 1u, 1u, 128u, 1u, 1u, rlb1, 3u, &rp1, sizeof(rp1));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_topk, 1u, 1u, 1u, 32u, 1u, 1u, tkb1, 4u, &rp1, sizeof(rp1));
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+
+                    const auto* lb = static_cast<const float*>(blg_b.host_ptr);
+                    const auto* ls = static_cast<const float*>(blg_s.host_ptr);
+                    for (uint32_t e = 0; e < E; ++e) CHECK(lb[size_t(r) * E + e] == ls[e]);
+                    const auto* ib = static_cast<const int32_t*>(bid_b.host_ptr);
+                    const auto* is = static_cast<const int32_t*>(bid_s.host_ptr);
+                    const auto* wb = static_cast<const float*>(bwt_b.host_ptr);
+                    const auto* ws = static_cast<const float*>(bwt_s.host_ptr);
+                    for (uint32_t k = 0; k < Ktop; ++k) {
+                        CHECK(ib[size_t(r) * Ktop + k] == is[k]);
+                        CHECK(wb[size_t(r) * Ktop + k] == ws[k]);
+                    }
+                }
+            }
+        }
+
+        // 5) dspark_batch_mix_route_part + dspark_batch_conv_next_mix_fused (B=16 x rcnt=3 => R=48 AND B=16 x rcnt=4 => R=64)
+        {
+            constexpr uint32_t Bst = 16u;
+            MetalBuffer b_ap, b_scw, b_blk, b_prt, b_mq, b_nw, b_msg, b_oc, b_omi, b_od, b_op;
+            MetalBuffer b_moe, b_nxq, b_nxw, b_nxout;
+            MetalBuffer b_rings_bat[Bst], b_rings_sol[Bst];
+            MetalBuffer b_ap_s, b_blk_s, b_prt_s, b_msg_s, b_oc_s, b_omi_s, b_od_s, b_op_s, b_moe_s, b_nxout_s;
+
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_ap).ok());
+            CHECK(dev->alloc_shared(4ULL * D * 2ULL, 128ULL, &b_scw).ok());
+            CHECK(dev->alloc_shared(uint64_t(Nb + 1u) * Rmax * D * 2ULL, 128ULL, &b_blk).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_prt).ok());
+            CHECK(dev->alloc_shared(3ULL * D * sizeof(float), 128ULL, &b_mq).ok());
+            CHECK(dev->alloc_shared(uint64_t(D) * 2ULL, 128ULL, &b_nw).ok());
+            CHECK(dev->alloc_shared(3ULL * Rmax * D * sizeof(float), 128ULL, &b_msg).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_oc).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_omi).ok());
+            CHECK(dev->alloc_shared(3ULL * Rmax * D * sizeof(float), 128ULL, &b_od).ok());
+            CHECK(dev->alloc_shared(3ULL * Rmax * 2ULL * D * 2ULL, 128ULL, &b_op).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_moe).ok());
+            CHECK(dev->alloc_shared(3ULL * D * sizeof(float), 128ULL, &b_nxq).ok());
+            CHECK(dev->alloc_shared(uint64_t(D) * 2ULL, 128ULL, &b_nxw).ok());
+            CHECK(dev->alloc_shared(uint64_t(Rmax) * D * 2ULL, 128ULL, &b_nxout).ok());
+
+            CHECK(dev->alloc_shared(4ULL * D * 2ULL, 128ULL, &b_ap_s).ok());
+            CHECK(dev->alloc_shared(uint64_t(Nb + 1u) * 4ULL * D * 2ULL, 128ULL, &b_blk_s).ok());
+            CHECK(dev->alloc_shared(4ULL * D * 2ULL, 128ULL, &b_prt_s).ok());
+            CHECK(dev->alloc_shared(3ULL * 4ULL * D * sizeof(float), 128ULL, &b_msg_s).ok());
+            CHECK(dev->alloc_shared(4ULL * D * 2ULL, 128ULL, &b_oc_s).ok());
+            CHECK(dev->alloc_shared(4ULL * D * 2ULL, 128ULL, &b_omi_s).ok());
+            CHECK(dev->alloc_shared(3ULL * 4ULL * D * sizeof(float), 128ULL, &b_od_s).ok());
+            CHECK(dev->alloc_shared(3ULL * 4ULL * 2ULL * D * 2ULL, 128ULL, &b_op_s).ok());
+            CHECK(dev->alloc_shared(4ULL * D * 2ULL, 128ULL, &b_moe_s).ok());
+            CHECK(dev->alloc_shared(4ULL * D * 2ULL, 128ULL, &b_nxout_s).ok());
+
+            for (uint32_t b = 0; b < Bst; ++b) {
+                CHECK(dev->alloc_shared(uint64_t(Rr) * D * 2ULL, 128ULL, &b_rings_bat[b]).ok());
+                CHECK(dev->alloc_shared(uint64_t(Rr) * D * 2ULL, 128ULL, &b_rings_sol[b]).ok());
+                for (uint32_t i = 0; i < Rr * D; ++i) {
+                    const uint16_t v = f32_to_bf16_u16(0.04f * float(int((i * 5u + b * 7u) % 15u) - 7));
+                    static_cast<uint16_t*>(b_rings_bat[b].host_ptr)[i] = v;
+                    static_cast<uint16_t*>(b_rings_sol[b].host_ptr)[i] = v;
+                }
+            }
+            for (uint32_t i = 0; i < Rmax * D; ++i) {
+                static_cast<uint16_t*>(b_ap.host_ptr)[i]  = f32_to_bf16_u16(0.06f * float(int((i * 3u + 1u) % 13u) - 6));
+                static_cast<uint16_t*>(b_prt.host_ptr)[i] = f32_to_bf16_u16(0.05f * float(int((i * 7u + 2u) % 17u) - 8));
+                static_cast<uint16_t*>(b_moe.host_ptr)[i] = f32_to_bf16_u16(0.07f * float(int((i * 11u + 3u) % 15u) - 7));
+            }
+            for (uint32_t i = 0; i < 4u * D; ++i)
+                static_cast<uint16_t*>(b_scw.host_ptr)[i] = f32_to_bf16_u16(0.25f * float(int((i * 5u) % 9u) - 4));
+            for (uint32_t i = 0; i < (Nb + 1u) * Rmax * D; ++i)
+                static_cast<uint16_t*>(b_blk.host_ptr)[i] = f32_to_bf16_u16(0.05f * float(int((i * 9u + 4u) % 19u) - 9));
+            for (uint32_t i = 0; i < 3u * D; ++i) {
+                static_cast<float*>(b_mq.host_ptr)[i]  = 0.03f * float(int((i * 7u) % 11u) - 5);
+                static_cast<float*>(b_nxq.host_ptr)[i] = 0.03f * float(int((i * 13u) % 11u) - 5);
+            }
+            for (uint32_t i = 0; i < D; ++i) {
+                static_cast<uint16_t*>(b_nw.host_ptr)[i]  = f32_to_bf16_u16(0.9f + 0.02f * float(i % 11u));
+                static_cast<uint16_t*>(b_nxw.host_ptr)[i] = f32_to_bf16_u16(1.1f - 0.02f * float(i % 13u));
+            }
+            for (uint32_t i = 0; i < 3u * Rmax * D; ++i)
+                static_cast<float*>(b_msg.host_ptr)[i] = 0.04f * float(int((i * 11u + 1u) % 17u) - 8);
+
+            for (uint32_t rcnt : {3u, 4u}) {
+                const uint32_t R = Bst * rcnt; // 48 or 64
+                DsbBatchVisitP vp{};
+                vp.B = R; vp.D = D; vp.N_blocks = Nb; vp.Rr = Rr; vp.Q = 1u; vp.next_nb = Nb;
+                vp.cscale = 0.5f; vp.eps = kEps; vp.src_eps = kSrcEps;
+                for (uint32_t b = 0; b < Bst; ++b) {
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t t = b * rcnt + l;
+                        vp.pos[t] = 5u + b * 3u + l;
+                        vp.spec_stream_bits[t >> 3] |= ((b & 0xFu) << ((t & 7u) * 4u));
+                        vp.spec_local_bits[t >> 3]  |= ((l & 0xFu) << ((t & 7u) * 4u));
+                    }
+                }
+
+                // 5a. mix_route_part
+                for (uint32_t mode_flag : {1u | 256u, 1u | 4u | 256u}) {
+                    for (uint32_t b = 0; b < Bst; ++b)
+                        std::memcpy(b_rings_bat[b].host_ptr, b_rings_sol[b].host_ptr, b_rings_sol[b].size);
+                    vp.flags = mode_flag;
+                    BufferView mrb[27];
+                    mrb[0] = b_ap.view(); mrb[1] = b_scw.view(); mrb[2] = b_blk.view(); mrb[3] = b_prt.view();
+                    mrb[4] = b_mq.view(); mrb[5] = b_nw.view();  mrb[6] = b_msg.view();
+                    mrb[7] = b_oc.view(); mrb[8] = b_omi.view(); mrb[9] = b_od.view();  mrb[10] = b_op.view();
+                    for (uint32_t b = 0; b < Bst; ++b) mrb[11u + b] = b_rings_bat[b].view();
+                    CHECK(stream->begin_frame().ok());
+                    stream->dispatch_threadgroups(pl_mix_rp, R, 1u, 1u, 288u, 1u, 1u, mrb, 27u, &vp, sizeof(vp));
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+
+                    for (uint32_t b : {0u, 7u, 10u, 15u}) {
+                        const uint32_t t0 = b * rcnt;
+                        std::memcpy(b_ap_s.host_ptr,  static_cast<const uint16_t*>(b_ap.host_ptr)  + size_t(t0) * D, rcnt * D * 2u);
+                        std::memcpy(b_prt_s.host_ptr, static_cast<const uint16_t*>(b_prt.host_ptr) + size_t(t0) * D, rcnt * D * 2u);
+                        for (uint32_t n = 0; n < Nb; ++n) {
+                            std::memcpy(static_cast<uint16_t*>(b_blk_s.host_ptr) + size_t(n) * rcnt * D,
+                                        static_cast<const uint16_t*>(b_blk.host_ptr) + (size_t(n) * R + t0) * D, rcnt * D * 2u);
+                        }
+                        std::memcpy(b_msg_s.host_ptr, static_cast<const float*>(b_msg.host_ptr) + size_t(t0) * D, rcnt * D * sizeof(float));
+
+                        MetalBuffer ring_tmp;
+                        CHECK(dev->alloc_shared(b_rings_sol[b].size, 128ULL, &ring_tmp).ok());
+                        std::memcpy(ring_tmp.host_ptr, b_rings_sol[b].host_ptr, b_rings_sol[b].size);
+
+                        DsbBatchVisitP vp2{};
+                        vp2.B = rcnt; vp2.D = D; vp2.N_blocks = Nb; vp2.Rr = Rr; vp2.flags = mode_flag;
+                        vp2.cscale = vp.cscale; vp2.eps = kEps; vp2.src_eps = kSrcEps;
+                        for (uint32_t l = 0; l < rcnt; ++l) {
+                            vp2.pos[l] = vp.pos[t0 + l];
+                            vp2.spec_local_bits[0] |= ((l & 0xFu) << (l * 4u));
+                        }
+                        BufferView mrb2[27];
+                        mrb2[0] = b_ap_s.view(); mrb2[1] = b_scw.view(); mrb2[2] = b_blk_s.view(); mrb2[3] = b_prt_s.view();
+                        mrb2[4] = b_mq.view();   mrb2[5] = b_nw.view();  mrb2[6] = b_msg_s.view();
+                        mrb2[7] = b_oc_s.view(); mrb2[8] = b_omi_s.view(); mrb2[9] = b_od_s.view(); mrb2[10] = b_op_s.view();
+                        for (uint32_t k = 0; k < Bst; ++k) mrb2[11u + k] = ring_tmp.view();
+                        CHECK(stream->begin_frame().ok());
+                        stream->dispatch_threadgroups(pl_mix_rp, rcnt, 1u, 1u, 288u, 1u, 1u, mrb2, 27u, &vp2, sizeof(vp2));
+                        CHECK(stream->commit(&ev).ok());
+                        CHECK(stream->wait_event(ev).ok());
+
+                        for (uint32_t l = 0; l < rcnt; ++l) {
+                            for (uint32_t c = 0; c < D; ++c) {
+                                CHECK(static_cast<const uint16_t*>(b_oc.host_ptr)[size_t(t0 + l) * D + c] ==
+                                      static_cast<const uint16_t*>(b_oc_s.host_ptr)[size_t(l) * D + c]);
+                                if ((mode_flag & 4u) == 0u) {
+                                    CHECK(static_cast<const uint16_t*>(b_omi.host_ptr)[size_t(t0 + l) * D + c] ==
+                                          static_cast<const uint16_t*>(b_omi_s.host_ptr)[size_t(l) * D + c]);
+                                } else {
+                                    CHECK(static_cast<const float*>(b_od.host_ptr)[size_t(t0 + l) * D + c] ==
+                                          static_cast<const float*>(b_od_s.host_ptr)[size_t(l) * D + c]);
+                                }
+                            }
+                            if ((mode_flag & 4u) != 0u) {
+                                for (uint32_t c = 0; c < 2u * D; ++c) {
+                                    CHECK(static_cast<const uint16_t*>(b_op.host_ptr)[size_t(t0 + l) * (2u * D) + c] ==
+                                          static_cast<const uint16_t*>(b_op_s.host_ptr)[size_t(l) * (2u * D) + c]);
+                                }
+                            }
+                        }
+                        CHECK(std::memcmp(b_rings_bat[b].host_ptr, ring_tmp.host_ptr, ring_tmp.size) == 0);
+                    }
+                }
+
+                // 5b. conv_next_mix_fused
+                for (uint32_t mode_flag : {1u | 256u, 1u | 128u | 256u}) {
+                    for (uint32_t b = 0; b < Bst; ++b)
+                        std::memcpy(b_rings_bat[b].host_ptr, b_rings_sol[b].host_ptr, b_rings_sol[b].size);
+                    std::vector<uint16_t> prt_orig(R * D);
+                    std::memcpy(prt_orig.data(), b_prt.host_ptr, R * D * 2u);
+                    vp.flags = mode_flag;
+                    vp.Q     = (mode_flag & 128u) ? 3u : 1u;
+                    BufferView cmb[28];
+                    cmb[0]  = b_moe.view(); cmb[1]  = b_scw.view(); cmb[2]  = b_oc.view();
+                    cmb[3]  = b_blk.view(); cmb[4]  = b_prt.view(); cmb[5]  = b_nxq.view();
+                    cmb[6]  = (mode_flag & 128u) ? b_msg.view() : b_nxw.view();
+                    cmb[7]  = (mode_flag & 128u) ? b_od.view()  : b_nxw.view();
+                    cmb[8]  = (mode_flag & 128u) ? b_op.view()  : b_nxw.view();
+                    cmb[9]  = b_nxout.view(); cmb[10] = b_nxout.view(); cmb[11] = b_nxout.view();
+                    for (uint32_t b = 0; b < Bst; ++b) cmb[12u + b] = b_rings_bat[b].view();
+                    CHECK(stream->begin_frame().ok());
+                    stream->dispatch_threadgroups(pl_conv_nx, R, 1u, 1u, 288u, 1u, 1u, cmb, 28u, &vp, sizeof(vp));
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+
+                    for (uint32_t b : {0u, 7u, 10u, 15u}) {
+                        const uint32_t t0 = b * rcnt;
+                        std::memcpy(b_moe_s.host_ptr, static_cast<const uint16_t*>(b_moe.host_ptr) + size_t(t0) * D, rcnt * D * 2u);
+                        std::memcpy(b_oc_s.host_ptr,  static_cast<const uint16_t*>(b_oc.host_ptr)  + size_t(t0) * D, rcnt * D * 2u);
+                        std::memcpy(b_prt_s.host_ptr, prt_orig.data() + size_t(t0) * D, rcnt * D * 2u);
+                        for (uint32_t n = 0; n < Nb; ++n) {
+                            std::memcpy(static_cast<uint16_t*>(b_blk_s.host_ptr) + size_t(n) * rcnt * D,
+                                        static_cast<const uint16_t*>(b_blk.host_ptr) + (size_t(n) * R + t0) * D, rcnt * D * 2u);
+                        }
+                        for (uint32_t s = 0; s < 3u; ++s) {
+                            std::memcpy(static_cast<float*>(b_msg_s.host_ptr) + size_t(s) * rcnt * D,
+                                        static_cast<const float*>(b_msg.host_ptr) + (size_t(s) * R + t0) * D, rcnt * D * sizeof(float));
+                        }
+                        MetalBuffer ring_tmp;
+                        CHECK(dev->alloc_shared(b_rings_sol[b].size, 128ULL, &ring_tmp).ok());
+                        std::memcpy(ring_tmp.host_ptr, b_rings_sol[b].host_ptr, b_rings_sol[b].size);
+
+                        DsbBatchVisitP vp2{};
+                        vp2.B = rcnt; vp2.D = D; vp2.N_blocks = Nb; vp2.Rr = Rr; vp2.flags = mode_flag;
+                        vp2.Q = vp.Q; vp2.next_nb = Nb; vp2.cscale = vp.cscale; vp2.eps = kEps; vp2.src_eps = kSrcEps;
+                        for (uint32_t l = 0; l < rcnt; ++l) {
+                            vp2.pos[l] = vp.pos[t0 + l];
+                            vp2.spec_local_bits[0] |= ((l & 0xFu) << (l * 4u));
+                        }
+                        BufferView cmb2[28];
+                        cmb2[0] = b_moe_s.view(); cmb2[1] = b_scw.view(); cmb2[2] = b_oc_s.view();
+                        cmb2[3] = b_blk_s.view(); cmb2[4] = b_prt_s.view(); cmb2[5] = b_nxq.view();
+                        cmb2[6] = (mode_flag & 128u) ? b_msg_s.view() : b_nxw.view();
+                        cmb2[7] = (mode_flag & 128u) ? b_od_s.view()  : b_nxw.view();
+                        cmb2[8] = (mode_flag & 128u) ? b_op_s.view()  : b_nxw.view();
+                        cmb2[9] = b_nxout_s.view(); cmb2[10] = b_nxout_s.view(); cmb2[11] = b_nxout_s.view();
+                        for (uint32_t k = 0; k < Bst; ++k) cmb2[12u + k] = ring_tmp.view();
+                        CHECK(stream->begin_frame().ok());
+                        stream->dispatch_threadgroups(pl_conv_nx, rcnt, 1u, 1u, 288u, 1u, 1u, cmb2, 28u, &vp2, sizeof(vp2));
+                        CHECK(stream->commit(&ev).ok());
+                        CHECK(stream->wait_event(ev).ok());
+
+                        for (uint32_t l = 0; l < rcnt; ++l) {
+                            for (uint32_t c = 0; c < D; ++c) {
+                                CHECK(static_cast<const uint16_t*>(b_prt.host_ptr)[size_t(t0 + l) * D + c] ==
+                                      static_cast<const uint16_t*>(b_prt_s.host_ptr)[size_t(l) * D + c]);
+                                if ((mode_flag & 128u) == 0u) {
+                                    CHECK(static_cast<const uint16_t*>(b_nxout.host_ptr)[size_t(t0 + l) * D + c] ==
+                                          static_cast<const uint16_t*>(b_nxout_s.host_ptr)[size_t(l) * D + c]);
+                                } else {
+                                    for (uint32_t s = 0; s < 3u; ++s) {
+                                        CHECK(static_cast<const float*>(b_od.host_ptr)[(size_t(s) * R + t0 + l) * D + c] ==
+                                              static_cast<const float*>(b_od_s.host_ptr)[(size_t(s) * rcnt + l) * D + c]);
+                                    }
+                                }
+                            }
+                            if ((mode_flag & 128u) != 0u) {
+                                for (uint32_t s = 0; s < 3u; ++s) {
+                                    for (uint32_t c = 0; c < 2u * D; ++c) {
+                                        CHECK(static_cast<const uint16_t*>(b_op.host_ptr)[(size_t(s) * R + t0 + l) * (2u * D) + c] ==
+                                              static_cast<const uint16_t*>(b_op_s.host_ptr)[(size_t(s) * rcnt + l) * (2u * D) + c]);
+                                    }
+                                }
+                            }
+                        }
+                        CHECK(std::memcmp(b_rings_bat[b].host_ptr, ring_tmp.host_ptr, ring_tmp.size) == 0);
+                    }
+                    std::memcpy(b_prt.host_ptr, prt_orig.data(), R * D * 2u);
+                }
+            }
+        }
+        std::printf("  [V060.1a] R=48 & R=64 ALL 7 dspark_ops batch kernel groups (msg_pre, visit_prep, loop_down BF16+FP8 R=33/48/49/64, loop_gf_y/norm/fused, route_logits_nc+topk R=33/48/49/64, mix_route_part, conv_next_mix_fused) 0-bit-diff vs solo!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // [V060.1b] B=16, K=2 (M=48, M_prop=32) & B=16, K=3 (M=64, M_prop=48)
+    //           Batched DFlash2 NVFP4 Multi-M + 32K FP8 Multi-M + Batched Ingest Parity & Honest 5L Latency
+    // ------------------------------------------------------------------------
+    {
+        CHECK(DFlash2Drafter::kMaxBlockRows == 64u);
+
+        struct DfBlkInP  { uint32_t H, M_tot, seq_len, eps_bits; };
+        struct DfKpP     { uint32_t M, H, G, K_conv, seq_len, has_scales, pad0, pad1; };
+        struct DfNvLinP  { uint32_t M, N, K, seg0_n, seg1_n, out_f32, row_offset_w, pad0; float sc2_0, sc2_1, sc2_2, pad1; };
+        struct DfRopeP   { uint32_t T, Nq, Nkv, Hd, Rcap, B, layer, pad0; float eps, theta; uint32_t pos0[16]; };
+        struct DfAttnP   { uint32_t T, Nq, Nkv, Hd, Rcap, Win, max_sp, B, layer; float scale; uint32_t pos0[16], vlo[16], nsp[16]; };
+        struct DfPcnP    { uint32_t M, H, K, has_scales, sc_stride, gshift, G, K_conv, seq_len, pack_k; float eps; uint32_t pad0; };
+        struct DfNormP   { uint32_t num_rows, dim, src_off; float eps; uint32_t seq_stride, pack_k, pad0, pad1; };
+        struct Fp8UnemP  { uint32_t M, N, K, out_f32, scale_stride, pad0; float scalar_scale; uint32_t pad1; };
+        struct DfTop16P  { uint32_t V, M, num_chunks, row_stride; };
+        struct DfCatP    { uint32_t num_rows, H, pad0, pad1; };
+        struct DfCatGP   { uint32_t num_rows, H, pad0, pad1; uint32_t src_row[64]; };
+        struct DfWkvP    { uint32_t chunk, pos0, Nkv, Hd, Rcap, nl; float eps, theta; };
+        struct DfWkvBP   { uint32_t chunk, Nkv, Hd, Rcap, nl, pad0; float eps, theta; uint32_t slot_idx[64]; uint32_t pos[64]; };
+        struct DfSelP    {
+            uint32_t K_draft, top_k, rank, anchor_pos, seed_lo, seed_hi;
+            int32_t  eos_token_id; uint32_t ignore_eos;
+            float    softcap, temperature;
+            uint32_t batch_count, out_stride, anchor_pos4[4];
+            float    step_tau, cum_cut;
+            uint32_t min_draft_k, vocab_cb;
+        };
+        struct DfSelBatP {
+            uint32_t K_draft, top_k, rank, batch_count, out_stride;
+            int32_t  eos_token_id; uint32_t ignore_eos_mask, min_draft_k, vocab_cb;
+            float    softcap, step_tau, cum_cut;
+            uint32_t anchor_pos[16];
+            float    stream_temp[16];
+            uint32_t seed_lo[16];
+            uint32_t seed_hi[16];
+        };
+
+        MetalPipeline pl_build_ln, pl_ln_kp_i8, pl_rope_b, pl_attn_fq16, pl_attn_s1, pl_attn_cb;
+        MetalPipeline pl_nv_lin, pl_nv_lin48, pl_nv_lin64;
+        MetalPipeline pl_nv_sw, pl_nv_sw48, pl_nv_sw64;
+        MetalPipeline pl_nv_pcn, pl_nv_pcn48, pl_nv_pcn64;
+        MetalPipeline pl_fnorm_pk, pl_fp8_16, pl_fp8_32, pl_fp8_48;
+        MetalPipeline pl_t16_s1, pl_t16_s2, pl_sel_solo, pl_sel_bat;
+        MetalPipeline pl_cat_solo, pl_cat_gather, pl_wkv_solo, pl_wkv_batch;
+        CHECK(dev->get_pipeline("dflash_build_block_and_ln1_bf16", &pl_build_ln).ok());
+        CHECK(dev->get_pipeline("dflash_ln_kp_dyn_conv_int8_bk256", &pl_ln_kp_i8).ok());
+        CHECK(dev->get_pipeline("dflash_linear_nax_nvfp4", &pl_nv_lin).ok());
+        CHECK(dev->get_pipeline("dflash_linear_nax_nvfp4_m48", &pl_nv_lin48).ok());
+        CHECK(dev->get_pipeline("dflash_linear_nax_nvfp4_m64", &pl_nv_lin64).ok());
+        CHECK(dev->get_pipeline("dflash_swiglu_nax_nvfp4", &pl_nv_sw).ok());
+        CHECK(dev->get_pipeline("dflash_swiglu_nax_nvfp4_m48", &pl_nv_sw48).ok());
+        CHECK(dev->get_pipeline("dflash_swiglu_nax_nvfp4_m64", &pl_nv_sw64).ok());
+        CHECK(dev->get_pipeline("dflash_proj_conv_res_ss_nvfp4", &pl_nv_pcn).ok());
+        CHECK(dev->get_pipeline("dflash_proj_conv_res_ss_nvfp4_m48", &pl_nv_pcn48).ok());
+        CHECK(dev->get_pipeline("dflash_proj_conv_res_ss_nvfp4_m64", &pl_nv_pcn64).ok());
+        CHECK(dev->get_pipeline("dflash_qk_rope_write_ring_batch", &pl_rope_b).ok());
+        CHECK(dev->get_pipeline("dflash_block_attn_fused_nax_q16", &pl_attn_fq16).ok());
+        CHECK(dev->get_pipeline("dflash_block_attn_s1_nax", &pl_attn_s1).ok());
+        CHECK(dev->get_pipeline("dflash_block_attn_comb_batch", &pl_attn_cb).ok());
+        CHECK(dev->get_pipeline("dflash_final_norm_pack", &pl_fnorm_pk).ok());
+        CHECK(dev->get_pipeline("dspark_unembed_fp8_nax", &pl_fp8_16).ok());
+        CHECK(dev->get_pipeline("dspark_unembed_fp8_nax_m32", &pl_fp8_32).ok());
+        CHECK(dev->get_pipeline("dspark_unembed_fp8_nax_m48", &pl_fp8_48).ok());
+        CHECK(dev->get_pipeline("dflash_topk16_stage1_bf16", &pl_t16_s1).ok());
+        CHECK(dev->get_pipeline("dflash_topk16_stage2", &pl_t16_s2).ok());
+        CHECK(dev->get_pipeline("dflash_candidate_select_probs", &pl_sel_solo).ok());
+        CHECK(dev->get_pipeline("dflash_candidate_select_probs_batch", &pl_sel_bat).ok());
+        CHECK(dev->get_pipeline("dflash_concat_taps", &pl_cat_solo).ok());
+        CHECK(dev->get_pipeline("dflash_concat_taps_gather", &pl_cat_gather).ok());
+        CHECK(dev->get_pipeline("dflash_write_kv_all5", &pl_wkv_solo).ok());
+        CHECK(dev->get_pipeline("dflash_write_kv_all5_batch", &pl_wkv_batch).ok());
+
+        constexpr uint32_t B = 16u, Mmax = 64u, MpropMax = 48u;
+        constexpr uint32_t H = 2304u, I = 6912u, G = 144u, Nq = 32u, Nkv = 8u, Hd = 128u;
+        constexpr uint32_t Qdim = Nq * Hd, KVdim = Nkv * Hd, QKVdim = Qdim + 2u * KVdim;
+        constexpr uint32_t Rcap = 320u, Win = 2048u, V32k = 32768u, Rank = 256u, Vcb = 512u;
+        const uint32_t n_ss = ceil_u(H, 16u);
+        const float eps = 1e-6f;
+        uint32_t eps_bits = 0u;
+        std::memcpy(&eps_bits, &eps, sizeof(eps_bits));
+
+        // First: verify batched tap-ingest (dflash_concat_taps_gather + dflash_write_kv_all5_batch) bit-exact vs 16 solo ingests!
+        {
+            MetalBuffer taps[4], cat_bat, cat_sol, kv_in_b, kv_in_s, kn[5];
+            MetalBuffer slabs_bat[B], slabs_sol[B];
+            for (uint32_t k = 0; k < 4u; ++k) {
+                CHECK(dev->alloc_shared(uint64_t(Mmax) * H * 2ULL, 128ULL, &taps[k]).ok());
+                for (uint32_t i = 0; i < Mmax * H; ++i)
+                    static_cast<uint16_t*>(taps[k].host_ptr)[i] = f32_to_bf16_u16(0.05f * float(int((i * 7u + k * 5u) % 17u) - 8));
+            }
+            CHECK(dev->alloc_shared(uint64_t(Mmax) * 4u * H * 2ULL, 128ULL, &cat_bat).ok());
+            CHECK(dev->alloc_shared(4ULL * 4u * H * 2ULL, 128ULL, &cat_sol).ok());
+            CHECK(dev->alloc_shared(5ULL * Mmax * (2u * KVdim) * 2ULL, 128ULL, &kv_in_b).ok());
+            CHECK(dev->alloc_shared(5ULL * 4ULL * (2u * KVdim) * 2ULL, 128ULL, &kv_in_s).ok());
+            for (uint32_t i = 0; i < 5u * Mmax * 2u * KVdim; ++i)
+                static_cast<uint16_t*>(kv_in_b.host_ptr)[i] = f32_to_bf16_u16(0.04f * float(int((i * 11u + 3u) % 15u) - 7));
+            for (uint32_t l = 0; l < 5u; ++l) {
+                CHECK(dev->alloc_shared(uint64_t(Hd) * 2ULL, 128ULL, &kn[l]).ok());
+                for (uint32_t c = 0; c < Hd; ++c)
+                    static_cast<uint16_t*>(kn[l].host_ptr)[c] = f32_to_bf16_u16(0.9f + 0.01f * float((c + l * 3u) % 13u));
+            }
+            for (uint32_t b = 0; b < B; ++b) {
+                CHECK(dev->alloc_shared(5ULL * 2ULL * Rcap * KVdim * 2ULL, 128ULL, &slabs_bat[b]).ok());
+                CHECK(dev->alloc_shared(5ULL * 2ULL * Rcap * KVdim * 2ULL, 128ULL, &slabs_sol[b]).ok());
+                std::memset(slabs_bat[b].host_ptr, 0, slabs_bat[b].size);
+                std::memset(slabs_sol[b].host_ptr, 0, slabs_sol[b].size);
+            }
+
+            // Heterogeneous commit counts (1..4 per stream, total = 40 rows from 64-row tap buffer!)
+            uint32_t n_com[B]{}, row_off[B]{}, p0_s[B]{}, tot_c = 0u;
+            DfCatGP cgp{};
+            DfWkvBP wbp{};
+            for (uint32_t b = 0; b < B; ++b) {
+                n_com[b]   = 1u + (b % 4u);
+                row_off[b] = b * 4u; // sparse rows inside [0..63]
+                p0_s[b]    = 40u + b * 9u;
+                for (uint32_t k = 0; k < n_com[b]; ++k) {
+                    cgp.src_row[tot_c]  = row_off[b] + k;
+                    wbp.slot_idx[tot_c] = b;
+                    wbp.pos[tot_c]      = p0_s[b] + k;
+                    ++tot_c;
+                }
+            }
+            cgp.num_rows = tot_c; cgp.H = H;
+            wbp.chunk = tot_c; wbp.Nkv = Nkv; wbp.Hd = Hd; wbp.Rcap = Rcap;
+            wbp.nl = 5u; wbp.eps = eps; wbp.theta = 10000.0f;
+
+            const BufferView cgb[5] = {taps[0].view(), taps[1].view(), taps[2].view(), taps[3].view(), cat_bat.view()};
+            BufferView wbb[22];
+            wbb[0] = kv_in_b.view();
+            for (uint32_t l = 0; l < 5u; ++l) wbb[1u + l] = kn[l].view();
+            for (uint32_t b = 0; b < B; ++b)  wbb[6u + b] = slabs_bat[b].view();
+            CHECK(stream->begin_frame().ok());
+            stream->dispatch_threadgroups(pl_cat_gather, ceil_u(H / 8u, 64u), tot_c, 1u, 64u, 1u, 1u, cgb, 5u, &cgp, sizeof(cgp));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_wkv_batch, 2u * Nkv, tot_c, 5u, Hd, 1u, 1u, wbb, 22u, &wbp, sizeof(wbp));
+            CHECK(stream->commit(&ev).ok());
+            CHECK(stream->wait_event(ev).ok());
+
+            uint32_t c_cur = 0u;
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t nc = n_com[b];
+                DfCatP cp{nc, H, 0u, 0u};
+                const BufferView cb[5] = {
+                    taps[0].view().slice(uint64_t(row_off[b]) * H * 2ULL, uint64_t(nc) * H * 2ULL),
+                    taps[1].view().slice(uint64_t(row_off[b]) * H * 2ULL, uint64_t(nc) * H * 2ULL),
+                    taps[2].view().slice(uint64_t(row_off[b]) * H * 2ULL, uint64_t(nc) * H * 2ULL),
+                    taps[3].view().slice(uint64_t(row_off[b]) * H * 2ULL, uint64_t(nc) * H * 2ULL),
+                    cat_sol.view(),
+                };
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    std::memcpy(static_cast<uint16_t*>(kv_in_s.host_ptr) + size_t(l) * nc * (2u * KVdim),
+                                static_cast<const uint16_t*>(kv_in_b.host_ptr) + (size_t(l) * tot_c + c_cur) * (2u * KVdim),
+                                size_t(nc) * (2u * KVdim) * 2u);
+                }
+                DfWkvP wp{nc, p0_s[b], Nkv, Hd, Rcap, 5u, eps, 10000.0f};
+                const BufferView wb[7] = {
+                    kv_in_s.view(), kn[0].view(), kn[1].view(), kn[2].view(), kn[3].view(), kn[4].view(), slabs_sol[b].view(),
+                };
+                CHECK(stream->begin_frame().ok());
+                stream->dispatch_threadgroups(pl_cat_solo, ceil_u(H / 8u, 64u), nc, 1u, 64u, 1u, 1u, cb, 5u, &cp, sizeof(cp));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_wkv_solo, 2u * Nkv, nc, 5u, Hd, 1u, 1u, wb, 7u, &wp, sizeof(wp));
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+
+                CHECK(std::memcmp(static_cast<const uint16_t*>(cat_bat.host_ptr) + size_t(c_cur) * 4u * H,
+                                  cat_sol.host_ptr, size_t(nc) * 4u * H * 2u) == 0);
+                CHECK(std::memcmp(slabs_bat[b].host_ptr, slabs_sol[b].host_ptr, slabs_sol[b].size) == 0);
+                c_cur += nc;
+            }
+        }
+
+        // Allocate 5 DISTINCT NVFP4 layer weight sets (~197 MB) + 32K FP8 head (75.5 MB) for honest uncached timing!
+        struct LayerNvBufs {
+            MetalBuffer qkv_w, qkv_sc, o_w, o_sc, gu_w, gu_sc, dn_w, dn_sc;
+        };
+        LayerNvBufs lbufs[5];
+        uint32_t lcg = 0x9E3779B9u;
+        auto fill_nvfp4 = [&](MetalBuffer& wb, MetalBuffer& scb, uint32_t rows, uint32_t cols) -> int {
+            CHECK(dev->alloc_shared(uint64_t(rows) * (cols / 2u), 128ULL, &wb).ok());
+            CHECK(dev->alloc_shared(uint64_t(rows) * (cols / 16u), 128ULL, &scb).ok());
+            auto* wp = static_cast<uint8_t*>(wb.host_ptr);
+            auto* sp = static_cast<uint8_t*>(scb.host_ptr);
+            static constexpr uint8_t kNibPair[8] = {0x12u, 0x34u, 0x9Au, 0xBCu, 0x21u, 0x43u, 0xA9u, 0xCBu};
+            static constexpr uint8_t kScPool[8]  = {0x24u, 0x28u, 0x2Cu, 0x30u, 0x26u, 0x2Au, 0x2Eu, 0x32u};
+            const uint64_t nw = wb.size;
+            for (uint64_t i = 0; i < nw; ++i) {
+                lcg = lcg * 1664525u + 1013904223u;
+                wp[i] = kNibPair[(lcg >> 29) & 7u];
+            }
+            const uint64_t ns = scb.size;
+            for (uint64_t i = 0; i < ns; ++i) {
+                lcg = lcg * 1664525u + 1013904223u;
+                sp[i] = kScPool[(lcg >> 29) & 7u];
+            }
+            return 0;
+        };
+        for (uint32_t l = 0; l < 5u; ++l) {
+            CHECK(fill_nvfp4(lbufs[l].qkv_w, lbufs[l].qkv_sc, QKVdim, H) == 0);
+            CHECK(fill_nvfp4(lbufs[l].o_w,   lbufs[l].o_sc,   H,      Qdim) == 0);
+            CHECK(fill_nvfp4(lbufs[l].gu_w,  lbufs[l].gu_sc,  2u * I, H) == 0);
+            CHECK(fill_nvfp4(lbufs[l].dn_w,  lbufs[l].dn_sc,  H,      I) == 0);
+        }
+
+        MetalBuffer b_anc_e, b_mask_e, b_ln, b_x0, b_x1, b_x1_ref, b_n, b_c, b_dyn, b_bk, b_ss, b_ss_o, b_ss_ref;
+        MetalBuffer b_kp_i8, b_kp_sc8, b_qkv, b_qkv_ref, b_qrot, b_qn, b_kn;
+        MetalBuffer b_ml, b_acc, b_ao_f, b_ao_r, b_ctr, b_mid, b_mid_ref, b_hfin;
+        MetalBuffer b_base_lg, b_base_lg_ref, b_fp8_w, b_fp8_sc;
+        MetalBuffer b_s1i, b_s1v, b_cids, b_cbase, b_hp, b_pcb, b_scb, b_anc_id;
+        MetalBuffer b_oids_b, b_oprb_b, b_ok_b, b_ocp_b, b_oids_s, b_oprb_s, b_ok_s, b_ocp_s;
+        MetalBuffer b_slabs[B];
+
+        CHECK(dev->alloc_shared(uint64_t(B) * H * 2ULL, 128ULL, &b_anc_e).ok());
+        CHECK(dev->alloc_shared(uint64_t(H) * 2ULL, 128ULL, &b_mask_e).ok());
+        CHECK(dev->alloc_shared(uint64_t(H) * 2ULL, 128ULL, &b_ln).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * H * 2ULL, 128ULL, &b_x0).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * H * 2ULL, 128ULL, &b_x1).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * H * 2ULL, 128ULL, &b_x1_ref).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * H * 2ULL, 128ULL, &b_n).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * H * 2ULL, 128ULL, &b_c).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * 4u * G * 2ULL, 128ULL, &b_dyn).ok());
+        CHECK(dev->alloc_shared(4ULL * H * 2ULL, 128ULL, &b_bk).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * n_ss * sizeof(float), 128ULL, &b_ss).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * n_ss * sizeof(float), 128ULL, &b_ss_o).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * n_ss * sizeof(float), 128ULL, &b_ss_ref).ok());
+        CHECK(dev->alloc_shared(uint64_t(4u * G) * H, 128ULL, &b_kp_i8).ok());
+        CHECK(dev->alloc_shared(uint64_t(4u * G) * sizeof(float), 128ULL, &b_kp_sc8).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * QKVdim * 2ULL, 128ULL, &b_qkv).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * QKVdim * 2ULL, 128ULL, &b_qkv_ref).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * Qdim * 2ULL, 128ULL, &b_qrot).ok());
+        CHECK(dev->alloc_shared(uint64_t(Hd) * 2ULL, 128ULL, &b_qn).ok());
+        CHECK(dev->alloc_shared(uint64_t(Hd) * 2ULL, 128ULL, &b_kn).ok());
+        CHECK(dev->alloc_shared(2ULL * Nq * Mmax * sizeof(float) * 2ULL, 128ULL, &b_ml).ok());
+        CHECK(dev->alloc_shared(2ULL * Nq * Mmax * Hd * sizeof(float), 128ULL, &b_acc).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * Qdim * 2ULL, 128ULL, &b_ao_f).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * Qdim * 2ULL, 128ULL, &b_ao_r).ok());
+        CHECK(dev->alloc_shared(1024ULL, 128ULL, &b_ctr).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * I * 2ULL, 128ULL, &b_mid).ok());
+        CHECK(dev->alloc_shared(uint64_t(Mmax) * I * 2ULL, 128ULL, &b_mid_ref).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * H * 2ULL, 128ULL, &b_hfin).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * V32k * 2ULL, 128ULL, &b_base_lg).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * V32k * 2ULL, 128ULL, &b_base_lg_ref).ok());
+        CHECK(dev->alloc_shared(uint64_t(V32k) * H, 128ULL, &b_fp8_w).ok());
+        CHECK(dev->alloc_shared(uint64_t(V32k) * sizeof(float), 128ULL, &b_fp8_sc).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * 16u * 16u * sizeof(int32_t), 128ULL, &b_s1i).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * 16u * 16u * sizeof(float), 128ULL, &b_s1v).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * 16u * sizeof(int32_t), 128ULL, &b_cids).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * 16u * sizeof(float), 128ULL, &b_cbase).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * Rank * sizeof(float), 128ULL, &b_hp).ok());
+        CHECK(dev->alloc_shared(uint64_t(Vcb) * Rank * 2ULL, 128ULL, &b_pcb).ok());
+        CHECK(dev->alloc_shared(uint64_t(Vcb) * Rank * 2ULL, 128ULL, &b_scb).ok());
+        CHECK(dev->alloc_shared(uint64_t(B) * sizeof(int32_t), 128ULL, &b_anc_id).ok());
+        CHECK(dev->alloc_shared(uint64_t(B) * 4u * sizeof(int32_t), 128ULL, &b_oids_b).ok());
+        CHECK(dev->alloc_shared(uint64_t(B) * 4u * sizeof(float), 128ULL, &b_oprb_b).ok());
+        CHECK(dev->alloc_shared(uint64_t(B) * sizeof(uint32_t), 128ULL, &b_ok_b).ok());
+        CHECK(dev->alloc_shared(uint64_t(MpropMax) * 16u * sizeof(float), 128ULL, &b_ocp_b).ok());
+        CHECK(dev->alloc_shared(4u * sizeof(int32_t), 128ULL, &b_oids_s).ok());
+        CHECK(dev->alloc_shared(4u * sizeof(float), 128ULL, &b_oprb_s).ok());
+        CHECK(dev->alloc_shared(sizeof(uint32_t), 128ULL, &b_ok_s).ok());
+        CHECK(dev->alloc_shared(4u * 16u * sizeof(float), 128ULL, &b_ocp_s).ok());
+        std::memset(b_ctr.host_ptr, 0, b_ctr.size);
+
+        for (uint32_t b = 0; b < B; ++b) {
+            CHECK(dev->alloc_shared(5ULL * 2ULL * Rcap * KVdim * 2ULL, 128ULL, &b_slabs[b]).ok());
+            auto* sp = static_cast<uint16_t*>(b_slabs[b].host_ptr);
+            for (uint32_t i = 0; i < 5u * 2u * Rcap * KVdim; ++i)
+                sp[i] = f32_to_bf16_u16(0.03f * float(int((i * 5u + b * 11u) % 13u) - 6));
+            for (uint32_t c = 0; c < H; ++c)
+                static_cast<uint16_t*>(b_anc_e.host_ptr)[size_t(b) * H + c] =
+                    f32_to_bf16_u16(0.05f * float(int((c * 7u + b * 3u) % 15u) - 7));
+            static_cast<int32_t*>(b_anc_id.host_ptr)[b] = int32_t(10u + b * 7u);
+        }
+        for (uint32_t c = 0; c < H; ++c) {
+            static_cast<uint16_t*>(b_mask_e.host_ptr)[c] = f32_to_bf16_u16(0.04f * float(int((c * 3u) % 11u) - 5));
+            static_cast<uint16_t*>(b_ln.host_ptr)[c]     = f32_to_bf16_u16(1.0f + 0.01f * float(c % 17u));
+        }
+        for (uint32_t i = 0; i < 4u * H; ++i) static_cast<uint16_t*>(b_bk.host_ptr)[i] = f32_to_bf16_u16(0.1f * float(int(i % 7u) - 3));
+        for (uint32_t i = 0; i < Hd; ++i) {
+            static_cast<uint16_t*>(b_qn.host_ptr)[i] = f32_to_bf16_u16(1.0f + 0.01f * float(i % 9u));
+            static_cast<uint16_t*>(b_kn.host_ptr)[i] = f32_to_bf16_u16(1.0f - 0.01f * float(i % 7u));
+        }
+        for (uint32_t i = 0; i < 4u * G * H; ++i) static_cast<int8_t*>(b_kp_i8.host_ptr)[i] = int8_t(int((i * 5u) % 21u) - 10);
+        for (uint32_t i = 0; i < 4u * G; ++i) static_cast<float*>(b_kp_sc8.host_ptr)[i] = 0.004f * float((i % 7u) + 1u);
+        static constexpr uint8_t kFp8Pool[8] = {0x28u, 0x30u, 0x38u, 0x40u, 0xA8u, 0xB0u, 0xB8u, 0xC0u};
+        for (uint64_t i = 0; i < uint64_t(V32k) * H; ++i) {
+            lcg = lcg * 1664525u + 1013904223u;
+            static_cast<uint8_t*>(b_fp8_w.host_ptr)[i] = kFp8Pool[(lcg >> 29) & 7u];
+        }
+        for (uint32_t r = 0; r < V32k; ++r)
+            static_cast<float*>(b_fp8_sc.host_ptr)[r] = (0.04f + 0.005f * float(r % 7u)) / 256.0f;
+        for (uint32_t i = 0; i < Vcb * Rank; ++i) {
+            static_cast<uint16_t*>(b_pcb.host_ptr)[i] = f32_to_bf16_u16(0.03f * float(int((i * 3u) % 9u) - 4));
+            static_cast<uint16_t*>(b_scb.host_ptr)[i] = f32_to_bf16_u16(0.03f * float(int((i * 5u) % 9u) - 4));
+        }
+
+        const float sc2_nv = 0.012f;
+        uint32_t sc2_bits = 0u;
+        std::memcpy(&sc2_bits, &sc2_nv, sizeof(sc2_bits));
+
+        for (uint32_t Kd : {2u, 3u}) {
+            const uint32_t T      = Kd + 1u;     // 3 or 4
+            const uint32_t M_tot  = B * T;       // 48 or 64
+            const uint32_t M_prop = B * Kd;      // 32 or 48
+            const MetalPipeline& pl_lin_m  = (M_tot == 48u) ? pl_nv_lin48 : pl_nv_lin64;
+            const MetalPipeline& pl_sw_m   = (M_tot == 48u) ? pl_nv_sw48  : pl_nv_sw64;
+            const MetalPipeline& pl_pcn_m  = (M_tot == 48u) ? pl_nv_pcn48 : pl_nv_pcn64;
+            const MetalPipeline& pl_head_m = (M_prop == 32u) ? pl_fp8_32  : pl_fp8_48;
+
+            DfBlkInP bip{H, M_tot, T, eps_bits};
+            const BufferView bib[5] = {b_anc_e.view(), b_mask_e.view(), b_ln.view(), b_x0.view(), b_n.view()};
+            DfKpP kpp0{M_tot, H, G, 2u, T, 1u, 0u, eps_bits};
+            DfKpP kpp_ss{M_tot, H, G, 2u, T, 1u, (n_ss << 8u), eps_bits};
+            const BufferView kpb0[8] = {b_n.view(), b_ss.view(), b_ln.view(), b_kp_i8.view(), b_kp_sc8.view(), b_bk.view(), b_dyn.view(), b_c.view()};
+            const BufferView kpb1_o[8] = {b_x1.view(), b_ss_o.view(), b_ln.view(), b_kp_i8.view(), b_kp_sc8.view(), b_bk.view(), b_dyn.view(), b_c.view()};
+            const BufferView kpb1[8] = {b_x1.view(), b_ss.view(), b_ln.view(), b_kp_i8.view(), b_kp_sc8.view(), b_bk.view(), b_dyn.view(), b_c.view()};
+            const BufferView kpb_nx[8] = {b_x0.view(), b_ss.view(), b_ln.view(), b_kp_i8.view(), b_kp_sc8.view(), b_bk.view(), b_dyn.view(), b_c.view()};
+            DfNvLinP qkvp{M_tot, QKVdim, H, Qdim, Qdim + KVdim, 0u, 0u, 0u, sc2_nv, sc2_nv * 1.1f, sc2_nv * 0.9f, 0.0f};
+            DfRopeP rp{T, Nq, Nkv, Hd, Rcap, B, 0u, 0u, eps, 10000.0f, {}};
+            DfAttnP ap{T, Nq, Nkv, Hd, Rcap, Win, 2u, B, 0u, 1.0f / std::sqrt(float(Hd)), {}, {}, {}};
+            BufferView rbufs[20], afbufs[21], as1bufs[19];
+            rbufs[0] = b_qkv.view(); rbufs[1] = b_qn.view(); rbufs[2] = b_kn.view(); rbufs[3] = b_qrot.view();
+            afbufs[0] = b_qrot.view(); afbufs[1] = b_ml.view(); afbufs[2] = b_acc.view(); afbufs[3] = b_ao_f.view(); afbufs[4] = b_ctr.view().slice(0u, 1024u);
+            as1bufs[0] = b_qrot.view(); as1bufs[1] = b_ml.view(); as1bufs[2] = b_acc.view();
+            for (uint32_t b = 0; b < B; ++b) {
+                rp.pos0[b] = 200u + b * 4u;
+                ap.pos0[b] = 200u + b * 4u;
+                ap.vlo[b]  = 0u;
+                ap.nsp[b]  = 2u;
+                rbufs[4u + b]   = b_slabs[b].view();
+                afbufs[5u + b]  = b_slabs[b].view();
+                as1bufs[3u + b] = b_slabs[b].view();
+            }
+            const BufferView acbbufs[3] = {b_ml.view(), b_acc.view(), b_ao_r.view()};
+            // Notice: for T=3, pack_k=15 makes BM=16 reference align on stream boundaries (multiple of 3)!
+            const uint32_t ref_mstride = (16u / T) * T; // 15 for T=3, 16 for T=4
+            DfPcnP pcn_o{M_tot, H, Qdim, 1u, H, 4u, G, 2u, T, 0u, eps, sc2_bits};
+            DfPcnP pcn_o_ref{M_tot, H, Qdim, 1u, H, 4u, G, 2u, T, ref_mstride, eps, sc2_bits};
+            DfNvLinP swp{M_tot, I, H, I, 2u * I, 0u, 0u, 0u, sc2_nv, sc2_nv * 0.95f, 1.0f, 0.0f};
+            DfPcnP pcn_d{M_tot, H, I, 1u, H, 4u, G, 2u, T, 0u, eps, sc2_bits};
+            DfNormP fnp{M_prop, H, 0u, eps, T, Kd, n_ss, M_tot};
+            const BufferView fnb[4] = {b_x0.view(), b_ss.view(), b_ln.view(), b_hfin.view()};
+            Fp8UnemP fp8p{M_prop, V32k, H, 0u, 1u, 0u, 1.0f, 0u};
+            const BufferView fp8b[4]     = {b_hfin.view(), b_fp8_w.view(), b_fp8_sc.view(), b_base_lg.view()};
+            const BufferView fp8b_ref[4] = {b_hfin.view(), b_fp8_w.view(), b_fp8_sc.view(), b_base_lg_ref.view()};
+            DfTop16P t16p{V32k, M_prop, 16u, V32k};
+            const BufferView t16_b1[3] = {b_base_lg.view(), b_s1i.view(), b_s1v.view()};
+            const BufferView t16_b2[4] = {b_s1i.view(), b_s1v.view(), b_cids.view(), b_cbase.view()};
+
+            // 1) Multi-M NVFP4 & FP8 parity vs BM=16 baselines + Q16 attn parity + ctr==0!
+            const BufferView qkv_b[4]     = {b_c.view(), lbufs[0].qkv_w.view(), lbufs[0].qkv_sc.view(), b_qkv.view()};
+            const BufferView qkv_b_ref[4] = {b_c.view(), lbufs[0].qkv_w.view(), lbufs[0].qkv_sc.view(), b_qkv_ref.view()};
+            const BufferView pcno_b[8]    = {b_ao_f.view(), lbufs[0].o_w.view(), lbufs[0].o_sc.view(), b_bk.view(), b_dyn.view(), b_x0.view(), b_x1.view(), b_ss_o.view()};
+            const BufferView pcno_ref[8]  = {b_ao_f.view(), lbufs[0].o_w.view(), lbufs[0].o_sc.view(), b_bk.view(), b_dyn.view(), b_x0.view(), b_x1_ref.view(), b_ss_ref.view()};
+            const BufferView sw_b[4]      = {b_c.view(), lbufs[0].gu_w.view(), lbufs[0].gu_sc.view(), b_mid.view()};
+            const BufferView sw_b_ref[4]  = {b_c.view(), lbufs[0].gu_w.view(), lbufs[0].gu_sc.view(), b_mid_ref.view()};
+            const BufferView pcnd_b[8]    = {b_mid.view(), lbufs[0].dn_w.view(), lbufs[0].dn_sc.view(), b_bk.view(), b_dyn.view(), b_x1.view(), b_x0.view(), b_ss.view()};
+
+            CHECK(stream->begin_frame().ok());
+            stream->dispatch_threadgroups(pl_build_ln, M_tot, 1u, 1u, 256u, 1u, 1u, bib, 5u, &bip, sizeof(bip));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_ln_kp_i8, ceil_u(G, 4u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, kpb0, 8u, &kpp0, sizeof(kpp0));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_lin_m,  ceil_u(QKVdim, 32u), 1u, 1u, 128u, 1u, 1u, qkv_b, 4u, &qkvp, sizeof(qkvp));
+            stream->dispatch_threadgroups(pl_nv_lin, ceil_u(QKVdim, 32u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, qkv_b_ref, 4u, &qkvp, sizeof(qkvp));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_rope_b, Nq + 2u * Nkv, T, B, Hd, 1u, 1u, rbufs, 20u, &rp, sizeof(rp));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_attn_fq16, Nkv, 2u, B, 128u, 1u, 1u, afbufs, 21u, &ap, sizeof(ap));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_attn_s1, Nkv, 2u, B, 128u, 1u, 1u, as1bufs, 19u, &ap, sizeof(ap));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_attn_cb, Nq, T, B, Hd, 1u, 1u, acbbufs, 3u, &ap, sizeof(ap));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_pcn_m,  ceil_u(H, 16u), 1u, 1u, 128u, 1u, 1u, pcno_b, 8u, &pcn_o, sizeof(pcn_o));
+            stream->dispatch_threadgroups(pl_nv_pcn, ceil_u(H, 16u), ceil_u(M_tot, ref_mstride), 1u, 128u, 1u, 1u, pcno_ref, 8u, &pcn_o_ref, sizeof(pcn_o_ref));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_ln_kp_i8, ceil_u(G, 4u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, kpb1_o, 8u, &kpp_ss, sizeof(kpp_ss));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_sw_m,  ceil_u(I, 16u), 1u, 1u, 128u, 1u, 1u, sw_b, 4u, &swp, sizeof(swp));
+            stream->dispatch_threadgroups(pl_nv_sw, ceil_u(I, 32u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, sw_b_ref, 4u, &swp, sizeof(swp));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_pcn_m, ceil_u(H, 16u), 1u, 1u, 128u, 1u, 1u, pcnd_b, 8u, &pcn_d, sizeof(pcn_d));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_fnorm_pk, ceil_u(H, 32u), 1u, 1u, 128u, 1u, 1u, fnb, 4u, &fnp, sizeof(fnp));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_head_m, ceil_u(V32k, 32u), 1u, 1u, 128u, 1u, 1u, fp8b, 4u, &fp8p, sizeof(fp8p));
+            stream->dispatch_threadgroups(pl_fp8_16, ceil_u(V32k, 32u), ceil_u(M_prop, 16u), 1u, 128u, 1u, 1u, fp8b_ref, 4u, &fp8p, sizeof(fp8p));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_t16_s1, 16u, M_prop, 1u, 256u, 1u, 1u, t16_b1, 3u, &t16p, sizeof(t16p));
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            stream->dispatch_threadgroups(pl_t16_s2, M_prop, 1u, 1u, 256u, 1u, 1u, t16_b2, 4u, &t16p, sizeof(t16p));
+            CHECK(stream->commit(&ev).ok());
+            CHECK(stream->wait_event(ev).ok());
+
+            auto max_bf16_diff = [&](const MetalBuffer& a, const MetalBuffer& b, uint32_t n) -> float {
+                float md = 0.0f;
+                const auto* pa = static_cast<const uint16_t*>(a.host_ptr);
+                const auto* pb = static_cast<const uint16_t*>(b.host_ptr);
+                for (uint32_t i = 0; i < n; ++i) {
+                    const float fa = bf16_u16_to_f32(pa[i]), fb = bf16_u16_to_f32(pb[i]);
+                    CHECK(std::isfinite(fa) && std::isfinite(fb));
+                    md = std::max(md, std::fabs(fa - fb));
+                }
+                return md;
+            };
+            const float d_qkv  = max_bf16_diff(b_qkv,     b_qkv_ref,     M_tot * QKVdim);
+            const float d_attn = max_bf16_diff(b_ao_f,    b_ao_r,        M_tot * Qdim);
+            const float d_pcn  = max_bf16_diff(b_x1,      b_x1_ref,      M_tot * H);
+            const float d_sw   = max_bf16_diff(b_mid,     b_mid_ref,     M_tot * I);
+            const float d_head = max_bf16_diff(b_base_lg, b_base_lg_ref, M_prop * V32k);
+            float d_ss = 0.0f;
+            for (uint32_t i = 0; i < M_tot * n_ss; ++i) {
+                const float fa = static_cast<const float*>(b_ss_o.host_ptr)[i];
+                const float fb = static_cast<const float*>(b_ss_ref.host_ptr)[i];
+                CHECK(std::isfinite(fa) && std::isfinite(fb));
+                d_ss = std::max(d_ss, std::fabs(fa - fb));
+            }
+            CHECK(d_qkv  < 1e-2f);
+            CHECK(d_attn < 1e-2f);
+            CHECK(d_pcn  < 1e-2f);
+            CHECK(d_ss   < 1e-2f);
+            CHECK(d_sw   < 2e-2f);
+            CHECK(d_head < 1e-2f);
+            for (uint32_t c = 0; c < 256u; ++c) CHECK(static_cast<const uint32_t*>(b_ctr.host_ptr)[c] == 0u);
+            for (uint32_t m = 0; m < M_prop; ++m) {
+                const auto* ci = static_cast<const int32_t*>(b_cids.host_ptr) + size_t(m) * 16u;
+                const auto* cv = static_cast<const float*>(b_cbase.host_ptr) + size_t(m) * 16u;
+                CHECK(ci[0] >= 0 && uint32_t(ci[0]) < V32k && std::isfinite(cv[0]));
+                for (uint32_t j = 1u; j < 16u; ++j) CHECK(cv[j - 1u] >= cv[j] - 1e-5f);
+            }
+
+            // 2) Verify dflash_candidate_select_probs_batch at B=16, K=2/3 bit-exact vs 16 solo calls!
+            for (uint32_t m = 0; m < M_prop; ++m) {
+                for (uint32_t j = 0; j < 16u; ++j) {
+                    static_cast<int32_t*>(b_cids.host_ptr)[m * 16u + j] = (j == 0u && ((m % 5u) == 2u)) ? int32_t(kTokEos) : int32_t(100u + (m * 13u + j) % 300u);
+                    static_cast<float*>(b_cbase.host_ptr)[m * 16u + j]  = 4.2f - 0.3f * float(j) + 0.04f * float(m % 7u);
+                }
+                for (uint32_t k = 0; k < Rank; ++k)
+                    static_cast<float*>(b_hp.host_ptr)[m * Rank + k] = 0.02f * float(int((m * 11u + k * 7u) % 11u) - 5);
+            }
+            DfSelBatP sbp{};
+            sbp.K_draft = Kd; sbp.top_k = 16u; sbp.rank = Rank; sbp.batch_count = B; sbp.out_stride = 4u;
+            sbp.eos_token_id = int32_t(kTokEos); sbp.ignore_eos_mask = 0x5A5Au; sbp.min_draft_k = 1u;
+            sbp.vocab_cb = Vcb; sbp.softcap = 30.0f; sbp.step_tau = 0.0f; sbp.cum_cut = 0.0f;
+            static constexpr float kStTemps[4] = {0.0f, 0.7f, 1.0f, 1.15f};
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint64_t sd = 0x123456789ABC0000ULL + uint64_t(b) * 1301ULL + uint64_t(Kd) * 17ULL;
+                sbp.anchor_pos[b]  = 80u + b * 9u;
+                sbp.stream_temp[b] = kStTemps[b % 4u];
+                sbp.seed_lo[b]     = uint32_t(sd & 0xFFFFFFFFu);
+                sbp.seed_hi[b]     = uint32_t(sd >> 32u);
+            }
+            const BufferView sbb[10] = {
+                b_cids.view(), b_cbase.view(), b_hp.view(), b_pcb.view(), b_scb.view(),
+                b_anc_id.view(), b_oids_b.view(), b_oprb_b.view(), b_ok_b.view(), b_ocp_b.view(),
+            };
+            CHECK(stream->begin_frame().ok());
+            stream->dispatch_threadgroups(pl_sel_bat, B, 1u, 1u, 256u, 1u, 1u, sbb, 10u, &sbp, sizeof(sbp));
+            CHECK(stream->commit(&ev).ok());
+            CHECK(stream->wait_event(ev).ok());
+
+            for (uint32_t b = 0; b < B; ++b) {
+                DfSelP ssp{};
+                ssp.K_draft = Kd; ssp.top_k = 16u; ssp.rank = Rank;
+                ssp.anchor_pos = sbp.anchor_pos[b]; ssp.seed_lo = sbp.seed_lo[b]; ssp.seed_hi = sbp.seed_hi[b];
+                ssp.eos_token_id = int32_t(kTokEos); ssp.ignore_eos = (sbp.ignore_eos_mask >> b) & 1u;
+                ssp.softcap = 30.0f; ssp.temperature = sbp.stream_temp[b];
+                ssp.batch_count = 1u; ssp.out_stride = 4u; ssp.min_draft_k = 1u; ssp.vocab_cb = Vcb;
+                const BufferView ssb[10] = {
+                    b_cids.view().slice(uint64_t(b) * Kd * 16u * sizeof(int32_t), uint64_t(Kd) * 16u * sizeof(int32_t)),
+                    b_cbase.view().slice(uint64_t(b) * Kd * 16u * sizeof(float),  uint64_t(Kd) * 16u * sizeof(float)),
+                    b_hp.view().slice(uint64_t(b) * Kd * Rank * sizeof(float),    uint64_t(Kd) * Rank * sizeof(float)),
+                    b_pcb.view(), b_scb.view(),
+                    b_anc_id.view().slice(uint64_t(b) * sizeof(int32_t), sizeof(int32_t)),
+                    b_oids_s.view(), b_oprb_s.view(), b_ok_s.view(), b_ocp_s.view(),
+                };
+                CHECK(stream->begin_frame().ok());
+                stream->dispatch_threadgroups(pl_sel_solo, 1u, 1u, 1u, 256u, 1u, 1u, ssb, 10u, &ssp, sizeof(ssp));
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+
+                const uint32_t kb = static_cast<const uint32_t*>(b_ok_b.host_ptr)[b];
+                CHECK(kb == static_cast<const uint32_t*>(b_ok_s.host_ptr)[0]);
+                for (uint32_t j = 0; j < kb; ++j) {
+                    CHECK(static_cast<const int32_t*>(b_oids_b.host_ptr)[b * 4u + j] == static_cast<const int32_t*>(b_oids_s.host_ptr)[j]);
+                    CHECK(static_cast<const float*>(b_oprb_b.host_ptr)[b * 4u + j]   == static_cast<const float*>(b_oprb_s.host_ptr)[j]);
+                }
+                for (uint32_t j = 0; j < Kd * 16u; ++j) {
+                    CHECK(static_cast<const float*>(b_ocp_b.host_ptr)[(b * Kd) * 16u + j] == static_cast<const float*>(b_ocp_s.host_ptr)[j]);
+                }
+            }
+
+            // 3) Honest 5-DISTINCT-layer NVFP4 + 32K FP8 head timing (Paired ABBA: v0.6.0 Hybrid vs BM=16!)
+            //    v0.6.0 Hybrid = M5 Max empirical winners: QKV=MultiM, Attn=fq16, Pcn=BM16(m_stride), SwiGLU=BM16, Head=m48(M>32)/BM16(M<=32).
+            auto run_5l_once = [&](bool use_hybrid) -> double {
+                CHECK(stream->begin_frame().ok());
+                stream->dispatch_threadgroups(pl_build_ln, M_tot, 1u, 1u, 256u, 1u, 1u, bib, 5u, &bip, sizeof(bip));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                DfPcnP pcn_d_ref = pcn_d;
+                pcn_d_ref.pack_k = ref_mstride;
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    rp.layer = l; ap.layer = l;
+                    const BufferView l_qkv[4]  = {b_c.view(),    lbufs[l].qkv_w.view(), lbufs[l].qkv_sc.view(), b_qkv.view()};
+                    const BufferView l_pcno[8] = {b_ao_f.view(), lbufs[l].o_w.view(),   lbufs[l].o_sc.view(),   b_bk.view(), b_dyn.view(), b_x0.view(), b_x1.view(), b_ss.view()};
+                    const BufferView l_sw[4]   = {b_c.view(),    lbufs[l].gu_w.view(),  lbufs[l].gu_sc.view(),  b_mid.view()};
+                    const BufferView l_pcnd[8] = {b_mid.view(),  lbufs[l].dn_w.view(),  lbufs[l].dn_sc.view(),  b_bk.view(), b_dyn.view(), b_x1.view(), b_x0.view(), b_ss.view()};
+
+                    stream->dispatch_threadgroups(pl_ln_kp_i8, ceil_u(G, 4u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u,
+                                                  (l == 0u) ? kpb0 : kpb_nx, 8u, (l == 0u) ? &kpp0 : &kpp_ss, sizeof(kpp0));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    if (use_hybrid) {
+                        stream->dispatch_threadgroups(pl_lin_m, ceil_u(QKVdim, 32u), 1u, 1u, 128u, 1u, 1u, l_qkv, 4u, &qkvp, sizeof(qkvp));
+                    } else {
+                        stream->dispatch_threadgroups(pl_nv_lin, ceil_u(QKVdim, 32u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, l_qkv, 4u, &qkvp, sizeof(qkvp));
+                    }
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_rope_b, Nq + 2u * Nkv, T, B, Hd, 1u, 1u, rbufs, 20u, &rp, sizeof(rp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_attn_fq16, Nkv, 2u, B, 128u, 1u, 1u, afbufs, 21u, &ap, sizeof(ap));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_nv_pcn, ceil_u(H, 16u), ceil_u(M_tot, ref_mstride), 1u, 128u, 1u, 1u, l_pcno, 8u, &pcn_o_ref, sizeof(pcn_o_ref));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_ln_kp_i8, ceil_u(G, 4u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, kpb1, 8u, &kpp_ss, sizeof(kpp_ss));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_nv_sw, ceil_u(I, 32u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, l_sw, 4u, &swp, sizeof(swp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_nv_pcn, ceil_u(H, 16u), ceil_u(M_tot, ref_mstride), 1u, 128u, 1u, 1u, l_pcnd, 8u, &pcn_d_ref, sizeof(pcn_d_ref));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+                stream->dispatch_threadgroups(pl_fnorm_pk, ceil_u(H, 32u), 1u, 1u, 128u, 1u, 1u, fnb, 4u, &fnp, sizeof(fnp));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                if (use_hybrid && M_prop > 32u) {
+                    stream->dispatch_threadgroups(pl_head_m, ceil_u(V32k, 32u), 1u, 1u, 128u, 1u, 1u, fp8b, 4u, &fp8p, sizeof(fp8p));
+                } else {
+                    stream->dispatch_threadgroups(pl_fp8_16, ceil_u(V32k, 32u), ceil_u(M_prop, 16u), 1u, 128u, 1u, 1u, fp8b, 4u, &fp8p, sizeof(fp8p));
+                }
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_t16_s1, 16u, M_prop, 1u, 256u, 1u, 1u, t16_b1, 3u, &t16p, sizeof(t16p));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_t16_s2, M_prop, 1u, 1u, 256u, 1u, 1u, t16_b2, 4u, &t16p, sizeof(t16p));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_sel_bat, B, 1u, 1u, 256u, 1u, 1u, sbb, 10u, &sbp, sizeof(sbp));
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+                return stream->last_gpu_duration_us();
+            };
+            double draft_hybrid_us = 0.0, draft_bm16_us = 0.0;
+            constexpr int kAbbaCycles = 6;
+            for (int c = 0; c < kAbbaCycles; ++c) {
+                const double a0 = run_5l_once(true);
+                const double b0 = run_5l_once(false);
+                const double b1 = run_5l_once(false);
+                const double a1 = run_5l_once(true);
+                if (c > 0) {
+                    draft_hybrid_us += 0.5 * (a0 + a1);
+                    draft_bm16_us   += 0.5 * (b0 + b1);
+                }
+            }
+            draft_hybrid_us /= double(kAbbaCycles - 1);
+            draft_bm16_us   /= double(kAbbaCycles - 1);
+
+            // Per-stage micro-breakdown (5 distinct layers + 32K head) to see exact M5 Max winners!
+            auto time_stage = [&](auto&& fn) -> double {
+                double s_us = 0.0;
+                for (int it = 0; it <= 5; ++it) {
+                    CHECK(stream->begin_frame().ok());
+                    fn();
+                    CHECK(stream->commit(&ev).ok());
+                    CHECK(stream->wait_event(ev).ok());
+                    if (it > 0) s_us += stream->last_gpu_duration_us();
+                }
+                return s_us / 5.0;
+            };
+            MetalPipeline pl_nv_lin32, pl_nv_sw32;
+            CHECK(dev->get_pipeline("dflash_linear_nax_nvfp4_m32", &pl_nv_lin32).ok());
+            CHECK(dev->get_pipeline("dflash_swiglu_nax_nvfp4_m32", &pl_nv_sw32).ok());
+            const double t_qkv16 = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bv[4] = {b_c.view(), lbufs[l].qkv_w.view(), lbufs[l].qkv_sc.view(), b_qkv.view()};
+                    stream->dispatch_threadgroups(pl_nv_lin, ceil_u(QKVdim, 32u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, bv, 4u, &qkvp, sizeof(qkvp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_qkv32 = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bv[4] = {b_c.view(), lbufs[l].qkv_w.view(), lbufs[l].qkv_sc.view(), b_qkv.view()};
+                    stream->dispatch_threadgroups(pl_nv_lin32, ceil_u(QKVdim, 32u), ceil_u(M_tot, 32u), 1u, 128u, 1u, 1u, bv, 4u, &qkvp, sizeof(qkvp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_qkvm = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bv[4] = {b_c.view(), lbufs[l].qkv_w.view(), lbufs[l].qkv_sc.view(), b_qkv.view()};
+                    stream->dispatch_threadgroups(pl_lin_m, ceil_u(QKVdim, 32u), 1u, 1u, 128u, 1u, 1u, bv, 4u, &qkvp, sizeof(qkvp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_sw16 = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bv[4] = {b_c.view(), lbufs[l].gu_w.view(), lbufs[l].gu_sc.view(), b_mid.view()};
+                    stream->dispatch_threadgroups(pl_nv_sw, ceil_u(I, 32u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, bv, 4u, &swp, sizeof(swp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_sw32 = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bv[4] = {b_c.view(), lbufs[l].gu_w.view(), lbufs[l].gu_sc.view(), b_mid.view()};
+                    stream->dispatch_threadgroups(pl_nv_sw32, ceil_u(I, 16u), ceil_u(M_tot, 32u), 1u, 128u, 1u, 1u, bv, 4u, &swp, sizeof(swp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_swm = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bv[4] = {b_c.view(), lbufs[l].gu_w.view(), lbufs[l].gu_sc.view(), b_mid.view()};
+                    stream->dispatch_threadgroups(pl_sw_m, ceil_u(I, 16u), 1u, 1u, 128u, 1u, 1u, bv, 4u, &swp, sizeof(swp));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_pcn16 = time_stage([&]() {
+                DfPcnP pcn_d_ref = pcn_d;
+                pcn_d_ref.pack_k = ref_mstride;
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bvo[8] = {b_ao_f.view(), lbufs[l].o_w.view(), lbufs[l].o_sc.view(), b_bk.view(), b_dyn.view(), b_x0.view(), b_x1.view(), b_ss.view()};
+                    const BufferView bvd[8] = {b_mid.view(), lbufs[l].dn_w.view(), lbufs[l].dn_sc.view(), b_bk.view(), b_dyn.view(), b_x1.view(), b_x0.view(), b_ss.view()};
+                    stream->dispatch_threadgroups(pl_nv_pcn, ceil_u(H, 16u), ceil_u(M_tot, ref_mstride), 1u, 128u, 1u, 1u, bvo, 8u, &pcn_o_ref, sizeof(pcn_o_ref));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_nv_pcn, ceil_u(H, 16u), ceil_u(M_tot, ref_mstride), 1u, 128u, 1u, 1u, bvd, 8u, &pcn_d_ref, sizeof(pcn_d_ref));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_pcnm = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    const BufferView bvo[8] = {b_ao_f.view(), lbufs[l].o_w.view(), lbufs[l].o_sc.view(), b_bk.view(), b_dyn.view(), b_x0.view(), b_x1.view(), b_ss.view()};
+                    const BufferView bvd[8] = {b_mid.view(), lbufs[l].dn_w.view(), lbufs[l].dn_sc.view(), b_bk.view(), b_dyn.view(), b_x1.view(), b_x0.view(), b_ss.view()};
+                    stream->dispatch_threadgroups(pl_pcn_m, ceil_u(H, 16u), 1u, 1u, 128u, 1u, 1u, bvo, 8u, &pcn_o, sizeof(pcn_o));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_pcn_m, ceil_u(H, 16u), 1u, 1u, 128u, 1u, 1u, bvd, 8u, &pcn_d, sizeof(pcn_d));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_attnf = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    ap.layer = l;
+                    stream->dispatch_threadgroups(pl_attn_fq16, Nkv, 2u, B, 128u, 1u, 1u, afbufs, 21u, &ap, sizeof(ap));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_attns = time_stage([&]() {
+                for (uint32_t l = 0; l < 5u; ++l) {
+                    ap.layer = l;
+                    stream->dispatch_threadgroups(pl_attn_s1, Nkv, 2u, B, 128u, 1u, 1u, as1bufs, 19u, &ap, sizeof(ap));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                    stream->dispatch_threadgroups(pl_attn_cb, Nq, T, B, Hd, 1u, 1u, acbbufs, 3u, &ap, sizeof(ap));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_kp = time_stage([&]() {
+                for (uint32_t l = 0; l < 10u; ++l) {
+                    stream->dispatch_threadgroups(pl_ln_kp_i8, ceil_u(G, 4u), ceil_u(M_tot, 16u), 1u, 128u, 1u, 1u, kpb1, 8u, &kpp_ss, sizeof(kpp_ss));
+                    stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            });
+            const double t_hd16 = time_stage([&]() {
+                stream->dispatch_threadgroups(pl_fp8_16, ceil_u(V32k, 32u), ceil_u(M_prop, 16u), 1u, 128u, 1u, 1u, fp8b, 4u, &fp8p, sizeof(fp8p));
+            });
+            const double t_hdm = time_stage([&]() {
+                stream->dispatch_threadgroups(pl_head_m, ceil_u(V32k, 32u), 1u, 1u, 128u, 1u, 1u, fp8b, 4u, &fp8p, sizeof(fp8p));
+            });
+            const double t_tail = time_stage([&]() {
+                stream->dispatch_threadgroups(pl_fnorm_pk, ceil_u(H, 32u), 1u, 1u, 128u, 1u, 1u, fnb, 4u, &fnp, sizeof(fnp));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_t16_s1, 16u, M_prop, 1u, 256u, 1u, 1u, t16_b1, 3u, &t16p, sizeof(t16p));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_t16_s2, M_prop, 1u, 1u, 256u, 1u, 1u, t16_b2, 4u, &t16p, sizeof(t16p));
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+                stream->dispatch_threadgroups(pl_sel_bat, B, 1u, 1u, 256u, 1u, 1u, sbb, 10u, &sbp, sizeof(sbp));
+            });
+            std::printf("  [V060.1b] B=16 K=%u (M=%u, M_prop=%u) DFlash2 NVFP4+FP832K+Ingest parity OK "
+                        "(qkv=%.4f, attn=%.4f, pcn=%.4f, sw=%.4f, head=%.4f, ctr=0, sel=0-bit-diff) | "
+                        "5L+32K ABBA: Hybrid=%.1f us (%.2f ms) vs BM16=%.1f us (%.2fx)\n",
+                        Kd, M_tot, M_prop, d_qkv, d_attn, d_pcn, d_sw, d_head,
+                        draft_hybrid_us, draft_hybrid_us * 1e-3, draft_bm16_us,
+                        draft_bm16_us / std::max(draft_hybrid_us, 1e-6));
+            std::printf("    [V060.1b-STAGES M=%u] 5xQKV(16=%.0f 32=%.0f M=%.0f) 5xSw(16=%.0f 32=%.0f M=%.0f) "
+                        "10xPcn(16=%.0f M=%.0f) 5xAttn(fq16=%.0f s1cb=%.0f) 10xKP=%.0f Head32K(16=%.0f M=%.0f) Tail=%.0f us\n",
+                        M_tot, t_qkv16, t_qkv32, t_qkvm, t_sw16, t_sw32, t_swm,
+                        t_pcn16, t_pcnm, t_attnf, t_attns, t_kp, t_hd16, t_hdm, t_tail);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // [V060.2] B=16 K=2 (R=48) & B=16 K=3 (R=64) Batched Greedy & Batched Mode B
+    //          (T=1.0, uint64 row EOS masks on rows 32..63, deterministic seed repeatability, solo parity & latency)
+    // ------------------------------------------------------------------------
+    {
+        GpuSampler sampler;
+        CHECK(sampler.init(*dev).ok());
+        CHECK(sampler.max_verify_rows() == 64u);
+        CHECK(sampler.has_verify_mode_b_batch());
+
+        constexpr uint32_t kV = kVocabSizeReal; // 200058
+        constexpr uint32_t kB = 16u, kRmax = 64u;
+        MetalBuffer b_lg, b_fd, b_fp, b_fb_a, b_fb_b, b_fb_c, b_fb_sol;
+        CHECK(dev->alloc_shared(uint64_t(kRmax) * kV * sizeof(float), 128ULL, &b_lg).ok());
+        CHECK(dev->alloc_shared(uint64_t(kRmax) * sizeof(int32_t), 128ULL, &b_fd).ok());
+        CHECK(dev->alloc_shared(uint64_t(kRmax) * sizeof(float), 128ULL, &b_fp).ok());
+        CHECK(dev->alloc_shared(uint64_t(kB) * sizeof(TokenFeedbackSlot), 128ULL, &b_fb_a).ok());
+        CHECK(dev->alloc_shared(uint64_t(kB) * sizeof(TokenFeedbackSlot), 128ULL, &b_fb_b).ok());
+        CHECK(dev->alloc_shared(uint64_t(kB) * sizeof(TokenFeedbackSlot), 128ULL, &b_fb_c).ok());
+        CHECK(dev->alloc_shared(uint64_t(kB) * sizeof(TokenFeedbackSlot), 128ULL, &b_fb_sol).ok());
+
+        for (uint32_t Kd : {2u, 3u}) {
+            const uint32_t rcnt = Kd + 1u;   // 3 or 4
+            const uint32_t R    = kB * rcnt; // 48 or 64
+
+            auto* lg = static_cast<float*>(b_lg.host_ptr);
+            auto* fd = static_cast<int32_t*>(b_fd.host_ptr);
+            auto* fp = static_cast<float*>(b_fp.host_ptr);
+            std::fill(lg, lg + size_t(R) * kV, -1e4f);
+
+            // --- Part A: Batched Greedy Verify (R=48 / R=64) with uint64 row EOS masks on rows 32..63 ---
+            uint32_t row_offsets[kB]{}, row_counts[kB]{}, pos0s[kB]{};
+            uint64_t row_ig_mask = 0ULL;
+            for (uint32_t b = 0; b < kB; ++b) {
+                const uint32_t r0 = b * rcnt;
+                row_offsets[b] = r0;
+                row_counts[b]  = rcnt;
+                pos0s[b]       = 100u + b * 7u;
+                // Specifically stress rows >= 32 (b >= 11 for R=48, b >= 8 for R=64)!
+                if ((b & 3u) == 0u) {
+                    // All drafts accepted + bonus token; row r0+Kd has EOS huge & MASKED via 64-bit mask!
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t r = r0 + l;
+                        const int32_t tok = int32_t(1000u + b * 10u + l);
+                        lg[size_t(r) * kV + uint32_t(tok)] = 9.0f;
+                        if (l == Kd) {
+                            lg[size_t(r) * kV + kTokEos] = 28.0f;
+                            row_ig_mask |= (1ULL << r); // MUST mask EOS even when r >= 32!
+                        }
+                        fd[r] = (l < Kd) ? tok : -1;
+                        fp[r] = 1.0f;
+                    }
+                } else if ((b & 3u) == 1u) {
+                    // Row 0 masks EOS -> accepts draft[0]; row 1 allows EOS -> emits EOS & stops with eos_hit!
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t r = r0 + l;
+                        const int32_t tok = int32_t(2000u + b * 10u + l);
+                        lg[size_t(r) * kV + uint32_t(tok)] = 8.0f;
+                        if (l == 0u) {
+                            lg[size_t(r) * kV + kTokEos] = 28.0f;
+                            row_ig_mask |= (1ULL << r); // row 0 masks EOS (including r >= 32!)
+                        } else if (l == 1u) {
+                            lg[size_t(r) * kV + kTokEos] = 28.0f; // row 1 allows EOS!
+                        }
+                        fd[r] = (l < Kd) ? tok : -1;
+                        fp[r] = 1.0f;
+                    }
+                } else if ((b & 3u) == 2u) {
+                    // Row 0 accepted, row 1 rejected (draft mismatch) -> emits 2 tokens, no EOS
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t r = r0 + l;
+                        const int32_t tok = int32_t(3000u + b * 10u + l);
+                        lg[size_t(r) * kV + uint32_t(tok)] = 9.0f;
+                        fd[r] = (l == 0u) ? tok : ((l < Kd) ? (tok + 77) : -1);
+                        fp[r] = 1.0f;
+                    }
+                } else {
+                    // Row 0 allows EOS & EOS wins -> emits 1 token (EOS) and sets eos_hit!
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t r = r0 + l;
+                        lg[size_t(r) * kV + kTokEos] = 26.0f;
+                        lg[size_t(r) * kV + 4000u + b * 10u + l] = 4.0f;
+                        fd[r] = (l < Kd) ? int32_t(kTokEos) : -1;
+                        fp[r] = 1.0f;
+                    }
+                }
+            }
+            // Confirm we ACTUALLY set high bits (>= 32) in row_ig_mask!
+            CHECK((row_ig_mask >> 32u) != 0ULL);
+
+            CHECK(stream->begin_frame().ok());
+            sampler.encode_batched_greedy_verify(
+                *stream, b_lg.view(), R, kB, row_offsets, row_counts, pos0s, 30.0f,
+                row_ig_mask, 0u, b_fd.view(), b_fb_a.view());
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            for (uint32_t b = 0; b < kB; ++b) {
+                const uint32_t r0 = row_offsets[b];
+                uint32_t solo_rm = 0u;
+                for (uint32_t l = 0; l < rcnt; ++l) {
+                    if ((row_ig_mask >> (r0 + l)) & 1ULL) solo_rm |= (1u << l);
+                }
+                SamplerDispatch sd{};
+                sd.logits            = b_lg.view().slice(uint64_t(r0) * kV * sizeof(float), uint64_t(rcnt) * kV * sizeof(float));
+                sd.draft_ids         = b_fd.view().slice(uint64_t(r0) * sizeof(int32_t), uint64_t(rcnt) * sizeof(int32_t));
+                sd.out_feedback_slot = b_fb_sol.view().slice(uint64_t(b) * sizeof(TokenFeedbackSlot), sizeof(TokenFeedbackSlot));
+                sd.num_rows          = rcnt;
+                sd.pos0              = pos0s[b];
+                sd.temperature       = 0.0f;
+                sd.softcap           = 30.0f;
+                sd.is_verify_step    = true;
+                sampler.encode_sample_or_verify_masked(*stream, sd, solo_rm);
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            CHECK(stream->commit(&ev).ok());
+            CHECK(stream->wait_event(ev).ok());
+
+            const auto* fg_b = static_cast<const TokenFeedbackSlot*>(b_fb_a.host_ptr);
+            const auto* fg_s = static_cast<const TokenFeedbackSlot*>(b_fb_sol.host_ptr);
+            for (uint32_t b = 0; b < kB; ++b) {
+                CHECK(fg_b[b].num_emitted == fg_s[b].num_emitted);
+                CHECK(fg_b[b].flags       == fg_s[b].flags);
+                CHECK(fg_b[b].step_index  == fg_s[b].step_index);
+                for (uint32_t i = 0; i < fg_b[b].num_emitted; ++i) {
+                    CHECK(fg_b[b].token_ids[i] == fg_s[b].token_ids[i]);
+                }
+            }
+            for (uint32_t b = 0; b < kB; ++b) {
+                if ((b & 3u) == 0u) {
+                    CHECK(fg_b[b].num_emitted == rcnt);
+                    CHECK(fg_b[b].token_ids[Kd] == int32_t(1000u + b * 10u + Kd)); // EOS was masked on row >= 32!
+                    CHECK((fg_b[b].flags & 1u) == 0u);
+                } else if ((b & 3u) == 1u) {
+                    CHECK(fg_b[b].num_emitted == 2u);
+                    CHECK(fg_b[b].token_ids[0] == int32_t(2000u + b * 10u));
+                    CHECK(fg_b[b].token_ids[1] == int32_t(kTokEos));
+                    CHECK((fg_b[b].flags & 1u) == 1u);
+                } else if ((b & 3u) == 2u) {
+                    CHECK(fg_b[b].num_emitted == 2u);
+                    CHECK(fg_b[b].token_ids[0] == int32_t(3000u + b * 10u));
+                    CHECK(fg_b[b].token_ids[1] == int32_t(3000u + b * 10u + 1u));
+                    CHECK((fg_b[b].flags & 1u) == 0u);
+                } else {
+                    CHECK(fg_b[b].num_emitted == 1u);
+                    CHECK(fg_b[b].token_ids[0] == int32_t(kTokEos));
+                    CHECK((fg_b[b].flags & 1u) == 1u);
+                }
+            }
+
+            double greedy_us = 0.0;
+            for (int it = 0; it <= 5; ++it) {
+                CHECK(stream->begin_frame().ok());
+                sampler.encode_batched_greedy_verify(
+                    *stream, b_lg.view(), R, kB, row_offsets, row_counts, pos0s, 30.0f,
+                    row_ig_mask, 0u, b_fd.view(), b_fb_a.view());
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+                if (it > 0) greedy_us += stream->last_gpu_duration_us();
+            }
+            greedy_us /= 5.0;
+
+            // --- Part B: Batched Mode B Verify (R=48 / R=64, T=1.0 + mixed greedy + uint64 row EOS masks on rows 32..63) ---
+            std::fill(lg, lg + size_t(R) * kV, -1e4f);
+            BatchedModeBStreamParams bsp[kB]{};
+            uint64_t mb_row_ig_mask = 0ULL;
+            for (uint32_t b = 0; b < kB; ++b) {
+                const uint32_t r0 = b * rcnt;
+                bsp[b].row_offset   = r0;
+                bsp[b].row_count    = rcnt;
+                bsp[b].pos0         = 400u + b * 19u;
+                bsp[b].cand_row_off = UINT32_MAX;
+                bsp[b].philox_seed  = 0xCAFEBABE06000000ULL + uint64_t(Kd) * 100000ULL + uint64_t(b) * 997ULL;
+
+                if (b < 4u) {
+                    // Streams 0..3: T=1.0, stream ignore_eos=true, EOS huge -> rejects EOS draft & emits 500+b
+                    bsp[b].temperature = 1.0f;
+                    bsp[b].ignore_eos  = true;
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        lg[size_t(r0 + l) * kV + kTokEos]        = 25.0f;
+                        lg[size_t(r0 + l) * kV + 500u + b * 4u + l] = 8.0f;
+                        fd[r0 + l] = (l < Kd) ? int32_t(kTokEos) : -1;
+                        fp[r0 + l] = (l < Kd) ? 0.9f : 1.0f;
+                    }
+                } else if (b < 12u) {
+                    // Streams 4..11 (covers BOTH rows < 32 AND rows >= 32!):
+                    // T=1.0, ignore_eos=false, row_ig_mask SET on l=0..Kd-1 and CLEAR on l=Kd!
+                    // All Kd drafts MUST mask EOS and accept 600+b*4+l; final bonus row emits EOS with eos_hit!
+                    bsp[b].temperature = 1.0f;
+                    bsp[b].ignore_eos  = false;
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t r = r0 + l;
+                        const int32_t tok = int32_t(600u + b * 4u + l);
+                        lg[size_t(r) * kV + kTokEos] = 25.0f;
+                        lg[size_t(r) * kV + uint32_t(tok)] = (l < Kd) ? 9.0f : 0.5f;
+                        if (l < Kd) mb_row_ig_mask |= (1ULL << r);
+                        fd[r] = (l < Kd) ? tok : -1;
+                        fp[r] = (l < Kd) ? 0.95f : 1.0f;
+                    }
+                } else if (b < 14u) {
+                    // Streams 12..13 (rows >= 36 at R=48, >= 48 at R=64!):
+                    // T=0.0 greedy + row_ig_mask SET on ALL rows -> accepts all Kd drafts + bonus!
+                    bsp[b].temperature = 0.0f;
+                    bsp[b].ignore_eos  = false;
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t r = r0 + l;
+                        const int32_t tok = int32_t(750u + b * 4u + l);
+                        lg[size_t(r) * kV + kTokEos] = 28.0f;
+                        lg[size_t(r) * kV + uint32_t(tok)] = 9.0f;
+                        mb_row_ig_mask |= (1ULL << r);
+                        fd[r] = (l < Kd) ? tok : -1;
+                        fp[r] = 1.0f;
+                    }
+                } else {
+                    // Streams 14..15 (rows 42..47 at R=48, 56..63 at R=64!):
+                    // T=1.0 uniform over 8 tokens + top_k=6 -> tests deterministic Philox seed repeatability on high rows!
+                    bsp[b].temperature = 1.0f;
+                    bsp[b].top_k       = 6;
+                    bsp[b].ignore_eos  = false;
+                    for (uint32_t l = 0; l < rcnt; ++l) {
+                        const uint32_t r = r0 + l;
+                        lg[size_t(r) * kV + kTokEos] = 26.0f; // masked via high bits 42..63!
+                        mb_row_ig_mask |= (1ULL << r);
+                        for (uint32_t t = 0; t < 8u; ++t) {
+                            lg[size_t(r) * kV + 850u + l * 10u + t] = 3.0f;
+                        }
+                        fd[r] = (l < Kd) ? int32_t(850u + l * 10u + (b & 1u)) : -1;
+                        fp[r] = (l < Kd) ? 0.5f : 1.0f;
+                    }
+                }
+            }
+            CHECK((mb_row_ig_mask >> 32u) != 0ULL);
+
+            // Run A & Run B (bit-exact repeatability) + 16 solo Mode B references!
+            CHECK(stream->begin_frame().ok());
+            sampler.encode_batched_mode_b_verify(
+                *stream, b_lg.view(), R, kB, bsp, 30.0f, mb_row_ig_mask,
+                b_fd.view(), b_fp.view(), BufferView{}, BufferView{}, 0u, b_fb_a.view());
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            sampler.encode_batched_mode_b_verify(
+                *stream, b_lg.view(), R, kB, bsp, 30.0f, mb_row_ig_mask,
+                b_fd.view(), b_fp.view(), BufferView{}, BufferView{}, 0u, b_fb_b.view());
+            stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            for (uint32_t b = 0; b < kB; ++b) {
+                const uint32_t r0 = bsp[b].row_offset;
+                uint32_t solo_rm = 0u;
+                for (uint32_t l = 0; l < rcnt; ++l) {
+                    if ((mb_row_ig_mask >> (r0 + l)) & 1ULL) solo_rm |= (1u << l);
+                }
+                SamplerDispatch sd{};
+                sd.logits            = b_lg.view().slice(uint64_t(r0) * kV * sizeof(float), uint64_t(rcnt) * kV * sizeof(float));
+                sd.draft_ids         = b_fd.view().slice(uint64_t(r0) * sizeof(int32_t), uint64_t(rcnt) * sizeof(int32_t));
+                sd.draft_probs       = b_fp.view().slice(uint64_t(r0) * sizeof(float),   uint64_t(rcnt) * sizeof(float));
+                sd.out_feedback_slot = b_fb_sol.view().slice(uint64_t(b) * sizeof(TokenFeedbackSlot), sizeof(TokenFeedbackSlot));
+                sd.num_rows          = rcnt;
+                sd.pos0              = bsp[b].pos0;
+                sd.temperature       = bsp[b].temperature;
+                sd.top_k             = bsp[b].top_k;
+                sd.min_p             = bsp[b].min_p;
+                sd.softcap           = 30.0f;
+                sd.philox_seed       = bsp[b].philox_seed;
+                sd.ignore_eos        = bsp[b].ignore_eos;
+                sd.is_verify_step    = true;
+                // Pass 1-entry cand_ids/cand_probs (`cand_stride=1, row_offset=r0`) so solo takes
+                // exact Mode B (`pl_verify_mode_b_`: norm(max(0, p - q)), tag=3) matching batched!
+                sampler.encode_sample_or_verify_mode_b(*stream, sd, solo_rm, b_fd.view(), b_fp.view(), 1u, r0);
+                stream->stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+            CHECK(stream->commit(&ev).ok());
+            CHECK(stream->wait_event(ev).ok());
+
+            const auto* fa   = static_cast<const TokenFeedbackSlot*>(b_fb_a.host_ptr);
+            const auto* fb   = static_cast<const TokenFeedbackSlot*>(b_fb_b.host_ptr);
+            const auto* fsol = static_cast<const TokenFeedbackSlot*>(b_fb_sol.host_ptr);
+            CHECK(std::memcmp(fa, fb, kB * sizeof(TokenFeedbackSlot)) == 0);
+            for (uint32_t b = 0; b < kB; ++b) {
+                CHECK(fa[b].num_emitted == fsol[b].num_emitted);
+                CHECK(fa[b].flags       == fsol[b].flags);
+                CHECK(fa[b].step_index  == fsol[b].step_index);
+                for (uint32_t i = 0; i < fa[b].num_emitted; ++i) {
+                    CHECK(fa[b].token_ids[i] == fsol[b].token_ids[i]);
+                }
+            }
+            for (uint32_t b = 0; b < kB; ++b) {
+                if (b < 4u) {
+                    CHECK(fa[b].num_emitted == 1u);
+                    CHECK(fa[b].token_ids[0] == int32_t(500u + b * 4u));
+                    CHECK((fa[b].flags & 1u) == 0u);
+                } else if (b < 12u) {
+                    CHECK(fa[b].num_emitted == rcnt);
+                    for (uint32_t l = 0; l < Kd; ++l) CHECK(fa[b].token_ids[l] == int32_t(600u + b * 4u + l));
+                    CHECK(fa[b].token_ids[Kd] == int32_t(kTokEos));
+                    CHECK((fa[b].flags & 1u) == 1u);
+                } else if (b < 14u) {
+                    CHECK(fa[b].num_emitted == rcnt);
+                    for (uint32_t l = 0; l < rcnt; ++l) CHECK(fa[b].token_ids[l] == int32_t(750u + b * 4u + l));
+                    CHECK((fa[b].flags & 1u) == 0u);
+                } else {
+                    CHECK(fa[b].num_emitted >= 1u && fa[b].num_emitted <= rcnt);
+                    CHECK(fa[b].token_ids[0] >= 850 && fa[b].token_ids[0] < 858); // EOS masked on rows 42..63!
+                    CHECK((fa[b].flags & 1u) == 0u);
+                }
+            }
+
+            // Mutate seeds on streams 14 & 15 -> streams 0..13 MUST stay bit-exact!
+            bsp[14].philox_seed ^= 0xA5A5A5A55A5A5A5AULL;
+            bsp[15].philox_seed ^= 0x3C3C3C3CC3C3C3C3ULL;
+            CHECK(stream->begin_frame().ok());
+            sampler.encode_batched_mode_b_verify(
+                *stream, b_lg.view(), R, kB, bsp, 30.0f, mb_row_ig_mask,
+                b_fd.view(), b_fp.view(), BufferView{}, BufferView{}, 0u, b_fb_c.view());
+            CHECK(stream->commit(&ev).ok());
+            CHECK(stream->wait_event(ev).ok());
+            const auto* fc = static_cast<const TokenFeedbackSlot*>(b_fb_c.host_ptr);
+            for (uint32_t b = 0; b < 14u; ++b) {
+                CHECK(std::memcmp(&fa[b], &fc[b], sizeof(TokenFeedbackSlot)) == 0);
+            }
+
+            double modeb_topk_us = 0.0, modeb_us = 0.0;
+            for (int it = 0; it <= 5; ++it) {
+                CHECK(stream->begin_frame().ok());
+                sampler.encode_batched_mode_b_verify(
+                    *stream, b_lg.view(), R, kB, bsp, 30.0f, mb_row_ig_mask,
+                    b_fd.view(), b_fp.view(), BufferView{}, BufferView{}, 0u, b_fb_c.view());
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+                if (it > 0) modeb_topk_us += stream->last_gpu_duration_us();
+            }
+            modeb_topk_us /= 5.0;
+            // Also time standard unfiltered T=1.0 Mode B (apples-to-apples with [V050.2b] R=32)!
+            bsp[14].top_k = 0;
+            bsp[15].top_k = 0;
+            for (int it = 0; it <= 5; ++it) {
+                CHECK(stream->begin_frame().ok());
+                sampler.encode_batched_mode_b_verify(
+                    *stream, b_lg.view(), R, kB, bsp, 30.0f, mb_row_ig_mask,
+                    b_fd.view(), b_fp.view(), BufferView{}, BufferView{}, 0u, b_fb_c.view());
+                CHECK(stream->commit(&ev).ok());
+                CHECK(stream->wait_event(ev).ok());
+                if (it > 0) modeb_us += stream->last_gpu_duration_us();
+            }
+            modeb_us /= 5.0;
+            std::printf("  [V060.2] B=16 K=%u R=%u batched Greedy + Mode B (T=1.0, uint64 EOS mask hi=0x%llx, solo=0-bit-diff, seed-repeat OK) | "
+                        "greedy=%.1f us | mode_b=%.1f us | mode_b_topk=%.1f us\n",
+                        Kd, R, static_cast<unsigned long long>(mb_row_ig_mask >> 32u), greedy_us, modeb_us, modeb_topk_us);
+        }
+    }
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -9545,12 +11215,14 @@ int main(int argc, char** argv) {
             if (test_phase9_dflash2_kernels(metallib) != 0) return 1;
             if (test_p10_tree_mode_b_unbiased_and_build(metallib) != 0) return 1;
             if (test_v050_r32_and_batched_mode_b(metallib) != 0) return 1;
+            if (test_v060_r64_pipeline(metallib) != 0) return 1;
             std::cout << "[PASS] Metal 4 GPU selftests (" << metallib
                       << ": softcap-30, Philox4x32-10 Gumbel parity, prompt_logprobs top-20, "
                       << "DSpark L1 unbounded vs L0/2 window, Top-64 Markov fold/pick, "
                       << "NAX/Fast NVFP4 GEMV, 24x KV-Share Attn, Full-Vocab Q8 Markov+Batch, "
                       << "DFlash2 NAX/Conv/RoPE-SWA2048/Top16/CandidateSelect, Sampler R=13, "
-                      << "v0.5.0 R=32 dspark_ops + B=16 K=1 DFlash2 + Batched Mode B MC chi2 & 32K Head A/B)\n";
+                      << "v0.5.0 R=32 dspark_ops + B=16 K=1 DFlash2 + Batched Mode B MC chi2 & 32K Head A/B, "
+                      << "v0.6.0 R=48/64 dspark_ops + B=16 K=2/3 DFlash2 NVFP4 Multi-M + Batched Greedy/Mode B uint64 EOS)\n";
         }
     }
 

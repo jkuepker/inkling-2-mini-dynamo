@@ -50,6 +50,15 @@ struct DFlashIngestDispatch {
     uint32_t   num_commit = 1;
 };
 
+struct DFlashBatchedIngestDispatch {
+    BufferView tap_bufs[4];       // Shared [R_tot, 2304] BF16 tap buffers from batched verify
+    uint32_t   num_streams = 0;   // <= 16
+    uint32_t   slot_idxs[16]{};   // kv_slots_ index per stream
+    uint32_t   pos0[16]{};        // starting KV position per stream
+    uint32_t   num_commit[16]{};  // committed rows per stream (sum <= 64)
+    uint32_t   tap_row_off[16]{}; // starting row offset inside tap_bufs[0..3] per stream
+};
+
 struct DFlashDraftDispatch {
     BufferView      anchor_embed;     // [1, 2304] BF16
     BufferView      mask_embed;       // [2304] BF16
@@ -74,7 +83,7 @@ struct DFlashBatchedDraftDispatch {
     BufferView      out_draft_probs;  // [B, max_k] F32
     BufferView      out_draft_k;      // [B] U32
     uint32_t        B           = 0;  // 1..16
-    uint32_t        max_k       = 0;  // B * (max_k + 1) <= 32
+    uint32_t        max_k       = 0;  // B * (max_k + 1) <= 64
     uint32_t        slot_idxs[16]{};
     uint32_t        anchor_pos[16]{};
     int32_t         anchor_tok[16]{};
@@ -131,8 +140,8 @@ struct DFlashTreePlan {
 class DFlash2Drafter {
 public:
     static constexpr uint32_t kMaxLayers     = 8;
-    static constexpr uint32_t kMaxBlockRows  = 32; // anchor + draft tokens across solo K<=15 or B<=16 (M_tot<=32)
-    static constexpr uint32_t kKvRingCap     = 2080; // >= sliding_window(2048) + kMaxBlockRows(16)
+    static constexpr uint32_t kMaxBlockRows  = 64; // anchor + draft tokens across solo K<=15 or B<=16 (M_tot<=64)
+    static constexpr uint32_t kKvRingCap     = 2112; // >= sliding_window(2048) + kMaxBlockRows(64)
     static constexpr uint32_t kTop16Chunks   = 64;
     static constexpr uint32_t kMaxSplits     = 16;
 
@@ -193,10 +202,14 @@ public:
     // Encode DFlash2 tap ingest (`tap_bufs -> fc -> hidden_norm -> 5x k_proj/v_proj -> RoPE -> ring KV`).
     void encode_ingest(MetalCommandStream& s, const DFlashIngestDispatch& p);
 
+    // Encode batched multi-stream DFlash2 tap ingest (`sum(num_commit) <= 64`, 1 weight pass instead of B!).
+    void encode_ingest_batch(MetalCommandStream& s, const DFlashBatchedIngestDispatch& p);
+    bool has_batch_ingest() const noexcept { return has_batch_ingest_; }
+
     // Encode full DFlash2 block-diffusion draft pass + unembed + CandidateSelector in ONE CB!
     void encode_draft(MetalCommandStream& s, const DFlashDraftDispatch& p);
 
-    // Encode B=1..16 concurrent DFlash2 block-diffusion passes sharing one weight pass (`B*(K+1) <= 32`)!
+    // Encode B=1..16 concurrent DFlash2 block-diffusion passes sharing one weight pass (`B*(K+1) <= 64`)!
     void encode_draft_batched(MetalCommandStream& s, const DFlashBatchedDraftDispatch& p);
 
     // Encode solo DFlash2 block-diffusion pass + adaptive multi-branch tree selection in ONE CB!
@@ -356,14 +369,27 @@ private:
     MetalPipeline pl_lin_int8_m64_;
     MetalPipeline pl_lin_bf16_;
     MetalPipeline pl_lin_nvfp4_;
+    MetalPipeline pl_lin_nvfp4_m32_;
+    MetalPipeline pl_lin_nvfp4_m48_;
+    MetalPipeline pl_lin_nvfp4_m64_;
     MetalPipeline pl_swiglu_int4_g64_;
     MetalPipeline pl_swiglu_int4_slim_;
     MetalPipeline pl_swiglu_int4_;
     MetalPipeline pl_swiglu_int8_;
     MetalPipeline pl_swiglu_bf16_;
     MetalPipeline pl_swiglu_nvfp4_;
+    MetalPipeline pl_swiglu_nvfp4_m32_;
+    MetalPipeline pl_swiglu_nvfp4_m48_;
+    MetalPipeline pl_swiglu_nvfp4_m64_;
     MetalPipeline pl_pcn_ss_nvfp4_;
+    MetalPipeline pl_pcn_ss_nvfp4_m32_;
+    MetalPipeline pl_pcn_ss_nvfp4_m48_;
+    MetalPipeline pl_pcn_ss_nvfp4_m64_;
+    MetalPipeline pl_concat_taps_gather_;
+    MetalPipeline pl_write_kv_all5_batch_;
     bool          has_nvfp4_body_   = false;
+    bool          has_nvfp4_multi_m_= false;
+    bool          has_batch_ingest_ = false;
     bool          has_int4_nax_     = false;
     bool          has_int4_g64_nax_ = false;
     bool          has_kp_int8_      = false;
@@ -444,6 +470,9 @@ private:
 
     // Target head unembed pipelines reused for DFlash2 (FP8 NAX & NVFP4 SIMT/NAX)
     MetalPipeline pl_unembed_fp8_nax_;
+    MetalPipeline pl_unembed_fp8_nax_m32_;
+    MetalPipeline pl_unembed_fp8_nax_m48_;
+    MetalPipeline pl_unembed_fp8_nax_m64_;
     MetalPipeline pl_unembed_fp8_simt_;
     MetalPipeline pl_unembed_nvfp4_nax_;
     MetalPipeline pl_unembed_nvfp4_simt_m4_;

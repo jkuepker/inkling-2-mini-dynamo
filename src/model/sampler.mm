@@ -113,7 +113,12 @@ struct SamplerVerifyBatchParams {
     uint32_t ignore_eos_mask;
     int32_t  eos_token_id;
     uint32_t pad0;
+    uint32_t row_ignore_eos_mask_lo;
+    uint32_t row_ignore_eos_mask_hi;
+    uint32_t pad1;
+    uint32_t pad2;
 };
+static_assert(sizeof(SamplerVerifyBatchParams) == 224u, "SamplerVerifyBatchParams ABI mismatch");
 
 struct SamplerBatchModeBParams {
     uint32_t num_rows;
@@ -123,9 +128,9 @@ struct SamplerBatchModeBParams {
     float    softcap;
     uint32_t cand_stride;
     int32_t  eos_token_id;
-    uint32_t row_ignore_eos_mask;
+    uint32_t row_ignore_eos_mask_lo;
     uint32_t stream_ignore_eos_mask;
-    uint32_t pad0;
+    uint32_t row_ignore_eos_mask_hi;
     uint32_t pad1;
     uint32_t pad2;
 
@@ -141,10 +146,10 @@ struct SamplerBatchModeBParams {
     uint32_t seed_lo[16];
     uint32_t seed_hi[16];
 
-    uint32_t row_stream[32];
-    uint32_t row_local_pos[32];
+    uint32_t row_stream[64];
+    uint32_t row_local_pos[64];
 };
-static_assert(sizeof(SamplerBatchModeBParams) == 1008u, "SamplerBatchModeBParams ABI mismatch");
+static_assert(sizeof(SamplerBatchModeBParams) == 1264u, "SamplerBatchModeBParams ABI mismatch");
 
 struct PromptLogprobsParams {
     uint32_t num_tokens;
@@ -525,11 +530,11 @@ void GpuSampler::encode_batched_greedy(MetalCommandStream& s,
                                        const BufferView& logits,
                                        uint32_t batch_size,
                                        float softcap,
-                                       uint32_t ignore_eos_mask,
+                                       uint64_t ignore_eos_mask,
                                        BufferView* out_sampled_ids) {
     if (!initialized_ || batch_size == 0u) return;
 
-    const uint32_t R = std::min(batch_size, max_verify_rows_);
+    const uint32_t R = std::min<uint32_t>({batch_size, max_verify_rows_, 64u});
     SamplerPickParams kp{};
     kp.num_rows        = R;
     kp.vocab_size      = kVocabSizeReal;
@@ -543,9 +548,9 @@ void GpuSampler::encode_batched_greedy(MetalCommandStream& s,
     kp.suppress_row    = 0u;
     kp.suppress_id     = -1;
     kp.softcap         = softcap;
-    kp.ignore_eos_mask = ignore_eos_mask;
+    kp.ignore_eos_mask = static_cast<uint32_t>(ignore_eos_mask & 0xFFFFFFFFULL);
     kp.eos_token_id    = kTokEos;
-    kp.pad0            = 0u;
+    kp.pad0            = static_cast<uint32_t>(ignore_eos_mask >> 32);
     kp.pad1            = 0u;
 
     const BufferView bufs1[3] = {
@@ -578,27 +583,38 @@ void GpuSampler::encode_batched_greedy_verify(MetalCommandStream& s,
                                               const uint32_t* row_counts,
                                               const uint32_t* pos0s,
                                               float softcap,
-                                              uint32_t row_ignore_eos_mask,
+                                              uint64_t row_ignore_eos_mask,
                                               uint32_t stream_ignore_eos_mask,
                                               const BufferView& flat_draft_ids,
                                               const BufferView& out_feedback_slots) {
     if (!initialized_ || !has_verify_batch_ || total_rows == 0u || num_streams == 0u) return;
 
-    BufferView sampled_view{};
-    encode_batched_greedy(s, logits, total_rows, softcap, row_ignore_eos_mask, &sampled_view);
-    s.stage_barrier(StageBarrier::DispatchToDispatch);
-
-    SamplerVerifyBatchParams vbp{};
     const uint32_t B = std::min<uint32_t>(num_streams, 16u);
+    uint64_t eff_row_ig_mask = row_ignore_eos_mask;
+    SamplerVerifyBatchParams vbp{};
     for (uint32_t b = 0u; b < B; ++b) {
         vbp.row_offset[b] = row_offsets[b];
         vbp.row_count[b]  = row_counts[b];
         vbp.pos0[b]       = pos0s[b];
+        if (((stream_ignore_eos_mask >> b) & 1u) != 0u) {
+            for (uint32_t l = 0u; l < row_counts[b]; ++l) {
+                const uint32_t gr = row_offsets[b] + l;
+                if (gr < 64u) eff_row_ig_mask |= (1ULL << gr);
+            }
+        }
     }
-    vbp.num_streams     = B;
-    vbp.ignore_eos_mask = stream_ignore_eos_mask;
-    vbp.eos_token_id    = kTokEos;
-    vbp.pad0            = 0u;
+    vbp.num_streams            = B;
+    vbp.ignore_eos_mask        = stream_ignore_eos_mask;
+    vbp.eos_token_id           = kTokEos;
+    vbp.pad0                   = 0u;
+    vbp.row_ignore_eos_mask_lo = static_cast<uint32_t>(eff_row_ig_mask & 0xFFFFFFFFULL);
+    vbp.row_ignore_eos_mask_hi = static_cast<uint32_t>(eff_row_ig_mask >> 32);
+    vbp.pad1                   = 0u;
+    vbp.pad2                   = 0u;
+
+    BufferView sampled_view{};
+    encode_batched_greedy(s, logits, total_rows, softcap, eff_row_ig_mask, &sampled_view);
+    s.stage_barrier(StageBarrier::DispatchToDispatch);
 
     const BufferView bufs[3] = {
         sampled_view,
@@ -614,7 +630,7 @@ void GpuSampler::encode_batched_mode_b_verify(MetalCommandStream& s,
                                               uint32_t num_streams,
                                               const BatchedModeBStreamParams* streams,
                                               float softcap,
-                                              uint32_t row_ignore_eos_mask,
+                                              uint64_t row_ignore_eos_mask,
                                               const BufferView& flat_draft_ids,
                                               const BufferView& flat_draft_probs,
                                               const BufferView& cand_ids,
@@ -626,23 +642,22 @@ void GpuSampler::encode_batched_mode_b_verify(MetalCommandStream& s,
         return;
     }
 
-    const uint32_t R = std::min<uint32_t>({total_rows, max_verify_rows_, 32u});
+    const uint32_t R = std::min<uint32_t>({total_rows, max_verify_rows_, 64u});
     const uint32_t B = std::min<uint32_t>(num_streams, 16u);
 
     SamplerBatchModeBParams bp{};
-    bp.num_rows            = R;
-    bp.num_streams         = B;
-    bp.vocab_size          = kVocabSizeReal;
-    bp.num_chunks          = kNumReduceChunks;
-    bp.softcap             = (softcap > 0.0f) ? softcap : kFinalLogitSoftcap;
-    bp.cand_stride         = (cand_stride > 0u && cand_ids.valid() && cand_probs.valid()) ? cand_stride : 0u;
-    bp.eos_token_id        = kTokEos;
-    bp.row_ignore_eos_mask = row_ignore_eos_mask;
+    bp.num_rows               = R;
+    bp.num_streams            = B;
+    bp.vocab_size             = kVocabSizeReal;
+    bp.num_chunks             = kNumReduceChunks;
+    bp.softcap                = (softcap > 0.0f) ? softcap : kFinalLogitSoftcap;
+    bp.cand_stride            = (cand_stride > 0u && cand_ids.valid() && cand_probs.valid()) ? cand_stride : 0u;
+    bp.eos_token_id           = kTokEos;
 
     bool any_sampled = false;
     bool any_filter  = false;
     uint32_t stream_ig_mask  = 0u;
-    uint32_t eff_row_ig_mask = row_ignore_eos_mask;
+    uint64_t eff_row_ig_mask = row_ignore_eos_mask;
     for (uint32_t b = 0u; b < B; ++b) {
         const auto& st = streams[b];
         const bool is_samp = (st.temperature > 0.0f);
@@ -666,15 +681,16 @@ void GpuSampler::encode_batched_mode_b_verify(MetalCommandStream& s,
         }
         for (uint32_t l = 0u; l < st.row_count; ++l) {
             const uint32_t gr = st.row_offset + l;
-            if (gr < 32u) {
+            if (gr < 64u) {
                 bp.row_stream[gr]    = b;
                 bp.row_local_pos[gr] = st.pos0 + l;
-                if (st.ignore_eos) eff_row_ig_mask |= (1u << gr);
+                if (st.ignore_eos) eff_row_ig_mask |= (1ULL << gr);
             }
         }
     }
     bp.stream_ignore_eos_mask = stream_ig_mask;
-    bp.row_ignore_eos_mask    = eff_row_ig_mask;
+    bp.row_ignore_eos_mask_lo = static_cast<uint32_t>(eff_row_ig_mask & 0xFFFFFFFFULL);
+    bp.row_ignore_eos_mask_hi = static_cast<uint32_t>(eff_row_ig_mask >> 32);
 
     // 1. Mandatory softcap-30 + per-row EOS mask -> scratch_work_logits_
     {
@@ -685,7 +701,8 @@ void GpuSampler::encode_batched_mode_b_verify(MetalCommandStream& s,
         pp.has_grammar_mask = 0u;
         pp.ignore_eos       = 0u;
         pp.eos_token_id     = kTokEos;
-        pp.pad0             = eff_row_ig_mask;
+        pp.pad0             = bp.row_ignore_eos_mask_lo;
+        pp.pad1             = bp.row_ignore_eos_mask_hi;
         const BufferView pbufs[3] = {logits, scratch_sampled_ids_.view(), scratch_work_logits_.view()};
         s.dispatch_threadgroups(pl_prep_logits_, ceil_div(kVocabSizeReal, 256u), R, 1,
                                 256, 1, 1, pbufs, 3, &pp, sizeof(pp));
