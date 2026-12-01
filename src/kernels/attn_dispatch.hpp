@@ -375,6 +375,14 @@ public:
     bool v090_r4_loop_opt_enabled() const noexcept { return v090_r4_loop_opt_; }
     void set_v090_attn_opt_enabled(bool en) noexcept { v090_attn_opt_ = en; }
     bool v090_attn_opt_enabled() const noexcept { return v090_attn_opt_; }
+    void set_v010_wht_nax_opt_enabled(bool en) noexcept { v010_wht_nax_opt_ = en; }
+    bool v010_wht_nax_opt_enabled() const noexcept { return v010_wht_nax_opt_; }
+    void set_v010_bf16_nax_opt_enabled(bool en) noexcept { v010_bf16_nax_opt_ = en; }
+    bool v010_bf16_nax_opt_enabled() const noexcept { return v010_bf16_nax_opt_; }
+    void set_v010_bf16_batch_opt_enabled(bool en) noexcept { v010_bf16_batch_opt_ = en; }
+    bool v010_bf16_batch_opt_enabled() const noexcept { return v010_bf16_batch_opt_; }
+    void set_v010_prefill_opt_enabled(bool en) noexcept { v010_prefill_opt_ = en; }
+    bool v010_prefill_opt_enabled() const noexcept { return v010_prefill_opt_; }
 
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
@@ -590,6 +598,10 @@ private:
     MetalPipeline pso_decode_mr8_;
     MetalPipeline pso_decode_mr8_tree_;
     MetalPipeline pso_decode_mr_nax_;
+    MetalPipeline pso_decode_mr1_bf16_nax_;
+    MetalPipeline pso_decode_mr4_bf16_nax_;
+    MetalPipeline pso_decode_mr16_bf16_nax_;
+    MetalPipeline pso_decode_mr16_bf16_nax_tree_;
     MetalPipeline pso_decode_mr4_quant_;
     MetalPipeline pso_decode_mr4_quant_tree_;
     MetalPipeline pso_decode_mr8_quant_;
@@ -599,15 +611,22 @@ private:
     MetalPipeline pso_decode_mr3_g3_batch_;
     MetalPipeline pso_decode_mr4_g3_batch_;
     MetalPipeline pso_decode_mr6_g3_batch_;
+    MetalPipeline pso_decode_mr2_g3_batch_simt_;
     MetalPipeline pso_decode_m1_wht_g3_batch_;
     MetalPipeline pso_decode_mr2_wht_g3_batch_;
     MetalPipeline pso_decode_mr3_wht_g3_batch_;
     MetalPipeline pso_decode_mr4_wht_g3_batch_;
     MetalPipeline pso_decode_mr6_wht_g3_batch_;
+    MetalPipeline pso_decode_mr2_wht_g3_batch_simt_;
+    MetalPipeline pso_decode_mr3_wht_g3_batch_simt_;
+    MetalPipeline pso_decode_mr4_wht_g3_batch_simt_;
+    MetalPipeline pso_decode_mr6_wht_g3_batch_simt_;
     MetalPipeline pso_decode_mr2_wht_g3_batch_v090_;
     MetalPipeline pso_decode_mr3_wht_g3_batch_v090_;
     MetalPipeline pso_decode_mr4_wht_g3_batch_v090_;
     MetalPipeline pso_decode_mr6_wht_g3_batch_v090_;
+    MetalPipeline pso_decode_mr_wht_nax_;
+    MetalPipeline pso_decode_mr_wht_nax_tree_;
     MetalPipeline pso_tree_commit_compact_;
 
     bool     tree_active_       = false;
@@ -659,6 +678,9 @@ private:
     MetalPipeline pso_vp_inproj_unified_dq_bf_128x128_;
     MetalPipeline pso_prefill_prologue_swa_bf16_quant_;
     MetalPipeline pso_prefill_v_hist_stage_;
+    // v0.10.0 Goldmine 3A prefill W_o 128x128 (lossless FP8 raw + BF16 NAX)
+    MetalPipeline pso_wo_dequant_fp8_raw_to_bf16_;
+    MetalPipeline pso_wo_dq_bf_128x128_;
 
     bool v060_opt_ = true;
     bool v070_prefill_opt_ = true;
@@ -679,6 +701,10 @@ private:
     int      v090_down_mode_        = -1;    // -1=auto (v4_s2 for S=1, v4 for S>1), 0=v3, 1=v4, 2=v4_s2
     bool     v090_r4_loop_opt_      = true;
     bool     v090_attn_opt_         = true;
+    bool     v010_wht_nax_opt_      = true;
+    bool     v010_bf16_nax_opt_     = true;
+    bool     v010_bf16_batch_opt_   = true;
+    bool     v010_prefill_opt_      = true;
 };
 
 } // namespace dynamo
