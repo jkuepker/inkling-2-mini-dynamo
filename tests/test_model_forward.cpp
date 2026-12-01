@@ -1070,7 +1070,20 @@ int test_suffix_automaton() {
     CHECK(total_k == 10000u * 16u);
     CHECK(us_per_call < 5.0);
 
-    std::cout << "[PASS] test_suffix_automaton (propose latency = " << us_per_call << " us < 5.0 us)\n";
+    // [V011.2a] Verify Suffix R=8 cliff clamp: draft_k in {8,9,10} -> 7 (R=8 exact macro), >=11 preserved, rollback via env!
+    ::unsetenv("DYNAMO_NO_V011_SUFFIX_R8_CLAMP");
+    for (uint32_t k_in = 0u; k_in <= 7u; ++k_in) CHECK(InklingEngine::clamp_suffix_draft_k(k_in) == k_in);
+    CHECK(InklingEngine::clamp_suffix_draft_k(8u)  == 7u);
+    CHECK(InklingEngine::clamp_suffix_draft_k(9u)  == 7u);
+    CHECK(InklingEngine::clamp_suffix_draft_k(10u) == 7u);
+    for (uint32_t k_in = 11u; k_in <= 16u; ++k_in) CHECK(InklingEngine::clamp_suffix_draft_k(k_in) == k_in);
+    ::setenv("DYNAMO_NO_V011_SUFFIX_R8_CLAMP", "1", 1);
+    CHECK(InklingEngine::clamp_suffix_draft_k(8u)  == 8u);
+    CHECK(InklingEngine::clamp_suffix_draft_k(9u)  == 9u);
+    CHECK(InklingEngine::clamp_suffix_draft_k(10u) == 10u);
+    ::unsetenv("DYNAMO_NO_V011_SUFFIX_R8_CLAMP");
+
+    std::cout << "[PASS] test_suffix_automaton (propose latency = " << us_per_call << " us < 5.0 us + V011 R=8 clamp)\n";
     return 0;
 }
 
@@ -18437,7 +18450,553 @@ int test_v010_dflash_kernels(const std::string& metallib_path) {
     }
     return 0;
 }
+int test_v011_packed_prefill(const std::string& metallib_path) {
+    std::printf("\n=== [V011.1] Packed Prefill Implicit-Msg + Stream-Aware Parity & Direct v010 vs v011 ABBA ===\n");
+    const std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    if (!std::filesystem::exists(model_path)) {
+        std::printf("  [SKIP] [V011.1] real weights not found at %s\n", model_path.c_str());
+        return 0;
+    }
+    EngineConfig ecfg{};
+    ecfg.model_path       = model_path;
+    ecfg.metallib_path    = metallib_path;
+    ecfg.max_num_seqs     = 16u;
+    ecfg.max_model_len    = 4096u;
+    ecfg.prefill_chunk    = 4096u;
+    ecfg.kv_dtype         = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.spec.mode        = SpecMode::Off;
+
+    std::unique_ptr<MetalDevice> gdev;
+    std::unique_ptr<MetalCommandStream> gstream;
+    std::unique_ptr<MemoryArena> arena;
+    std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<KVCacheManager> kv_mgr;
+    CHECK(MetalDevice::create(&gdev).ok());
+    CHECK(gdev->load_metallib(metallib_path).ok());
+    CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+    CHECK(MemoryArena::create(*gdev, 3584ULL * 1024ULL * 1024ULL, &arena).ok());
+    WeightLoadOptions wopts{};
+    wopts.wire_weights_on_start = false;
+    CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+    const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
+    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    auto kernels = std::make_unique<CompositeKernelRegistry>();
+    CHECK(kernels->init(*gdev).ok());
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    CHECK(graph->init().ok());
+
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+    greedy.ignore_eos  = true;
+    auto make_prompt = [](uint32_t seed, uint32_t len) {
+        static const int32_t kVocabMotif[32] = {
+            200000, 791, 279, 1023, 315, 364, 520, 422,
+            11, 13, 323, 311, 304, 374, 389, 449,
+            505, 578, 627, 701, 814, 922, 1051, 1205,
+            1432, 1689, 1984, 2150, 2400, 2718, 3141, 3600,
+        };
+        std::vector<int32_t> p(len);
+        std::mt19937 r(seed);
+        for (uint32_t i = 0; i < len; ++i) p[i] = kVocabMotif[(i + seed + (r() % 3u)) % 32u];
+        return p;
+    };
+
+    auto make_diverse = [](uint32_t seed, uint32_t len) {
+        std::vector<int32_t> p(len);
+        std::mt19937 r(seed);
+        p[0] = 200000;
+        for (uint32_t i = 1u; i < len; ++i) p[i] = 100 + static_cast<int32_t>(r() % 30000u);
+        return p;
+    };
+
+    // Verify 4x1174 (T=4696) fits cleanly in the new 4864 cap & matches v0.9.0 reference / v0.10.0 exact!
+    {
+        const std::vector<std::vector<int32_t>> p4 = {
+            make_diverse(601, 1174), make_diverse(602, 1174),
+            make_diverse(603, 1174), make_diverse(604, 1174),
+        };
+        std::vector<std::vector<int32_t>> out_v09(4), out_v10(4), out_v11(4);
+        for (int arm = 0; arm < 3; ++arm) {
+            if (arm == 0) {
+                ::setenv("DYNAMO_NO_V010_PACKED_OPT", "1", 1);
+                ::setenv("DYNAMO_NO_V011_PACKED_OPT", "1", 1);
+            } else if (arm == 1) {
+                ::unsetenv("DYNAMO_NO_V010_PACKED_OPT");
+                ::setenv("DYNAMO_NO_V011_PACKED_OPT", "1", 1);
+            } else {
+                ::unsetenv("DYNAMO_NO_V010_PACKED_OPT");
+                ::unsetenv("DYNAMO_NO_V011_PACKED_OPT");
+            }
+            std::vector<SequenceKVState*> slots(4u, nullptr);
+            for (uint32_t b = 0; b < 4u; ++b) CHECK(kv_mgr->acquire_slot(b, &slots[b]).ok());
+            const int32_t* ptrs[4] = {p4[0].data(), p4[1].data(), p4[2].data(), p4[3].data()};
+            const uint32_t tot[4] = {1174u, 1174u, 1174u, 1174u};
+            const uint32_t pos[4] = {0u, 0u, 0u, 0u};
+            const uint32_t cln[4] = {1174u, 1174u, 1174u, 1174u};
+            const SamplingParams* sps[4] = {&greedy, &greedy, &greedy, &greedy};
+            const uint32_t gen[4] = {0u, 0u, 0u, 0u};
+            const bool exp_b[4] = {false, false, false, false};
+            int32_t ftoks[4] = {}; bool feos[4] = {};
+            CHECK(graph->run_packed_prefill_step(slots.data(), ptrs, tot, pos, cln, sps, gen, exp_b, 4u,
+                                                 ftoks, feos, nullptr).ok());
+            auto& dst = (arm == 0) ? out_v09 : ((arm == 1) ? out_v10 : out_v11);
+            for (uint32_t b = 0; b < 4u; ++b) {
+                dst[b].push_back(ftoks[b]);
+                int32_t cur_tok = ftoks[b];
+                for (uint32_t d = 0; d < 4u; ++d) {
+                    int32_t nt = -1; bool eos = false;
+                    CHECK(graph->run_decode_step(*slots[b], cur_tok, 1174u + d, greedy, BufferView{},
+                                                 d + 1u, &nt, &eos, nullptr, false).ok());
+                    dst[b].push_back(nt);
+                    cur_tok = nt;
+                }
+                kv_mgr->release_slot(b);
+            }
+        }
+        ::unsetenv("DYNAMO_NO_V010_PACKED_OPT");
+        ::unsetenv("DYNAMO_NO_V011_PACKED_OPT");
+        uint32_t diffs_09_10 = 0u, diffs_09_11 = 0u;
+        for (uint32_t b = 0; b < 4u; ++b) {
+            for (size_t i = 0; i < out_v09[b].size(); ++i) {
+                if (out_v09[b][i] != out_v10[b][i]) {
+                    ++diffs_09_10;
+                    std::fprintf(stderr, "DIFF(09 vs 10) [V011.1 4x1174] stream=%u tok[%zu]: v090=%d v010=%d v011=%d\n",
+                                 b, i, out_v09[b][i], out_v10[b][i], out_v11[b][i]);
+                }
+                if (out_v09[b][i] != out_v11[b][i]) {
+                    ++diffs_09_11;
+                    std::fprintf(stderr, "DIFF(09 vs 11) [V011.1 4x1174] stream=%u tok[%zu]: v090=%d v010=%d v011=%d\n",
+                                 b, i, out_v09[b][i], out_v10[b][i], out_v11[b][i]);
+                }
+            }
+        }
+        CHECK(diffs_09_10 == 0u);
+        CHECK(diffs_09_11 == 0u);
+        std::printf("  [PASS] [V011.1 cold-4x1174 T=4696] v090 == v010 == v011 exact match (first_tok + 4 decode toks)!\n");
+    }
+
+    // Direct paired ABBA: v0.10.0 vs v0.11.0 on 4x1024 (5 cycles, drop cycle 0)!
+    {
+        const std::vector<std::vector<int32_t>> p4k = {
+            make_prompt(401, 1024), make_prompt(402, 1024),
+            make_prompt(403, 1024), make_prompt(404, 1024),
+        };
+        std::vector<SequenceKVState*> slots(4u, nullptr);
+        for (uint32_t b = 0; b < 4u; ++b) CHECK(kv_mgr->acquire_slot(b, &slots[b]).ok());
+        const int32_t* ptrs[4] = {p4k[0].data(), p4k[1].data(), p4k[2].data(), p4k[3].data()};
+        const uint32_t tot[4] = {1024u, 1024u, 1024u, 1024u};
+        const uint32_t pos[4] = {0u, 0u, 0u, 0u};
+        const uint32_t cln[4] = {1024u, 1024u, 1024u, 1024u};
+        const SamplingParams* sps[4] = {&greedy, &greedy, &greedy, &greedy};
+        const uint32_t gen[4] = {0u, 0u, 0u, 0u};
+        const bool exp_b[4] = {false, false, false, false};
+        int32_t ftoks[4] = {}; bool feos[4] = {};
+
+        auto time_arm = [&](bool v011) -> double {
+            if (v011) ::unsetenv("DYNAMO_NO_V011_PACKED_OPT");
+            else      ::setenv("DYNAMO_NO_V011_PACKED_OPT", "1", 1);
+            for (uint32_t b = 0; b < 4u; ++b) kv_mgr->truncate(*slots[b], 0u);
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(graph->run_packed_prefill_step(slots.data(), ptrs, tot, pos, cln, sps, gen, exp_b, 4u,
+                                                 ftoks, feos, nullptr).ok());
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        double sum_a = 0.0, sum_b = 0.0;
+        constexpr int kCycles = 5;
+        for (int c = 0; c < kCycles; ++c) {
+            const double a1 = time_arm(true);
+            const double b1 = time_arm(false);
+            const double b2 = time_arm(false);
+            const double a2 = time_arm(true);
+            if (c > 0) {
+                sum_a += 0.5 * (a1 + a2);
+                sum_b += 0.5 * (b1 + b2);
+            }
+        }
+        ::unsetenv("DYNAMO_NO_V011_PACKED_OPT");
+        for (uint32_t b = 0; b < 4u; ++b) kv_mgr->release_slot(b);
+        const double ma = sum_a / double(kCycles - 1);
+        const double mb = sum_b / double(kCycles - 1);
+        std::printf("  [V011.1 ABBA 4x1024 turbo-v5] v010=%.2fms -> v011=%.2fms (delta=%.2fms, %.3fx, 4-wave c=16 est=%.2fms saved!)\n",
+                    mb, ma, ma - mb, mb / std::max(ma, 1e-6), 4.0 * (mb - ma));
+    }
+    return 0;
+}
+
+int test_v011_fast_batch(const std::string& metallib_path) {
+    const std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    if (!std::filesystem::exists(model_path)) {
+        std::printf("[SKIP] test_v011_fast_batch (weights not found at %s)\n", model_path.c_str());
+        return 0;
+    }
+    std::printf("\n=== [V011.2] Fast-Batch Mega-Fusion & Direct FP8 NAX Parity + Direct v010 vs v011 ABBA ===\n");
+
+    EngineConfig ecfg{};
+    ecfg.max_num_seqs     = 16u;
+    ecfg.max_model_len    = 2048u;
+    ecfg.prefill_chunk    = 1024u;
+    ecfg.kv_dtype         = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.spec.mode        = SpecMode::Off;
+
+    std::unique_ptr<MetalDevice> gdev;
+    std::unique_ptr<MetalCommandStream> gstream;
+    std::unique_ptr<MemoryArena> arena;
+    std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<KVCacheManager> kv_mgr;
+    CHECK(MetalDevice::create(&gdev).ok());
+    CHECK(gdev->load_metallib(metallib_path).ok());
+    CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+    CHECK(MemoryArena::create(*gdev, 3584ULL * 1024ULL * 1024ULL, &arena).ok());
+    WeightLoadOptions wopts{};
+    wopts.wire_weights_on_start = false;
+    CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+    const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
+    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    auto kernels = std::make_unique<CompositeKernelRegistry>();
+    CHECK(kernels->init(*gdev).ok());
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    CHECK(graph->init().ok());
+
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+    greedy.ignore_eos  = true;
+
+    std::vector<SequenceKVState*> slots(16u, nullptr);
+    for (uint32_t b = 0u; b < 16u; ++b) {
+        CHECK(kv_mgr->acquire_slot(b, &slots[b]).ok());
+        std::vector<int32_t> pr(64u);
+        for (uint32_t i = 0u; i < 64u; ++i) pr[i] = 100 + int32_t((b * 37u + i * 13u) % 4000u);
+        int32_t ft = 0; bool eos = false;
+        CHECK(graph->run_prefill_step(*slots[b], pr.data(), 64u, 0u, 64u, greedy, BufferView{}, 0u, false,
+                                      &ft, &eos, nullptr).ok());
+    }
+
+    struct BatchCase { uint32_t B; uint32_t per_s; const char* tag; };
+    const BatchCase cases[5] = {
+        { 4u, 1u, "B=4  R=4 "},
+        { 4u, 3u, "B=4  R=12"},
+        {16u, 1u, "B=16 R=16"},
+        {16u, 2u, "B=16 R=32"},
+        {16u, 3u, "B=16 R=48"},
+    };
+    for (const auto& c : cases) {
+        const uint32_t B = c.B, k = c.per_s, R = B * k;
+        std::vector<uint32_t> pos(B, 64u), rcnt(B, k), gen(B, 0u);
+        std::vector<int32_t> toks(R);
+        for (uint32_t i = 0u; i < R; ++i) toks[i] = 200 + int32_t(i * 19u);
+        std::vector<const SamplingParams*> sps(B, &greedy);
+
+        auto run_one = [&](bool v011, std::vector<int32_t>* out_toks) -> double {
+            if (v011) ::unsetenv("DYNAMO_NO_V011_BATCH_OPT");
+            else      ::setenv("DYNAMO_NO_V011_BATCH_OPT", "1", 1);
+            for (uint32_t b = 0u; b < B; ++b) kv_mgr->truncate(*slots[b], 64u);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (k == 1u) {
+                std::vector<int32_t> nt(B, 0);
+                std::vector<uint8_t> neos(B, 0u);
+                CHECK(graph->run_batched_decode_step(slots.data(), toks.data(), pos.data(), sps.data(), gen.data(),
+                                                     B, nt.data(), reinterpret_cast<bool*>(neos.data()),
+                                                     nullptr, nullptr, 0u).ok());
+                if (out_toks) *out_toks = nt;
+            } else {
+                const uint32_t dk = k - 1u;
+                std::vector<uint32_t> dks(B, dk);
+                std::vector<int32_t> anchors(B);
+                std::vector<int32_t> d_ids(B * dk);
+                for (uint32_t b = 0u; b < B; ++b) {
+                    anchors[b] = toks[b * k];
+                    for (uint32_t l = 0u; l < dk; ++l) d_ids[b * dk + l] = toks[b * k + l + 1u];
+                }
+                std::vector<SpecStepOutcome> outs(B);
+                CHECK(graph->run_batched_spec_verify_step(slots.data(), anchors.data(), pos.data(),
+                                                          d_ids.data(), dks.data(), sps.data(), gen.data(), B,
+                                                          outs.data(), nullptr, false, 0u).ok());
+                if (out_toks) {
+                    out_toks->clear();
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        out_toks->push_back(outs[b].emitted_tokens.empty() ? -1 : outs[b].emitted_tokens[0]);
+                    }
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+
+        std::vector<int32_t> t_v10, t_v11;
+        run_one(false, &t_v10);
+        run_one(true,  &t_v11);
+        uint32_t diffs = 0u;
+        for (size_t i = 0; i < t_v10.size(); ++i) {
+            if (t_v10[i] != t_v11[i]) {
+                ++diffs;
+                std::fprintf(stderr, "DIFF [V011.2 %s] b=%zu: v010=%d vs v011=%d\n", c.tag, i, t_v10[i], t_v11[i]);
+            }
+        }
+        CHECK(diffs == 0u);
+
+        double sa = 0.0, sb = 0.0;
+        constexpr int kCycles = 7;
+        for (int cyc = 0; cyc < kCycles; ++cyc) {
+            const double a1 = run_one(true,  nullptr);
+            const double b1 = run_one(false, nullptr);
+            const double b2 = run_one(false, nullptr);
+            const double a2 = run_one(true,  nullptr);
+            if (cyc > 0) {
+                sa += 0.5 * (a1 + a2);
+                sb += 0.5 * (b1 + b2);
+            }
+        }
+        const double ma = sa / double(kCycles - 1);
+        const double mb = sb / double(kCycles - 1);
+        std::printf("  [V011.2 ABBA %s turbo-v5] v010=%.2fms -> v011=%.2fms (delta=%.2fms, %.3fx, exact=0diff)\n",
+                    c.tag, mb, ma, ma - mb, mb / std::max(ma, 1e-6));
+    }
+    ::unsetenv("DYNAMO_NO_V011_BATCH_OPT");
+    for (uint32_t b = 0u; b < 16u; ++b) kv_mgr->release_slot(b);
+    return 0;
+}
+
 } // namespace
+
+int test_v011_dflash(const std::string& metallib_path) {
+    std::printf("\n=== [V011.3] DFlash2 B=1/B=4/B=16 Parity & Direct v010 vs v011 ABBA ===\n");
+    const std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    const std::string df_dir     = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/dflash2-nvfp4-qat";
+    if (!std::filesystem::exists(model_path) || !std::filesystem::exists(df_dir + "/model.safetensors")) {
+        std::printf("  [SKIP] [V011.3] real weights not found\n");
+        return 0;
+    }
+    ::setenv("DYNAMO_DFLASH_DIR", df_dir.c_str(), 1);
+    EngineConfig ecfg{};
+    ecfg.model_path    = model_path;
+    ecfg.metallib_path = metallib_path;
+    ecfg.max_num_seqs  = 16u;
+    ecfg.max_model_len = 4096u;
+    ecfg.prefill_chunk = 2048u;
+    ecfg.kv_dtype      = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.spec.mode     = SpecMode::DSpark; // loads DFlash2-only when DYNAMO_DFLASH_DIR is set
+
+    std::unique_ptr<MetalDevice> gdev;
+    std::unique_ptr<MetalCommandStream> gstream;
+    std::unique_ptr<MemoryArena> arena;
+    std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<KVCacheManager> kv_mgr;
+    CHECK(MetalDevice::create(&gdev).ok());
+    CHECK(gdev->load_metallib(metallib_path).ok());
+    CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+    CHECK(MemoryArena::create(*gdev, 3584ULL * 1024ULL * 1024ULL, &arena).ok());
+    WeightLoadOptions wopts{};
+    wopts.wire_weights_on_start = false;
+    CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+    const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
+    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    auto kernels = std::make_unique<CompositeKernelRegistry>();
+    CHECK(kernels->init(*gdev).ok());
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    CHECK(graph->init().ok());
+    CHECK(graph->has_dflash());
+
+    // Acquire 16 slots and populate realistic DFlash2 KV context via short prefill (64 tokens each)
+    std::vector<SequenceKVState*> slots(16u, nullptr);
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+    greedy.ignore_eos  = true;
+    std::array<int32_t, 16> anchor_toks{};
+    std::array<uint32_t, 16> anchor_pos{};
+    for (uint32_t b = 0u; b < 16u; ++b) {
+        CHECK(kv_mgr->acquire_slot(b, &slots[b]).ok());
+        std::vector<int32_t> pr(64u);
+        for (uint32_t i = 0u; i < 64u; ++i) pr[i] = 200 + int32_t(((b * 37u + i * 13u) % 2000u));
+        int32_t ft = -1; bool eos = false;
+        CHECK(graph->run_prefill_step(*slots[b], pr.data(), 64u, 0u, 64u, greedy, BufferView{}, 0u, true, &ft, &eos, nullptr).ok());
+        anchor_toks[b] = ft;
+        anchor_pos[b]  = 64u;
+    }
+
+    struct DfCase { uint32_t B; uint32_t K; };
+    const DfCase cases[3] = {{1u, 7u}, {4u, 5u}, {16u, 3u}};
+    for (const auto& cs : cases) {
+        const uint32_t B = cs.B, K = cs.K;
+        std::vector<int32_t> ids_v10(B * K, -1), ids_v11(B * K, -1);
+        std::vector<float>   prb_v10(B * K, 0.0f), prb_v11(B * K, 0.0f);
+        std::vector<uint32_t> ks_v10(B, 0u), ks_v11(B, 0u);
+
+        auto run_arm = [&](bool v11, std::vector<int32_t>& ids, std::vector<float>& prb, std::vector<uint32_t>& ks) -> double {
+            if (v11) ::unsetenv("DYNAMO_NO_V011_DFLASH_OPT");
+            else     ::setenv("DYNAMO_NO_V011_DFLASH_OPT", "1", 1);
+            CHECK(graph->run_batched_dflash_draft(
+                slots.data(), anchor_toks.data(), anchor_pos.data(),
+                K, B, 0.0f, 42ULL, 0xFFFFu, K,
+                ids.data(), prb.data(), ks.data()).ok());
+            return gstream->last_gpu_duration_us();
+        };
+
+        // Parity check (greedy T=0)
+        (void)run_arm(false, ids_v10, prb_v10, ks_v10);
+        (void)run_arm(true,  ids_v11, prb_v11, ks_v11);
+        uint32_t diffs = 0u;
+        for (uint32_t b = 0u; b < B; ++b) {
+            if (ks_v10[b] != ks_v11[b]) {
+                ++diffs;
+                std::fprintf(stderr, "DIFF [V011.3 B=%u K=%u] stream=%u draft_k: v010=%u v011=%u\n",
+                             B, K, b, ks_v10[b], ks_v11[b]);
+            }
+            const uint32_t kc = std::min(ks_v10[b], ks_v11[b]);
+            for (uint32_t k = 0u; k < kc; ++k) {
+                if (ids_v10[b * K + k] != ids_v11[b * K + k]) {
+                    ++diffs;
+                    std::fprintf(stderr, "DIFF [V011.3 B=%u K=%u] stream=%u k=%u: v010=%d v011=%d\n",
+                                 B, K, b, k, ids_v10[b * K + k], ids_v11[b * K + k]);
+                }
+            }
+        }
+        CHECK(diffs == 0u);
+
+        // Paired ABBA (12 cycles, drop cycle 0)
+        constexpr int kCycles = 12;
+        double sum_a = 0.0, sum_b = 0.0;
+        for (int c = 0; c < kCycles; ++c) {
+            const double a1 = run_arm(false, ids_v10, prb_v10, ks_v10);
+            const double b1 = run_arm(true,  ids_v11, prb_v11, ks_v11);
+            const double b2 = run_arm(true,  ids_v11, prb_v11, ks_v11);
+            const double a2 = run_arm(false, ids_v10, prb_v10, ks_v10);
+            if (c > 0) { sum_a += 0.5 * (a1 + a2); sum_b += 0.5 * (b1 + b2); }
+        }
+        ::unsetenv("DYNAMO_NO_V011_DFLASH_OPT");
+        const double ma = sum_a / double(kCycles - 1);
+        const double mb = sum_b / double(kCycles - 1);
+        std::printf("  [V011.3 ABBA B=%2u M=%2u K=%u] v010=%.0fus -> v011=%.0fus (delta=%+.0fus, %.3fx, exact=0diff)\n",
+                    B, B * (K + 1u), K, ma, mb, mb - ma, ma / std::max(mb, 1.0));
+    }
+    for (uint32_t b = 0u; b < 16u; ++b) kv_mgr->release_slot(b);
+    return 0;
+}
+
+int test_v011_c1_opt(const std::string& metallib_path) {
+    std::printf("\n=== [V011.4] c=1 R=1/4/8 & T=1024 Single-Stream Ctrl BF16 Cache Parity & ABBA ===\n");
+    const std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    if (!std::filesystem::exists(model_path)) {
+        std::printf("  [SKIP] [V011.4] real weights not found\n");
+        return 0;
+    }
+    EngineConfig ecfg{};
+    ecfg.model_path    = model_path;
+    ecfg.metallib_path = metallib_path;
+    ecfg.max_num_seqs  = 4u;
+    ecfg.max_model_len = 2048u;
+    ecfg.prefill_chunk = 2048u;
+    ecfg.kv_dtype      = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.spec.mode     = SpecMode::Off;
+
+    std::unique_ptr<MetalDevice> gdev;
+    std::unique_ptr<MetalCommandStream> gstream;
+    std::unique_ptr<MemoryArena> arena;
+    std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<KVCacheManager> kv_mgr;
+    CHECK(MetalDevice::create(&gdev).ok());
+    CHECK(gdev->load_metallib(metallib_path).ok());
+    CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+    CHECK(MemoryArena::create(*gdev, 3584ULL * 1024ULL * 1024ULL, &arena).ok());
+    WeightLoadOptions wopts{};
+    wopts.wire_weights_on_start = false;
+    CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+    const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
+    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    auto kernels = std::make_unique<CompositeKernelRegistry>();
+    CHECK(kernels->init(*gdev).ok());
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    CHECK(graph->init().ok());
+
+    SequenceKVState* slot = nullptr;
+    CHECK(kv_mgr->acquire_slot(0u, &slot).ok());
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+    greedy.ignore_eos  = true;
+
+    std::vector<int32_t> pr1k(1024u);
+    for (uint32_t i = 0u; i < 1024u; ++i) pr1k[i] = 100 + int32_t((i * 131u + 7u) % 4000u);
+
+    // 1. Single-stream prefill T=1024 parity + paired ABBA
+    {
+        auto run_pf = [&](bool v11, int32_t* out_ft) -> double {
+            if (v11) ::unsetenv("DYNAMO_NO_V011_C1_OPT");
+            else     ::setenv("DYNAMO_NO_V011_C1_OPT", "1", 1);
+            kv_mgr->truncate(*slot, 0u);
+            int32_t ft = -1; bool eos = false;
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(graph->run_prefill_step(*slot, pr1k.data(), 1024u, 0u, 1024u, greedy,
+                                          BufferView{}, 0u, false, &ft, &eos, nullptr).ok());
+            const auto t1 = std::chrono::steady_clock::now();
+            if (out_ft) *out_ft = ft;
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        int32_t ft10 = -1, ft11 = -1;
+        run_pf(false, &ft10);
+        run_pf(true,  &ft11);
+        CHECK(ft10 == ft11);
+        double sa = 0.0, sb = 0.0;
+        constexpr int kC = 6;
+        for (int c = 0; c < kC; ++c) {
+            const double a1 = run_pf(false, nullptr);
+            const double b1 = run_pf(true,  nullptr);
+            const double b2 = run_pf(true,  nullptr);
+            const double a2 = run_pf(false, nullptr);
+            if (c > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
+        }
+        const double ma = sa / double(kC - 1), mb = sb / double(kC - 1);
+        std::printf("  [V011.4 ABBA c=1 prefill T=1024] v010=%.2fms -> v011=%.2fms (delta=%+.2fms, %.3fx, exact=0diff)\n",
+                    ma, mb, mb - ma, ma / std::max(mb, 1e-6));
+    }
+
+    // Populate 64-tok context for R=1, R=4, R=8 tests
+    int32_t anchor = 0; bool eos = false;
+    kv_mgr->truncate(*slot, 0u);
+    CHECK(graph->run_prefill_step(*slot, pr1k.data(), 64u, 0u, 64u, greedy, BufferView{}, 0u, false, &anchor, &eos, nullptr).ok());
+
+    // 2. c=1 R=1 decode, R=4 verify (K=3), R=8 verify (K=7) parity + paired ABBA
+    const uint32_t ks[3] = {0u, 3u, 7u};
+    const int32_t drafts[7] = {791, 279, 1023, 315, 364, 520, 422};
+    for (uint32_t k : ks) {
+        auto run_dec = [&](bool v11, std::vector<int32_t>* out_t) -> double {
+            if (v11) ::unsetenv("DYNAMO_NO_V011_C1_OPT");
+            else     ::setenv("DYNAMO_NO_V011_C1_OPT", "1", 1);
+            kv_mgr->truncate(*slot, 64u);
+            const auto t0 = std::chrono::steady_clock::now();
+            if (k == 0u) {
+                int32_t nt = -1; bool e = false;
+                CHECK(graph->run_decode_step(*slot, anchor, 64u, greedy, BufferView{}, 1u, &nt, &e, nullptr, false).ok());
+                if (out_t) *out_t = {nt};
+            } else {
+                SpecStepOutcome so{};
+                CHECK(graph->run_spec_verify_step(*slot, anchor, 64u, drafts, nullptr, k, greedy,
+                                                  BufferView{}, 1u, &so, nullptr, false, false).ok());
+                if (out_t) *out_t = so.emitted_tokens;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        std::vector<int32_t> t10, t11;
+        run_dec(false, &t10);
+        run_dec(true,  &t11);
+        CHECK(t10 == t11);
+        double sa = 0.0, sb = 0.0;
+        constexpr int kC = 9;
+        for (int c = 0; c < kC; ++c) {
+            const double a1 = run_dec(false, nullptr);
+            const double b1 = run_dec(true,  nullptr);
+            const double b2 = run_dec(true,  nullptr);
+            const double a2 = run_dec(false, nullptr);
+            if (c > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
+        }
+        const double ma = sa / double(kC - 1), mb = sb / double(kC - 1);
+        std::printf("  [V011.4 ABBA c=1 R=%u] v010=%.2fms -> v011=%.2fms (delta=%+.2fms, %.3fx, exact=0diff)\n",
+                    k + 1u, ma, mb, mb - ma, ma / std::max(mb, 1e-6));
+    }
+    ::unsetenv("DYNAMO_NO_V011_C1_OPT");
+    kv_mgr->release_slot(0u);
+    return 0;
+}
 
 int main(int argc, char** argv) {
     const std::string tmp_dir = (std::filesystem::temp_directory_path() / "dynamo_test_model_forward").string();
@@ -18461,6 +19020,10 @@ int main(int argc, char** argv) {
     bool only_v010 = false;
     bool only_v010_g3 = false;
     bool only_v010_g4 = false;
+    bool only_v011_pk = false;
+    bool only_v011_batch = false;
+    bool only_v011_df = false;
+    bool only_v011_c1 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--only-v070") only_v070 = true;
         if (std::string(argv[i]) == "--only-v0702") only_v0702 = true;
@@ -18470,11 +19033,17 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-v010") only_v010 = true;
         if (std::string(argv[i]) == "--only-v010-g3") only_v010_g3 = true;
         if (std::string(argv[i]) == "--only-v010-g4") only_v010_g4 = true;
+        if (std::string(argv[i]) == "--only-v011-pk") only_v011_pk = true;
+        if (std::string(argv[i]) == "--only-v011-batch") only_v011_batch = true;
+        if (std::string(argv[i]) == "--only-v011-df") only_v011_df = true;
+        if (std::string(argv[i]) == "--only-v011-c1") only_v011_c1 = true;
     }
+    const bool any_only = only_v070 || only_v0702 || only_v0703 || only_v080 || only_v090 ||
+                          only_v010 || only_v010_g3 || only_v010_g4 || only_v011_pk || only_v011_batch || only_v011_df || only_v011_c1;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--gpu") {
             const std::string metallib = argv[i + 1];
-            if (!only_v070 && !only_v0702 && !only_v0703 && !only_v080 && !only_v090 && !only_v010 && !only_v010_g3 && !only_v010_g4) {
+            if (!any_only) {
                 Status st = sampler_ref::run_gpu_kernel_selftests(metallib);
                 if (!st.ok()) {
                     std::cerr << "FAIL [GPU selftest]: " << st.message << "\n";
@@ -18489,29 +19058,41 @@ int main(int argc, char** argv) {
                 if (test_v050_r32_and_batched_mode_b(metallib) != 0) return 1;
                 if (test_v060_r64_pipeline(metallib) != 0) return 1;
             }
-            if (!only_v0702 && !only_v0703 && !only_v080 && !only_v090 && !only_v010 && !only_v010_g3 && !only_v010_g4) {
+            if (!any_only || only_v070) {
                 if (test_v070_batch_nax_and_convmix(metallib) != 0) return 1;
             }
-            if (!only_v0703 && !only_v080 && !only_v090 && !only_v010 && !only_v010_g3 && !only_v010_g4) {
+            if (!any_only || only_v070 || only_v0702) {
                 if (test_v070_r8_exact_loop_and_route(metallib) != 0) return 1;
             }
-            if (!only_v0702 && !only_v080 && !only_v090 && !only_v010 && !only_v010_g3 && !only_v010_g4) {
+            if (!any_only || only_v070 || only_v0703) {
                 if (test_v070_dflash_opt(metallib) != 0) return 1;
             }
-            if (!only_v070 && !only_v0702 && !only_v0703 && !only_v090 && !only_v010 && !only_v010_g3 && !only_v010_g4) {
+            if (!any_only || only_v080) {
                 if (test_v080_batch_and_dflash(metallib) != 0) return 1;
             }
-            if (!only_v070 && !only_v0702 && !only_v0703 && !only_v080 && !only_v010 && !only_v010_g3 && !only_v010_g4) {
+            if (!any_only || only_v090) {
                 if (test_v090_batch_and_dflash(metallib) != 0) return 1;
             }
-            if (!only_v070 && !only_v0702 && !only_v0703 && !only_v080 && !only_v090 && !only_v010_g3 && !only_v010_g4) {
+            if (!any_only || only_v010) {
                 if (test_v010_lane3(metallib) != 0) return 1;
             }
-            if (!only_v070 && !only_v0702 && !only_v0703 && !only_v080 && !only_v090 && !only_v010_g4) {
+            if (!any_only || only_v010 || only_v010_g3) {
                 if (test_v010_goldmine3_kernels(metallib) != 0) return 1;
             }
-            if (!only_v070 && !only_v0702 && !only_v0703 && !only_v080 && !only_v090 && !only_v010_g3) {
+            if (!any_only || only_v010 || only_v010_g4) {
                 if (test_v010_dflash_kernels(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v011_pk) {
+                if (test_v011_packed_prefill(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v011_batch) {
+                if (test_v011_fast_batch(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v011_df) {
+                if (test_v011_dflash(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v011_c1) {
+                if (test_v011_c1_opt(metallib) != 0) return 1;
             }
             std::cout << "[PASS] Metal 4 GPU selftests (" << metallib
                       << ": softcap-30, Philox4x32-10 Gumbel parity, prompt_logprobs top-20, "
