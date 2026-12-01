@@ -69,8 +69,43 @@ public:
         Legacy  = 1,
         M32Bn32 = 2,
     };
+    enum class R64MoeMode : int {
+        Auto       = 0,
+        Union64R4  = 1,
+        Union64R8  = 2,
+        Union64W4  = 3,
+        Union64W8  = 4,
+        NaxM32     = 5,
+        NaxFastM32 = 6,
+        NaxM64     = 7,
+        NaxF16M64  = 8,
+        MxF16M32   = 9,
+        MxF16M64   = 10,
+        NaxDgM64   = 11,
+    };
+    enum class R64DenseMode : int {
+        Auto    = 0,
+        Bm64    = 1,
+        Bm32x2  = 2,
+        HalfFp8 = 3,
+    };
+    enum class PrefillMoeMode : int {
+        Auto      = 0,
+        Bf16M96   = 1,
+        Bf16M128  = 2,
+        F16M64    = 3,
+        F16M96    = 4,
+        F16M128   = 5,
+        MxF16M96  = 6,
+        MxF16M128 = 7,
+    };
     void set_r32_moe_mode(R32MoeMode mode) { r32_moe_mode_ = mode; }
     void set_r32_dense_mode(R32DenseMode mode) { r32_dense_mode_ = mode; }
+    void set_r64_moe_mode(R64MoeMode mode) { r64_moe_mode_ = mode; }
+    void set_r64_dense_mode(R64DenseMode mode) { r64_dense_mode_ = mode; }
+    void set_prefill_moe_mode(PrefillMoeMode mode) { prefill_moe_mode_ = mode; }
+    void set_allow_dense_half_fp8(bool allow) { allow_dense_half_fp8_ = allow; }
+    bool allow_dense_half_fp8() const { return allow_dense_half_fp8_; }
 
 private:
     bool alloc_nax_scratch(MetalCommandStream& s,
@@ -86,14 +121,15 @@ private:
 
     // Persistent internal scratch buffers allocated once at `init()` (zero runtime allocs!):
     MetalBuffer screen_logits_buf_; // 12.5 MiB F32 scratch for HeadScreen Stage 1 (R <= 16) & fallback
-    MetalBuffer moe_aux_buf_;       // 4 MiB internal union/grouping/HeadScreen ring workspace
-    MetalBuffer nax_x_buf_;         // 32 MiB bumping ring for range-guarded `half` / pre-gated BF16 NAX inputs
+    MetalBuffer moe_aux_buf_;       // 5 MiB internal union (R<=16/32/64)/grouping/HeadScreen ring workspace
+    MetalBuffer nax_x_buf_;         // 64 MiB bumping ring for range-guarded `half` / pre-gated BF16 NAX inputs
     MetalBuffer nax_scale_buf_;     // 1 MiB bumping ring for lossless `2^k` per-row scales (up to T=32768)
     MetalBuffer dummy_buf_;         // 256 B resident zero buffer for optional bindings
 
     // MoE pipelines (`nvfp4_moe.metal` & `mxfp8_moe.metal`)
     MetalPipeline p_moe_build_union_;
     MetalPipeline p_moe_build_union32_;
+    MetalPipeline p_moe_build_union64_;
     MetalPipeline p_moe_split_union_w4_;
     MetalPipeline p_moe_group_pairs_;
     MetalPipeline p_moe_gather_x_sorted_;
@@ -111,6 +147,8 @@ private:
     MetalPipeline p_nv_w2_union_;
     MetalPipeline p_nv_w13_union32_r4_, p_nv_w13_union32_r8_;
     MetalPipeline p_nv_w2_union32_r4_,  p_nv_w2_union32_r8_;
+    MetalPipeline p_nv_w13_union64_r4_, p_nv_w13_union64_r8_;
+    MetalPipeline p_nv_w2_union64_r4_,  p_nv_w2_union64_r8_;
     MetalPipeline p_nv_w2_tail_mr_;
     MetalPipeline p_nv_nax_gu_16_, p_nv_nax_gu_, p_nv_nax_gu_64_;
     MetalPipeline p_nv_nax_dn_16_, p_nv_nax_dn_, p_nv_nax_dn_64_;
@@ -125,6 +163,8 @@ private:
     MetalPipeline p_mx_w2_union_;
     MetalPipeline p_mx_w13_union32_r4_, p_mx_w13_union32_r8_;
     MetalPipeline p_mx_w2_union32_r4_,  p_mx_w2_union32_r8_;
+    MetalPipeline p_mx_w13_union64_r4_, p_mx_w13_union64_r8_;
+    MetalPipeline p_mx_w2_union64_r4_,  p_mx_w2_union64_r8_;
     MetalPipeline p_mx_w2_tail_mr_;
     MetalPipeline p_mx_nax_gu_16_, p_mx_nax_gu_, p_mx_nax_gu_64_;
     MetalPipeline p_mx_nax_dn_16_, p_mx_nax_dn_, p_mx_nax_dn_64_;
@@ -143,6 +183,10 @@ private:
     MetalPipeline p_exl3_w13_union32_k3_r4_, p_exl3_w13_union32_k3_r8_;
     MetalPipeline p_exl3_w2_union32_k2_r4_,  p_exl3_w2_union32_k2_r8_;
     MetalPipeline p_exl3_w2_union32_k3_r4_,  p_exl3_w2_union32_k3_r8_;
+    MetalPipeline p_exl3_w13_union64_k2_r4_, p_exl3_w13_union64_k2_r8_;
+    MetalPipeline p_exl3_w13_union64_k3_r4_, p_exl3_w13_union64_k3_r8_;
+    MetalPipeline p_exl3_w2_union64_k2_r4_,  p_exl3_w2_union64_k2_r8_;
+    MetalPipeline p_exl3_w2_union64_k3_r4_,  p_exl3_w2_union64_k3_r8_;
     MetalPipeline p_exl3_nax_gu_k2_,         p_exl3_nax_gu_k3_;
     MetalPipeline p_exl3_nax_dn_k2_,       p_exl3_nax_dn_k3_;
     MetalPipeline p_exl3_nax_gu_k2_m64_,   p_exl3_nax_gu_k3_m64_;
@@ -200,12 +244,12 @@ private:
     MetalPipeline p_nax_half_fp8_sc_f32_64_,  p_nax_half_fp8_sc_f32_32_;
     MetalPipeline p_nax_inproj_uni_half_fp8_;
     MetalPipeline p_nax_inproj_main_half_fp8_;
-    MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_fast32_, p_nax_nv_moe_gu_64_, p_nax_nv_moe_gu_96_;
-    MetalPipeline p_nax_nv_moe_gu_f16_64_;
-    MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_fast32_, p_nax_nv_moe_dn_64_, p_nax_nv_moe_dn_96_;
-    MetalPipeline p_nax_nv_moe_dn_f16_64_;
-    MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_, p_nax_mx_moe_gu_f16_96_;
-    MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_, p_nax_mx_moe_dn_f16_96_;
+    MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_fast32_, p_nax_nv_moe_gu_64_, p_nax_nv_moe_gu_dg64_, p_nax_nv_moe_gu_96_, p_nax_nv_moe_gu_128_;
+    MetalPipeline p_nax_nv_moe_gu_f16_64_, p_nax_nv_moe_gu_f16_96_, p_nax_nv_moe_gu_f16_128_;
+    MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_fast32_, p_nax_nv_moe_dn_64_, p_nax_nv_moe_dn_dg64_, p_nax_nv_moe_dn_96_, p_nax_nv_moe_dn_128_;
+    MetalPipeline p_nax_nv_moe_dn_f16_64_, p_nax_nv_moe_dn_f16_96_, p_nax_nv_moe_dn_f16_128_;
+    MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_, p_nax_mx_moe_gu_f16_96_, p_nax_mx_moe_gu_f16_128_;
+    MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_, p_nax_mx_moe_dn_f16_96_, p_nax_mx_moe_dn_f16_128_;
 
     // Exact FP8 HeadScreen pipelines (`lm_head_screen.metal` & `dense_proj.metal`)
     MetalPipeline p_screen_fp8_gemv_;
@@ -227,7 +271,7 @@ private:
     MetalPipeline p_hs_gather_argmax_nvfp4_;
     bool is_turbo_model_       = false;
     bool is_exl3_model_        = false;
-    bool allow_dense_half_fp8_ = false;
+    bool allow_dense_half_fp8_ = true;
     bool allow_fp8_pass0_half_ = false;
     bool allow_turbo_half_fp8_ = true;
     bool allow_mx_half_fp8_    = true;
@@ -238,8 +282,11 @@ private:
     uint32_t tree_R_            = 0;
     uint32_t tree_parent_pk_[4] = {};
 
-    R32MoeMode   r32_moe_mode_   = R32MoeMode::Auto;
-    R32DenseMode r32_dense_mode_ = R32DenseMode::Auto;
+    R32MoeMode     r32_moe_mode_     = R32MoeMode::Auto;
+    R32DenseMode   r32_dense_mode_   = R32DenseMode::Auto;
+    R64MoeMode     r64_moe_mode_     = R64MoeMode::Auto;
+    R64DenseMode   r64_dense_mode_   = R64DenseMode::Auto;
+    PrefillMoeMode prefill_moe_mode_ = PrefillMoeMode::Auto;
 };
 
 } // namespace dynamo

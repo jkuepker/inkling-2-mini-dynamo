@@ -609,6 +609,14 @@ kernel void exl3_moe_w2_r1_k3(device const half*      mid_rot    [[buffer(0)]],
 //    w13: SGs 0..7 = gate, SGs 8..15 = up (half registers, contiguous streaming!)
 //    w2:  SGs 0..7 = kt[0..36), SGs 8..15 = kt[36..72) + Fused Last-TG Combine & TAIL=1!
 // ============================================================================
+struct UnionEntry64 {
+    uint  expert_id;
+    uint  pad;
+    uint  row_mask_lo;
+    uint  row_mask_hi;
+    uchar slot_for_row[64];
+}; // exact 80 bytes (matches `ink_moe_build_union64`)
+
 template <uint K_BITS, uint MAX_W, typename ENTRY_T = UnionEntry, uint MAX_R = 16u>
 inline void exl3_moe_w13_union_impl(device const half*      x_rot,
                                     device const float*     expert_wts,
@@ -630,9 +638,17 @@ inline void exl3_moe_w13_union_impl(device const half*      x_rot,
     const uint H  = p.hidden_size;
     const uint I  = p.inter_size;
     const uint R  = p.num_rows;
-    const uint full_rmask = (MAX_R >= 32u) ? 0xFFFFFFFFu : ((1u << (MAX_R & 31u)) - 1u);
-    uint m_rem = ent.row_mask & ((R >= MAX_R) ? full_rmask : ((1u << R) - 1u));
-    if (m_rem == 0u || e >= p.num_experts || nb * 128u >= I) return;
+    uint m_lo = 0u, m_hi = 0u;
+    if constexpr (MAX_R > 32u) {
+        const uint rmask_lo = (R >= 32u) ? 0xFFFFFFFFu : ((1u << R) - 1u);
+        const uint rmask_hi = (R >= 64u) ? 0xFFFFFFFFu : ((R > 32u) ? ((1u << (R - 32u)) - 1u) : 0u);
+        m_lo = ent.row_mask_lo & rmask_lo;
+        m_hi = ent.row_mask_hi & rmask_hi;
+    } else {
+        const uint full_rmask = (MAX_R >= 32u) ? 0xFFFFFFFFu : ((1u << (MAX_R & 31u)) - 1u);
+        m_lo = ent.row_mask & ((R >= MAX_R) ? full_rmask : ((1u << R) - 1u));
+    }
+    if ((m_lo | m_hi) == 0u || e >= p.num_experts || nb * 128u >= I) return;
 
     const uint sg_p = sg >> 3;  // 0 = gate, 1 = up
     const uint sg_c = sg & 7u;
@@ -650,13 +666,14 @@ inline void exl3_moe_w13_union_impl(device const half*      x_rot,
     const uint c0 = lane >> 2;
     const uint c1 = c0 + 8u;
 
-    while (m_rem != 0u) {
+    while ((m_lo | m_hi) != 0u) {
         uint row_idx[MAX_W];
         uint pair_idx[MAX_W];
         uint wcnt = 0u;
-        while (m_rem != 0u && wcnt < MAX_W) {
-            const uint rr = ctz(m_rem);
-            m_rem &= (m_rem - 1u);
+        while ((m_lo | m_hi) != 0u && wcnt < MAX_W) {
+            uint rr;
+            if (m_lo != 0u) { rr = uint(ctz(m_lo));       m_lo &= (m_lo - 1u); }
+            else            { rr = 32u + uint(ctz(m_hi)); m_hi &= (m_hi - 1u); }
             row_idx[wcnt]  = rr;
             pair_idx[wcnt] = rr * p.topk + uint(ent.slot_for_row[rr]);
             ++wcnt;
@@ -779,7 +796,7 @@ inline void exl3_moe_w13_union_impl(device const half*      x_rot,
             dst[2] = exl3_f32_to_half_safe(rot.z);
             dst[3] = exl3_f32_to_half_safe(rot.w);
         }
-        if (m_rem != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((m_lo | m_hi) != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -855,6 +872,42 @@ kernel void exl3_moe_w13_union32_k3_r8(device const half* x_rot [[buffer(0)]], d
     threadgroup float s_u[8 * 128];
     exl3_moe_w13_union_impl<3u, 8u, UnionEntry32, 32u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
 }
+kernel void exl3_moe_w13_union64_k2_r4(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[4 * 128];
+    threadgroup float s_u[4 * 128];
+    exl3_moe_w13_union_impl<2u, 4u, UnionEntry64, 64u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
+kernel void exl3_moe_w13_union64_k2_r8(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[8 * 128];
+    threadgroup float s_u[8 * 128];
+    exl3_moe_w13_union_impl<2u, 8u, UnionEntry64, 64u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
+kernel void exl3_moe_w13_union64_k3_r4(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[4 * 128];
+    threadgroup float s_u[4 * 128];
+    exl3_moe_w13_union_impl<3u, 4u, UnionEntry64, 64u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
+kernel void exl3_moe_w13_union64_k3_r8(device const half* x_rot [[buffer(0)]], device const float* expert_wts [[buffer(1)]],
+                                       device const uchar* union_buf [[buffer(2)]], device const uint* w13 [[buffer(3)]],
+                                       device const half* svh_13 [[buffer(4)]], device const half* suh_dn [[buffer(5)]],
+                                       device half* mid_rot [[buffer(6)]], constant Exl3SimtParams& p [[buffer(7)]],
+                                       uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float s_g[8 * 128];
+    threadgroup float s_u[8 * 128];
+    exl3_moe_w13_union_impl<3u, 8u, UnionEntry64, 64u>(x_rot, expert_wts, union_buf, w13, svh_13, suh_dn, mid_rot, p, s_g, s_u, tg, sg, lane);
+}
 
 template <uint K_BITS, uint MAX_W, typename ENTRY_T = UnionEntry, uint MAX_R = 16u>
 inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
@@ -891,9 +944,17 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
         device const ENTRY_T* entries = (device const ENTRY_T*)(union_buf + sizeof(UnionTableHeader));
         device const ENTRY_T& ent = entries[tg.x];
         const uint e = ent.expert_id;
-        const uint full_rmask = (MAX_R >= 32u) ? 0xFFFFFFFFu : ((1u << (MAX_R & 31u)) - 1u);
-        uint m_rem = ent.row_mask & ((R >= MAX_R) ? full_rmask : ((1u << R) - 1u));
-        if (m_rem != 0u && e < p.num_experts) {
+        uint m_lo = 0u, m_hi = 0u;
+        if constexpr (MAX_R > 32u) {
+            const uint rmask_lo = (R >= 32u) ? 0xFFFFFFFFu : ((1u << R) - 1u);
+            const uint rmask_hi = (R >= 64u) ? 0xFFFFFFFFu : ((R > 32u) ? ((1u << (R - 32u)) - 1u) : 0u);
+            m_lo = ent.row_mask_lo & rmask_lo;
+            m_hi = ent.row_mask_hi & rmask_hi;
+        } else {
+            const uint full_rmask = (MAX_R >= 32u) ? 0xFFFFFFFFu : ((1u << (MAX_R & 31u)) - 1u);
+            m_lo = ent.row_mask & ((R >= MAX_R) ? full_rmask : ((1u << R) - 1u));
+        }
+        if ((m_lo | m_hi) != 0u && e < p.num_experts) {
             constexpr uint WPT = 8u * K_BITS;
             const uint kt_dn   = I >> 4;
             const uint nb_dn   = H >> 7;
@@ -906,12 +967,13 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
             const uint c0 = lane >> 2;
             const uint c1 = c0 + 8u;
 
-            while (m_rem != 0u) {
+            while ((m_lo | m_hi) != 0u) {
                 uint pair_idx[MAX_W];
                 uint wcnt = 0u;
-                while (m_rem != 0u && wcnt < MAX_W) {
-                    const uint rr = ctz(m_rem);
-                    m_rem &= (m_rem - 1u);
+                while ((m_lo | m_hi) != 0u && wcnt < MAX_W) {
+                    uint rr;
+                    if (m_lo != 0u) { rr = uint(ctz(m_lo));       m_lo &= (m_lo - 1u); }
+                    else            { rr = 32u + uint(ctz(m_hi)); m_hi &= (m_hi - 1u); }
                     pair_idx[wcnt] = rr * p.topk + uint(ent.slot_for_row[rr]);
                     ++wcnt;
                 }
@@ -1017,7 +1079,7 @@ inline void exl3_moe_w2_union_impl(device const half*      mid_rot,
                     dst[2] = f2bf(h.z * float(sv[2]));
                     dst[3] = f2bf(h.w * float(sv[3]));
                 }
-                if (m_rem != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+                if ((m_lo | m_hi) != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
     }
@@ -1088,6 +1150,10 @@ DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k2_r4, 2u, 4u, UnionEntry32, 32u)
 DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k2_r8, 2u, 8u, UnionEntry32, 32u)
 DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k3_r4, 3u, 4u, UnionEntry32, 32u)
 DEFINE_EXL3_W2_UNION(exl3_moe_w2_union32_k3_r8, 3u, 8u, UnionEntry32, 32u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union64_k2_r4, 2u, 4u, UnionEntry64, 64u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union64_k2_r8, 2u, 8u, UnionEntry64, 64u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union64_k3_r4, 3u, 4u, UnionEntry64, 64u)
+DEFINE_EXL3_W2_UNION(exl3_moe_w2_union64_k3_r8, 3u, 8u, UnionEntry64, 64u)
 
 // ============================================================================
 // 5. Grouped Prefill NAX (`T >= 17`): Metal 4 `mpp::tensor_ops::matmul2d` (`half x half -> float`)

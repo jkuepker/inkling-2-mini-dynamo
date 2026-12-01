@@ -217,6 +217,7 @@ Status MoeDispatcher::init(MetalDevice& device) {
 
     TRY_PIPE("ink_moe_build_union",           p_moe_build_union_);
     TRY_PIPE("ink_moe_build_union32",         p_moe_build_union32_);
+    TRY_PIPE("ink_moe_build_union64",         p_moe_build_union64_);
     TRY_PIPE("ink_moe_split_union_w4",        p_moe_split_union_w4_);
     TRY_PIPE("ink_moe_group_pairs",           p_moe_group_pairs_);
     TRY_PIPE("ink_moe_gather_x_sorted",       p_moe_gather_x_sorted_);
@@ -236,6 +237,10 @@ Status MoeDispatcher::init(MetalDevice& device) {
     TRY_PIPE("nv_moe_w13_situ_union32_r8",    p_nv_w13_union32_r8_);
     TRY_PIPE("nv_moe_w2_union32_r4",          p_nv_w2_union32_r4_);
     TRY_PIPE("nv_moe_w2_union32_r8",          p_nv_w2_union32_r8_);
+    TRY_PIPE("nv_moe_w13_situ_union64_r4",    p_nv_w13_union64_r4_);
+    TRY_PIPE("nv_moe_w13_situ_union64_r8",    p_nv_w13_union64_r8_);
+    TRY_PIPE("nv_moe_w2_union64_r4",          p_nv_w2_union64_r4_);
+    TRY_PIPE("nv_moe_w2_union64_r8",          p_nv_w2_union64_r8_);
     TRY_PIPE("nv_moe_w2_tail_mr",             p_nv_w2_tail_mr_);
     TRY_PIPE("nv_moe_nax_gu_m16_n64_k32",     p_nv_nax_gu_16_);
     TRY_PIPE("nv_moe_nax_dn_m16_n64_k32",     p_nv_nax_dn_16_);
@@ -256,6 +261,10 @@ Status MoeDispatcher::init(MetalDevice& device) {
     TRY_PIPE("mx_moe_w13_situ_union32_r8",    p_mx_w13_union32_r8_);
     TRY_PIPE("mx_moe_w2_union32_r4",          p_mx_w2_union32_r4_);
     TRY_PIPE("mx_moe_w2_union32_r8",          p_mx_w2_union32_r8_);
+    TRY_PIPE("mx_moe_w13_situ_union64_r4",    p_mx_w13_union64_r4_);
+    TRY_PIPE("mx_moe_w13_situ_union64_r8",    p_mx_w13_union64_r8_);
+    TRY_PIPE("mx_moe_w2_union64_r4",          p_mx_w2_union64_r4_);
+    TRY_PIPE("mx_moe_w2_union64_r8",          p_mx_w2_union64_r8_);
     TRY_PIPE("mx_moe_w2_tail_mr",             p_mx_w2_tail_mr_);
     TRY_PIPE("mx_moe_nax_gu_m16_n64_k32",     p_mx_nax_gu_16_);
     TRY_PIPE("mx_moe_nax_dn_m16_n64_k32",     p_mx_nax_dn_16_);
@@ -289,6 +298,14 @@ Status MoeDispatcher::init(MetalDevice& device) {
     TRY_PIPE("exl3_moe_w2_union32_k2_r8",     p_exl3_w2_union32_k2_r8_);
     TRY_PIPE("exl3_moe_w2_union32_k3_r4",     p_exl3_w2_union32_k3_r4_);
     TRY_PIPE("exl3_moe_w2_union32_k3_r8",     p_exl3_w2_union32_k3_r8_);
+    TRY_PIPE("exl3_moe_w13_union64_k2_r4",    p_exl3_w13_union64_k2_r4_);
+    TRY_PIPE("exl3_moe_w13_union64_k2_r8",    p_exl3_w13_union64_k2_r8_);
+    TRY_PIPE("exl3_moe_w13_union64_k3_r4",    p_exl3_w13_union64_k3_r4_);
+    TRY_PIPE("exl3_moe_w13_union64_k3_r8",    p_exl3_w13_union64_k3_r8_);
+    TRY_PIPE("exl3_moe_w2_union64_k2_r4",     p_exl3_w2_union64_k2_r4_);
+    TRY_PIPE("exl3_moe_w2_union64_k2_r8",     p_exl3_w2_union64_k2_r8_);
+    TRY_PIPE("exl3_moe_w2_union64_k3_r4",     p_exl3_w2_union64_k3_r4_);
+    TRY_PIPE("exl3_moe_w2_union64_k3_r8",     p_exl3_w2_union64_k3_r8_);
     TRY_PIPE("exl3_moe_nax_gu_k2",            p_exl3_nax_gu_k2_);
     TRY_PIPE("exl3_moe_nax_gu_k3",            p_exl3_nax_gu_k3_);
     TRY_PIPE("exl3_moe_nax_dn_k2",            p_exl3_nax_dn_k2_);
@@ -393,19 +410,29 @@ Status MoeDispatcher::init(MetalDevice& device) {
     TRY_PIPE("nv_moe_nax_gu_m32_n64_k32",           p_nax_nv_moe_gu_32_);
     TRY_PIPE("nax_nv_moe_gu_m32",                   p_nax_nv_moe_gu_fast32_);
     TRY_PIPE("nax_nv_moe_gu_m64",                   p_nax_nv_moe_gu_64_);
+    TRY_PIPE("nax_nv_moe_gu_dg_m64",                p_nax_nv_moe_gu_dg64_);
     TRY_PIPE("nax_nv_moe_gu_m96",                   p_nax_nv_moe_gu_96_);
+    TRY_PIPE("nax_nv_moe_gu_m128",                  p_nax_nv_moe_gu_128_);
     TRY_PIPE("nax_nv_moe_gu_f16_m64",               p_nax_nv_moe_gu_f16_64_);
+    TRY_PIPE("nax_nv_moe_gu_f16_m96",               p_nax_nv_moe_gu_f16_96_);
+    TRY_PIPE("nax_nv_moe_gu_f16_m128",              p_nax_nv_moe_gu_f16_128_);
     TRY_PIPE("nv_moe_nax_dn_m32_n64_k32",           p_nax_nv_moe_dn_32_);
     TRY_PIPE("nax_nv_moe_dn_m32",                   p_nax_nv_moe_dn_fast32_);
     TRY_PIPE("nax_nv_moe_dn_m64",                   p_nax_nv_moe_dn_64_);
+    TRY_PIPE("nax_nv_moe_dn_dg_m64",                p_nax_nv_moe_dn_dg64_);
     TRY_PIPE("nax_nv_moe_dn_m96",                   p_nax_nv_moe_dn_96_);
+    TRY_PIPE("nax_nv_moe_dn_m128",                  p_nax_nv_moe_dn_128_);
     TRY_PIPE("nax_nv_moe_dn_f16_m64",               p_nax_nv_moe_dn_f16_64_);
+    TRY_PIPE("nax_nv_moe_dn_f16_m96",               p_nax_nv_moe_dn_f16_96_);
+    TRY_PIPE("nax_nv_moe_dn_f16_m128",              p_nax_nv_moe_dn_f16_128_);
     TRY_PIPE("nax_mx_moe_gu_f16_m32",               p_nax_mx_moe_gu_f16_32_);
     TRY_PIPE("nax_mx_moe_gu_f16_m64",               p_nax_mx_moe_gu_f16_64_);
     TRY_PIPE("nax_mx_moe_gu_f16_m96",               p_nax_mx_moe_gu_f16_96_);
+    TRY_PIPE("nax_mx_moe_gu_f16_m128",              p_nax_mx_moe_gu_f16_128_);
     TRY_PIPE("nax_mx_moe_dn_f16_m32",               p_nax_mx_moe_dn_f16_32_);
     TRY_PIPE("nax_mx_moe_dn_f16_m64",               p_nax_mx_moe_dn_f16_64_);
     TRY_PIPE("nax_mx_moe_dn_f16_m96",               p_nax_mx_moe_dn_f16_96_);
+    TRY_PIPE("nax_mx_moe_dn_f16_m128",              p_nax_mx_moe_dn_f16_128_);
 
     TRY_PIPE("screen_fp8_gemv_f32",             p_screen_fp8_gemv_);
     TRY_PIPE("screen_fp8_gemv_pass1",           p_screen_fp8_gemv_p1_);
@@ -430,7 +457,7 @@ Status MoeDispatcher::init(MetalDevice& device) {
     // Allocate persistent internal scratch buffers once (zero runtime malloc/Metal alloc):
     Status st = device.alloc_shared(16ULL * 204800ULL * sizeof(float), kDynamoTensorAlign, &screen_logits_buf_);
     if (!st.ok()) return st;
-    st = device.alloc_shared(4ULL * 1024ULL * 1024ULL, kDynamoTensorAlign, &moe_aux_buf_);
+    st = device.alloc_shared(5ULL * 1024ULL * 1024ULL, kDynamoTensorAlign, &moe_aux_buf_);
     if (!st.ok()) return st;
     st = device.alloc_shared(64ULL * 1024ULL * 1024ULL, kDynamoTensorAlign, &nax_x_buf_);
     if (!st.ok()) return st;
@@ -439,7 +466,7 @@ Status MoeDispatcher::init(MetalDevice& device) {
     st = device.alloc_shared(256ULL, kDynamoTensorAlign, &dummy_buf_);
     if (!st.ok()) return st;
     if (moe_aux_buf_.host_ptr) {
-        std::memset(moe_aux_buf_.host_ptr, 0, 4ULL * 1024ULL * 1024ULL);
+        std::memset(moe_aux_buf_.host_ptr, 0, 5ULL * 1024ULL * 1024ULL);
     }
     if (dummy_buf_.host_ptr) {
         std::memset(dummy_buf_.host_ptr, 0, 256);
@@ -451,12 +478,16 @@ Status MoeDispatcher::init(MetalDevice& device) {
     (void)device.add_to_residency_shard(0, dummy_buf_);
 
     const char* en_hf8   = std::getenv("DYNAMO_ENABLE_DENSE_HALF_FP8");
+    const char* dis_hf8  = std::getenv("DYNAMO_DISABLE_DENSE_HALF_FP8");
     const char* en_p0h   = std::getenv("DYNAMO_ENABLE_FP8_PASS0_HALF");
     const char* dis_thf8 = std::getenv("DYNAMO_DISABLE_TURBO_HALF_FP8");
     const char* dis_mx8  = std::getenv("DYNAMO_DISABLE_MX_HALF_FP8");
     const char* dis_fnv  = std::getenv("DYNAMO_DISABLE_FAST_NV_NAX");
     const char* en_nv16  = std::getenv("DYNAMO_ENABLE_NV_F16_MOE");
-    allow_dense_half_fp8_ = (en_hf8 && en_hf8[0] != '\0' && en_hf8[0] != '0');
+    allow_dense_half_fp8_ = !(dis_hf8 && dis_hf8[0] != '\0' && dis_hf8[0] != '0');
+    if (en_hf8 && en_hf8[0] != '\0') {
+        allow_dense_half_fp8_ = (en_hf8[0] != '0');
+    }
     allow_fp8_pass0_half_ = (en_p0h && en_p0h[0] != '\0' && en_p0h[0] != '0');
     allow_turbo_half_fp8_ = !(dis_thf8 && dis_thf8[0] != '\0' && dis_thf8[0] != '0');
     allow_mx_half_fp8_    = !(dis_mx8 && dis_mx8[0] != '\0' && dis_mx8[0] != '0');
@@ -515,9 +546,24 @@ void MoeDispatcher::encode_dense_linear(MetalCommandStream& s,
     const bool use_nax = !exact_rows && (num_rows >= kNaxMinM);
 
     if (use_nax) {
-        // 1) Native zero-staging (`tgMem = 0`, ~62-78 TF/s) `half x metal_fp8_e4m3_format` for FP8_PerRow (`M >= 64`, opt-in on un-normalized `wo_proj`):
-        if (allow_dense_half_fp8_ &&
-            !f32_out && w.quant_kind == QuantKind::FP8_PerRow && num_rows >= 64u && (w.cols & 7u) == 0u) {
+        const bool is_r64_range = (num_rows >= 33u && num_rows <= 64u);
+        const bool r64_auto     = is_r64_range && (r64_dense_mode_ == R64DenseMode::Auto);
+        // Empirical M5 Max ABBA winners for R=33..64:
+        //  - Small/medium N (`!f32_out && N <= 4096`, e.g., `wo_proj` N=2304 -> 36 TGs < 40 cores at BN=64!):
+        //    2x`BM=32, BN=32` (`144 TGs`) beats BM=64 & HalfFp8 by 1.36x-1.84x across NVFP4, FP8, and P12!
+        //  - Large N (`lm_head_full` V=200,058): FP8 -> zero-TG `HalfFp8` (1.06x-1.10x), NVFP4 -> BM32x2 for R<=52 (1.05x) & BM64 for R>52!
+        const bool r64_auto_32  = r64_auto &&
+            ((!f32_out && w.rows <= 4096u &&
+              (is_nvfp4(w.quant_kind) || w.quant_kind == QuantKind::FP8_PerRow || w.quant_kind == QuantKind::P12_Lossless)) ||
+             (f32_out && is_nvfp4(w.quant_kind) && num_rows <= 52u));
+        const bool r64_force_32 = (is_r64_range && (r64_dense_mode_ == R64DenseMode::Bm32x2)) || r64_auto_32;
+        const bool r64_force_64 = is_r64_range && (r64_dense_mode_ == R64DenseMode::Bm64);
+        const bool r64_force_hf = is_r64_range && (r64_dense_mode_ == R64DenseMode::HalfFp8);
+
+        // 1) Native zero-`s_bf` (`cb.store` + L2 swizzle, 53-55 TF/s, +8-23% vs staged FP8!) row-scaled `half x fp8_e4m3`:
+        //    Handles both BF16 (`wo_proj` w/ fused gate, `in_proj` splits) and F32 (`lm_head_full`) with 0-ULP BF16 error!
+        if ((r64_force_hf || (allow_dense_half_fp8_ && !r64_force_32 && !r64_force_64)) &&
+            w.quant_kind == QuantKind::FP8_PerRow && num_rows >= 48u && (w.cols & 7u) == 0u) {
             BufferView x_h{}, x_sc{};
             if (alloc_nax_scratch(s, uint64_t(num_rows) * w.cols * 2ULL, uint64_t(num_rows) * 4ULL, &x_h, &x_sc)) {
                 struct { uint32_t m, k, flags, pad; } cp{num_rows, w.cols, (fuse_gate && gate.valid()) ? 1u : 0u, 0u};
@@ -526,17 +572,18 @@ void MoeDispatcher::encode_dense_linear(MetalCommandStream& s,
                                         256u, 1u, 1u, cbufs, 4u, &cp, sizeof(cp));
                 s.stage_barrier(StageBarrier::DispatchToDispatch);
 
-                const bool use_64   = (num_rows >= 128u);
+                const bool use_64   = (num_rows >= 48u);
                 const uint32_t bm   = use_64 ? 64u : 32u;
                 const uint32_t nsg  = use_64 ? 4u  : 2u;
                 const MetalPipeline& pipe = f32_out
                     ? (use_64 ? p_nax_half_fp8_sc_f32_64_  : p_nax_half_fp8_sc_f32_32_)
                     : (use_64 ? p_nax_half_fp8_sc_bf16_64_ : p_nax_half_fp8_sc_bf16_32_);
                 NaxGemmParams np{};
-                np.m     = num_rows;
-                np.n     = w.rows;
-                np.k     = w.cols;
-                np.flags = (w.scales.size >= uint64_t(w.rows) * sizeof(float)) ? 2u : 0u;
+                np.m       = num_rows;
+                np.n       = w.rows;
+                np.k       = w.cols;
+                np.swz_log = (num_rows >= 256u && w.rows >= 256u && !f32_out) ? 3u : 0u;
+                np.flags   = (w.scales.size >= uint64_t(w.rows) * sizeof(float)) ? 2u : 0u;
                 BufferView gbufs[5] = {x_h, w.data, x_sc, or_dummy(w.scales, dummy), y};
                 s.dispatch_threadgroups(pipe, ceil_div(w.rows, 64u), ceil_div(num_rows, bm), 1u,
                                         nsg * 32u, 1u, 1u, gbufs, 5u, &np, sizeof(np));
@@ -564,7 +611,7 @@ void MoeDispatcher::encode_dense_linear(MetalCommandStream& s,
         }
 
         if (w.quant_kind == QuantKind::None && !fg_eff && is_aligned16(x_eff) && is_aligned16(w.data) && is_aligned16(y)) {
-            const bool use_64 = (num_rows >= 48u);
+            const bool use_64 = !r64_force_32 && (r64_force_64 || (num_rows >= 48u));
             const uint32_t bm = use_64 ? 64u : 32u;
             const uint32_t nsg = use_64 ? 4u : 2u;
             const MetalPipeline& pipe = f32_out ? (use_64 ? p_nax_bf16_f32_64_ : p_nax_bf16_f32_32_)
@@ -591,9 +638,9 @@ void MoeDispatcher::encode_dense_linear(MetalCommandStream& s,
                  | ((w.amax.size >= uint64_t(w.rows) * sizeof(float)) ? 4u : 0u);
 
         const bool need_as = fg_eff || !is_aligned16(x_eff);
-        // v0.5.0: 2-SG M-split `BM=32, BN=32, BK=64` (zero TG reduce, 1x weight read across M=17..32!)
-        if (use_m32_dense && !need_as && num_rows >= 17u && num_rows <= 32u && ((w.cols & 63u) == 0u) &&
-            (f32_out || is_aligned16(y)) &&
+        // v0.5.0/v0.6.0: 2-SG M-split `BM=32, BN=32, BK=64` (zero TG reduce, 1x weight read across M=17..32; optional 2xBM=32 for M=33..64!)
+        if (!need_as && ((use_m32_dense && num_rows >= 17u && num_rows <= 32u) || r64_force_32) &&
+            ((w.cols & 63u) == 0u) && (f32_out || is_aligned16(y)) &&
             (is_nvfp4(w.quant_kind) || w.quant_kind == QuantKind::FP8_PerRow || w.quant_kind == QuantKind::P12_Lossless)) {
             const bool is_nv  = is_nvfp4(w.quant_kind);
             const bool is_p12 = (w.quant_kind == QuantKind::P12_Lossless);
@@ -749,19 +796,26 @@ void MoeDispatcher::encode_in_proj(MetalCommandStream& s, const InProjDispatch& 
             np.outer_denom = (p.w_unified.outer_denom > 0.0f) ? p.w_unified.outer_denom : kNvfp4OuterDenom;
             const uint32_t grid_x = p.is_full_layer ? 137u : 135u;
 
+            const bool is_r64_inp   = (p.num_rows >= 33u && p.num_rows <= 64u);
+            const bool r64_force_32 = is_r64_inp && (r64_dense_mode_ == R64DenseMode::Bm32x2);
+            const bool r64_force_64 = is_r64_inp && (r64_dense_mode_ == R64DenseMode::Bm64);
+            const bool r64_force_hf = is_r64_inp && (r64_dense_mode_ == R64DenseMode::HalfFp8);
+
             if (p.w_unified.quant_kind == QuantKind::None) {
                 BufferView bufs[12] = {
                     p.w_unified.data, p.x_q, xk, xv,
                     p.out_q, p.out_r, p.out_gate, p.out_sink, p.out_k, p.out_v,
                     or_dummy(p.out_k_taps, dummy), or_dummy(p.out_v_taps, dummy)
                 };
-                const bool use_bf32 = (r32_dense_mode_ != R32DenseMode::Legacy) && (p.num_rows >= 17u) && (p.num_rows <= 32u);
+                const bool use_bf32 = r64_force_32 ||
+                    ((r32_dense_mode_ != R32DenseMode::Legacy) && (p.num_rows >= 17u) && (p.num_rows <= 32u));
                 s.dispatch_threadgroups(use_bf32 ? p_nax_inproj_uni_bf16_32_ : p_nax_inproj_uni_bf16_,
                                         grid_x, ceil_div(p.num_rows, use_bf32 ? 32u : 64u), 1u,
                                         use_bf32 ? 64u : 128u, 1u, 1u, bufs, 12u, &np, sizeof(np));
                 return;
             }
-            if (allow_dense_half_fp8_ && p.w_unified.quant_kind == QuantKind::FP8_PerRow && p.num_rows >= 64u && (in_cols & 7u) == 0u) {
+            if ((r64_force_hf || (allow_dense_half_fp8_ && !r64_force_32 && !r64_force_64)) &&
+                p.w_unified.quant_kind == QuantKind::FP8_PerRow && p.num_rows >= 48u && (in_cols & 7u) == 0u) {
                 const bool same_k = (xk.gpu_addr == p.x_q.gpu_addr);
                 const bool same_v = (xv.gpu_addr == p.x_q.gpu_addr) || (xv.gpu_addr == xk.gpu_addr);
                 const uint32_t n_uniq = 1u + (same_k ? 0u : 1u) + (same_v ? 0u : 1u);
@@ -820,11 +874,11 @@ void MoeDispatcher::encode_in_proj(MetalCommandStream& s, const InProjDispatch& 
                     or_dummy(p.out_k_taps, dummy), or_dummy(p.out_v_taps, dummy)
                 };
                 const bool uni_a16 = is_aligned16(p.x_q) && is_aligned16(xk) && is_aligned16(xv);
-                if (r32_dense_mode_ != R32DenseMode::Legacy && uni_a16 && ((in_cols & 63u) == 0u) &&
-                    p.num_rows >= 17u && p.num_rows <= 32u) {
+                if (uni_a16 && ((in_cols & 63u) == 0u) &&
+                    ((r32_dense_mode_ != R32DenseMode::Legacy && p.num_rows >= 17u && p.num_rows <= 32u) || r64_force_32)) {
                     const uint32_t gx32 = p.is_full_layer ? 271u : 269u;
                     s.dispatch_threadgroups(is_p12 ? p_nax_inproj_uni_p12_m32_ : p_nax_inproj_uni_fp8_m32_,
-                                            gx32, 1u, 1u, 64u, 1u, 1u, bufs, 14u, &np, sizeof(np));
+                                            gx32, ceil_div(p.num_rows, 32u), 1u, 64u, 1u, 1u, bufs, 14u, &np, sizeof(np));
                 } else {
                     s.dispatch_threadgroups(is_p12 ? p_nax_inproj_uni_p12_ : p_nax_inproj_uni_fp8_,
                                             grid_x, ceil_div(p.num_rows, 64u), 1u,
@@ -885,12 +939,23 @@ void MoeDispatcher::encode_in_proj(MetalCommandStream& s, const InProjDispatch& 
         np.outer_denom = (p.w_main.outer_denom > 0.0f) ? p.w_main.outer_denom : kNvfp4OuterDenom;
         const bool is_nv = is_nvfp4(p.w_main.quant_kind);
 
-        // Native zero-staging (`tgMem = 0`, 60.86 TF/s) `half x metal_fp8_e4m3_format` for Pass-0 (`same_k && same_v`) `turbo-v2/v3/v4` (`T >= 64`):
-        // Casts RMSNorm `x_q` ONCE and shares `(xq_h, sq_v)` across `w_main`, `w_r`, AND `w_sink` concurrently!
+        const bool is_r64_inp   = (p.num_rows >= 33u && p.num_rows <= 64u);
+        const bool r64_auto_inp = is_r64_inp && (r64_dense_mode_ == R64DenseMode::Auto);
+        // Empirical M5 Max ABBA winners for split `in_proj` at R=33..64:
+        //  - NVFP4: 2x`BM=32, BN=32` beats BM=64 by 1.28x (R=48) & 1.08x (R=64)!
+        //  - FP8:   2x`BM=32, BN=32` wins R<=56 (1.18x vs BM64, 1.05x vs Half at R=48); zero-TG `HalfFp8` wins R>=57 (1.11x at R=64, 1.14x at T=2048)!
+        const bool r64_auto_32  = r64_auto_inp && (is_nv || (!is_nv && p.num_rows <= 56u));
+        const bool r64_force_32 = (is_r64_inp && (r64_dense_mode_ == R64DenseMode::Bm32x2)) || r64_auto_32;
+        const bool r64_force_64 = is_r64_inp && (r64_dense_mode_ == R64DenseMode::Bm64);
+        const bool r64_force_hf = is_r64_inp && (r64_dense_mode_ == R64DenseMode::HalfFp8);
+
+        // Native zero-`s_bf` (`cb.store`) `half x metal_fp8_e4m3_format` for FP8 split `in_proj` (`T >= 48`):
         const bool same_k = (xk.gpu_addr == p.x_q.gpu_addr);
         const bool same_v = (xv.gpu_addr == p.x_q.gpu_addr) || (xv.gpu_addr == xk.gpu_addr);
-        if ((allow_dense_half_fp8_ || (allow_turbo_half_fp8_ && (is_turbo_model_ || is_exl3_model_ || allow_fp8_pass0_half_) && same_k && same_v)) &&
-            !is_nv && p.num_rows >= 64u && (in_cols & 7u) == 0u) {
+        const bool want_half_fp8_main = r64_force_hf ||
+            (!r64_force_32 && !r64_force_64 &&
+             (allow_dense_half_fp8_ || (allow_turbo_half_fp8_ && (is_turbo_model_ || is_exl3_model_ || allow_fp8_pass0_half_) && same_k && same_v)));
+        if (want_half_fp8_main && !is_nv && p.num_rows >= 48u && (in_cols & 7u) == 0u) {
             const uint32_t n_uniq = 1u + (same_k ? 0u : 1u) + (same_v ? 0u : 1u);
             const uint64_t one_x  = uint64_t(p.num_rows) * in_cols * 2ULL;
             const uint64_t one_s  = uint64_t(p.num_rows) * 4ULL;
@@ -933,7 +998,7 @@ void MoeDispatcher::encode_in_proj(MetalCommandStream& s, const InProjDispatch& 
                 s.dispatch_threadgroups(p_nax_inproj_main_half_fp8_, 128u, ceil_div(p.num_rows, 64u), 1u,
                                         128u, 1u, 1u, mbufs, 12u, &np, sizeof(np));
 
-                const bool use_64   = (p.num_rows >= 128u);
+                const bool use_64   = (p.num_rows >= 48u);
                 const uint32_t bm   = use_64 ? 64u : 32u;
                 const uint32_t nsg  = use_64 ? 4u  : 2u;
                 const MetalPipeline& sc_pipe = use_64 ? p_nax_half_fp8_sc_bf16_64_ : p_nax_half_fp8_sc_bf16_32_;
@@ -996,9 +1061,10 @@ void MoeDispatcher::encode_in_proj(MetalCommandStream& s, const InProjDispatch& 
         const bool inp_a16 = is_aligned16(p.x_q) && is_aligned16(xk) && is_aligned16(xv) &&
                              is_aligned16(p.out_q) && is_aligned16(p.out_gate) && is_aligned16(p.out_k) && is_aligned16(p.out_v);
         const bool use_m32_inp = (r32_dense_mode_ != R32DenseMode::Legacy);
-        if (use_m32_inp && inp_a16 && ((in_cols & 63u) == 0u) && p.num_rows >= 17u && p.num_rows <= 32u) {
+        if (inp_a16 && ((in_cols & 63u) == 0u) &&
+            ((use_m32_inp && p.num_rows >= 17u && p.num_rows <= 32u) || r64_force_32)) {
             s.dispatch_threadgroups(is_nv ? p_nax_inproj_main_nv_m32_ : p_nax_inproj_main_fp8_m32_,
-                                    256u, 1u, 1u, 64u, 1u, 1u, bufs, 10u, &np, sizeof(np));
+                                    256u, ceil_div(p.num_rows, 32u), 1u, 64u, 1u, 1u, bufs, 10u, &np, sizeof(np));
         } else if (inp_a16 && ((in_cols & 63u) == 0u) && p.num_rows <= (use_m32_inp ? 16u : 24u)) {
             s.dispatch_threadgroups(is_nv ? p_nax_inproj_main_nv_m16_ : p_nax_inproj_main_fp8_m16_,
                                     256u, ceil_div(p.num_rows, 16u), 1u,
@@ -1115,9 +1181,19 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
         const bool w13_k3 = (p.w13.quant_kind == QuantKind::EXL3_MCG_K3);
         const bool w2_k3  = (p.w2.quant_kind  == QuantKind::EXL3_MCG_K3);
 
-        // A. Grouped Prefill NAX (`T >= 33`, or `T >= 17` when `R32MoeMode::NaxM32` selected):
+        // A. Grouped Prefill NAX (`T >= 65`, or `R = 53..64` Auto `NaxM32`, or explicit NAX mode):
+        //    Empirical M5 Max ABBA: `R = 33..52` -> `Union64W4` (0-bit-diff, +4-12% on Unif, ties B16K2);
+        //    `R = 53..64` -> `NaxM32` (`1.20x` faster than Union64W4, `1.25x` faster than NaxM64)!
+        const bool is_r64_exl3       = (p.num_rows >= 33u && p.num_rows <= 64u);
+        const bool exl3_r64_union64  = is_r64_exl3 &&
+            ((r64_moe_mode_ == R64MoeMode::Auto && p.num_rows <= 52u) ||
+             r64_moe_mode_ == R64MoeMode::Union64R4 ||
+             r64_moe_mode_ == R64MoeMode::Union64R8 ||
+             r64_moe_mode_ == R64MoeMode::Union64W4 ||
+             r64_moe_mode_ == R64MoeMode::Union64W8);
         const bool exl3_use_nax = !p.exact_rows &&
-            (p.num_rows >= 33u || (r32_moe_mode_ == R32MoeMode::NaxM32 && p.num_rows >= 17u));
+            ((p.num_rows >= 33u && !exl3_r64_union64) ||
+             (r32_moe_mode_ == R32MoeMode::NaxM32 && p.num_rows >= 17u));
         if (exl3_use_nax && has_ypair_space && is_aligned16(mid_view)) {
             const uint32_t P = p.num_rows * K;
             const uint64_t pairs_bytes = ((uint64_t(P) * sizeof(int32_t)) + 15ULL) & ~15ULL;
@@ -1144,7 +1220,9 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                     if (const char* s = std::getenv("DYNAMO_EXL3_GX")) return uint32_t(std::strtoul(s, nullptr, 10));
                     return 32u;
                 }();
-                const bool use_m64       = (kExl3M64 != 0) && (p.num_rows >= 256u) &&
+                const bool use_m64       = ((is_r64_exl3 && r64_moe_mode_ == R64MoeMode::NaxM64) ||
+                                            (!(is_r64_exl3 && r64_moe_mode_ == R64MoeMode::NaxM32) &&
+                                             (kExl3M64 != 0) && (p.num_rows >= 256u))) &&
                                            ((H & 31u) == 0u) && ((I & 31u) == 0u) && is_aligned16(x_rot_v);
                 const uint32_t tile_m    = use_m64 ? 64u : 32u;
                 const uint32_t gx_swz    = use_m64 ? kExl3GxSwz : 0u;
@@ -1244,15 +1322,20 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
             return;
         }
 
-        // C. Multi-Row Rows-Exact Union Decode/Verify/Batch (`R = 2..16` & `R = 17..32` single-pass Union32!):
-        const uint32_t step_r = (p.num_rows <= 16u) ? 16u : 32u;
+        // C. Multi-Row Rows-Exact Union Decode/Verify/Batch (`R = 2..16`, `R = 17..32` Union32, `R = 33..64` Union64!):
+        const uint32_t step_r = (p.num_rows <= 16u) ? 16u : ((p.num_rows <= 32u) ? 32u : 64u);
         for (uint32_t r0 = 0u; r0 < p.num_rows; r0 += step_r) {
             const uint32_t r_chunk  = std::min(step_r, p.num_rows - r0);
-            const bool use_u32      = (r_chunk > 16u);
+            const bool use_u64      = (r_chunk > 32u);
+            const bool use_u32      = (r_chunk > 16u && r_chunk <= 32u);
             const uint32_t u_slot   = (aux_ring_idx_++) & 7u;
             BufferView union_tbl{};
             BufferView ind_args{};
-            if (use_u32) {
+            if (use_u64) {
+                const uint64_t u64_off = 4194304ULL + uint64_t(u_slot) * 49152ULL;
+                union_tbl = moe_aux_buf_.view(u64_off, 40976ULL);
+                ind_args  = moe_aux_buf_.view(u64_off + 40976ULL, 32ULL);
+            } else if (use_u32) {
                 const uint64_t u32_off = 425984ULL + uint64_t(u_slot) * 12288ULL;
                 union_tbl = moe_aux_buf_.view(u32_off, 10256ULL);
                 ind_args  = moe_aux_buf_.view(u32_off + 10256ULL, 32ULL);
@@ -1278,29 +1361,39 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
             s.dispatch_threadgroups(p_exl3_had128_in_dual_, H / 128u, r_chunk, 2u,
                                     32u, 1u, 1u, hbufs, 3u, &hp, sizeof(hp));
 
-            // Empirical M5 Max ABBA winner for EXL3 R=17..32: `max_w = 4` split + `union32_k*_r4`
-            // (1.20x-1.59x faster than BM=32 NAX across R=24/32 Unif & B=16 K=1, and 0-bit-diff rows-exact!)
-            const uint32_t max_w_ov = (use_u32 && (r32_moe_mode_ == R32MoeMode::Auto || r32_moe_mode_ == R32MoeMode::Union32W4)) ? 4u : 0u;
+            uint32_t max_w_ov = 0u;
+            if (use_u64) {
+                if (r64_moe_mode_ == R64MoeMode::Union64W4 || r64_moe_mode_ == R64MoeMode::Auto) max_w_ov = 4u;
+                else if (r64_moe_mode_ == R64MoeMode::Union64W8) max_w_ov = 8u;
+            } else if (use_u32 && (r32_moe_mode_ == R32MoeMode::Auto || r32_moe_mode_ == R32MoeMode::Union32W4)) {
+                max_w_ov = 4u;
+            }
             MoeBuildUnionParams bp{r_chunk, E, K, I / 128u, H / 128u, {max_w_ov, 0u, 0u}};
             BufferView ubufs[3] = {ids_sub, union_tbl, ind_args};
-            s.dispatch_threadgroups(use_u32 ? p_moe_build_union32_ : p_moe_build_union_,
+            s.dispatch_threadgroups(use_u64 ? p_moe_build_union64_ : (use_u32 ? p_moe_build_union32_ : p_moe_build_union_),
                                     1u, 1u, 1u, 128u, 1u, 1u, ubufs, 3u, &bp, sizeof(bp));
             s.stage_barrier(StageBarrier::DispatchToDispatch);
 
             static const bool kNoExl3UnionR8 = (std::getenv("DYNAMO_NO_EXL3_UNION_R8") != nullptr);
-            const bool use_r8 = use_u32
-                ? (r32_moe_mode_ == R32MoeMode::Union32R8)
-                : (!kNoExl3UnionR8 && (r_chunk >= 5u));
-            const MetalPipeline& w13_p = use_u32
-                ? (use_r8 ? (w13_k3 ? p_exl3_w13_union32_k3_r8_ : p_exl3_w13_union32_k2_r8_)
-                          : (w13_k3 ? p_exl3_w13_union32_k3_r4_ : p_exl3_w13_union32_k2_r4_))
-                : (use_r8 ? (w13_k3 ? p_exl3_w13_union_k3_r8_   : p_exl3_w13_union_k2_r8_)
-                          : (w13_k3 ? p_exl3_w13_union_k3_r4_   : p_exl3_w13_union_k2_r4_));
-            const MetalPipeline& w2_p  = use_u32
-                ? (use_r8 ? (w2_k3  ? p_exl3_w2_union32_k3_r8_  : p_exl3_w2_union32_k2_r8_)
-                          : (w2_k3  ? p_exl3_w2_union32_k3_r4_  : p_exl3_w2_union32_k2_r4_))
-                : (use_r8 ? (w2_k3  ? p_exl3_w2_union_k3_r8_    : p_exl3_w2_union_k2_r8_)
-                          : (w2_k3  ? p_exl3_w2_union_k3_r4_    : p_exl3_w2_union_k2_r4_));
+            const bool use_r8 = use_u64
+                ? (r64_moe_mode_ == R64MoeMode::Union64R8 || r64_moe_mode_ == R64MoeMode::Union64W8)
+                : (use_u32 ? (r32_moe_mode_ == R32MoeMode::Union32R8) : (!kNoExl3UnionR8 && (r_chunk >= 5u)));
+            const MetalPipeline& w13_p = use_u64
+                ? (use_r8 ? (w13_k3 ? p_exl3_w13_union64_k3_r8_ : p_exl3_w13_union64_k2_r8_)
+                          : (w13_k3 ? p_exl3_w13_union64_k3_r4_ : p_exl3_w13_union64_k2_r4_))
+                : (use_u32
+                    ? (use_r8 ? (w13_k3 ? p_exl3_w13_union32_k3_r8_ : p_exl3_w13_union32_k2_r8_)
+                              : (w13_k3 ? p_exl3_w13_union32_k3_r4_ : p_exl3_w13_union32_k2_r4_))
+                    : (use_r8 ? (w13_k3 ? p_exl3_w13_union_k3_r8_   : p_exl3_w13_union_k2_r8_)
+                              : (w13_k3 ? p_exl3_w13_union_k3_r4_   : p_exl3_w13_union_k2_r4_)));
+            const MetalPipeline& w2_p  = use_u64
+                ? (use_r8 ? (w2_k3  ? p_exl3_w2_union64_k3_r8_  : p_exl3_w2_union64_k2_r8_)
+                          : (w2_k3  ? p_exl3_w2_union64_k3_r4_  : p_exl3_w2_union64_k2_r4_))
+                : (use_u32
+                    ? (use_r8 ? (w2_k3  ? p_exl3_w2_union32_k3_r8_  : p_exl3_w2_union32_k2_r8_)
+                              : (w2_k3  ? p_exl3_w2_union32_k3_r4_  : p_exl3_w2_union32_k2_r4_))
+                    : (use_r8 ? (w2_k3  ? p_exl3_w2_union_k3_r8_    : p_exl3_w2_union_k2_r8_)
+                              : (w2_k3  ? p_exl3_w2_union_k3_r4_    : p_exl3_w2_union_k2_r4_)));
 
             Exl3SimtParams ep{};
             ep.num_rows    = r_chunk;
@@ -1333,13 +1426,23 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
         return;
     }
 
-    // A. Large-batch / Prefill (`T >= 33`, or `T >= 17` when NAX mode selected for R=17..32 ABBA):
+    // A. Large-batch / Prefill (`T >= 33` unless Union64 selected for R=33..64, or `T >= 17` when NAX mode selected for R=17..32 ABBA):
+    //    Empirical M5 Max ABBA for R=33..64:
+    //      - NVFP4: direct-gather `BM=64, BN=64` NAX (`NaxDgM64`/`NaxF16M64`) wins ALL R=48/64 cases by 1.14x-1.63x!
+    //      - MXFP8: `R <= 52` -> `Union64W4` (0-bit-diff, wins B16K2 & Unif by up to 1.18x); `R = 53..64` -> `NaxM32` (`1.22x` vs Union64)!
+    const bool is_r64_range = (p.num_rows >= 33u && p.num_rows <= 64u);
+    const bool r64_wants_union64 = is_r64_range &&
+        ((is_mx && r64_moe_mode_ == R64MoeMode::Auto && p.num_rows <= 52u) ||
+         r64_moe_mode_ == R64MoeMode::Union64R4 ||
+         r64_moe_mode_ == R64MoeMode::Union64R8 ||
+         r64_moe_mode_ == R64MoeMode::Union64W4 ||
+         r64_moe_mode_ == R64MoeMode::Union64W8);
     const bool r32_wants_nax = (p.num_rows >= 17u && p.num_rows <= 32u) &&
         (r32_moe_mode_ == R32MoeMode::NaxM16 ||
          r32_moe_mode_ == R32MoeMode::NaxM32 ||
          r32_moe_mode_ == R32MoeMode::NaxFastM32 ||
          (is_mx && r32_moe_mode_ == R32MoeMode::MxF16M32));
-    if (!p.exact_rows && (p.num_rows >= 33u || r32_wants_nax) && has_ypair_space && is_aligned16(mid_view)) {
+    if (!p.exact_rows && ((p.num_rows >= 33u && !r64_wants_union64) || r32_wants_nax) && has_ypair_space && is_aligned16(mid_view)) {
         const uint32_t P = p.num_rows * K;
         const uint64_t pairs_bytes = ((uint64_t(P) * sizeof(int32_t)) + 15ULL) & ~15ULL;
         const uint64_t meta_bytes  = uint64_t(E + 1u) * sizeof(int32_t) * 2ULL;
@@ -1356,48 +1459,108 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                                                 uint64_t(E + 1u) * sizeof(int32_t));
 
             const bool use_bm16      = (p.num_rows <= 32u && r32_moe_mode_ == R32MoeMode::NaxM16);
-            const bool use_bm64      = (p.num_rows >= 256u);
+            const bool r64_force_m64 = is_r64_range &&
+                (r64_moe_mode_ == R64MoeMode::NaxM64 || r64_moe_mode_ == R64MoeMode::MxF16M64);
+            const bool r64_force_m32 = is_r64_range &&
+                (r64_moe_mode_ == R64MoeMode::NaxM32 || r64_moe_mode_ == R64MoeMode::NaxFastM32 || r64_moe_mode_ == R64MoeMode::MxF16M32);
+            const bool use_bm64      = r64_force_m64 || (!r64_force_m32 && p.num_rows >= 256u);
+            const bool dg_nv_ok      = (!is_mx && allow_fast_nv_nax_ && (H & 63u) == 0u && (I & 63u) == 0u &&
+                                        is_aligned16(p.mlp_in));
+            static const int kMoeM96Mode = []() {
+                if (const char* s = std::getenv("DYNAMO_MOE_M96")) return std::atoi(s);
+                return 1; // 1=BM96 LD64 (16 KiB, 2 TGs/core), 0=disable
+            }();
+            static const int kMoeM128Mode = []() {
+                if (const char* s = std::getenv("DYNAMO_MOE_M128")) return std::atoi(s);
+                return 1; // 1=BM128 LD64 (16 KiB DB, 8 SGs = 256T, 1 blk16/thread), 0=disable
+            }();
+            static const uint32_t kMoeM96MinT = []() -> uint32_t {
+                if (const char* s = std::getenv("DYNAMO_MOE_M96_MIN_T")) return uint32_t(std::strtoul(s, nullptr, 10));
+                return 768u;
+            }();
+            static const uint32_t kMoeM128MinT = []() -> uint32_t {
+                if (const char* s = std::getenv("DYNAMO_MOE_M128_MIN_T")) return uint32_t(std::strtoul(s, nullptr, 10));
+                return 1024u;
+            }();
+            static const uint32_t kMoeGxSwz = []() -> uint32_t {
+                if (const char* s = std::getenv("DYNAMO_MOE_GX")) return uint32_t(std::strtoul(s, nullptr, 10));
+                return 32u;
+            }();
+
+            const bool force_nv_f16 = (!is_mx && dg_nv_ok &&
+                                       ((is_r64_range && (r64_moe_mode_ == R64MoeMode::NaxF16M64 ||
+                                                          r64_moe_mode_ == R64MoeMode::Auto)) ||
+                                        prefill_moe_mode_ == PrefillMoeMode::F16M64 ||
+                                        prefill_moe_mode_ == PrefillMoeMode::F16M96 ||
+                                        prefill_moe_mode_ == PrefillMoeMode::F16M128));
+            const bool force_nv_bf  = (!is_mx && dg_nv_ok &&
+                                       (r64_force_m32 || r64_force_m64 ||
+                                        (is_r64_range && r64_moe_mode_ == R64MoeMode::NaxDgM64) ||
+                                        prefill_moe_mode_ == PrefillMoeMode::Bf16M96 ||
+                                        prefill_moe_mode_ == PrefillMoeMode::Bf16M128));
+            const bool want_nv_f16  = force_nv_f16 ||
+                                      (!force_nv_bf && dg_nv_ok && allow_nv_f16_moe_ && p.num_rows >= 64u);
+
             BufferView x_half_v{}, row_sc_v{};
             bool f16_per_tok = false;
             bool use_mx_f16  = false;
             bool use_nv_f16  = false;
-            const bool mx_f16_ok = allow_mx_half_fp8_ && is_mx &&
-                                   (p.num_rows >= 64u || (p.num_rows >= 17u && p.num_rows <= 32u && r32_moe_mode_ == R32MoeMode::MxF16M32));
-            if (mx_f16_ok ||
-                (!is_mx && allow_fast_nv_nax_ && allow_nv_f16_moe_ && use_bm64)) {
+            const bool r64_mx_no_f16 = is_mx && is_r64_range &&
+                (r64_moe_mode_ == R64MoeMode::Auto ||
+                 r64_moe_mode_ == R64MoeMode::NaxM32 ||
+                 r64_moe_mode_ == R64MoeMode::NaxM64);
+            const bool mx_f16_ok = allow_mx_half_fp8_ && is_mx && !r64_mx_no_f16 &&
+                                   (p.num_rows >= 64u ||
+                                    (is_r64_range && (r64_moe_mode_ == R64MoeMode::MxF16M32 || r64_moe_mode_ == R64MoeMode::MxF16M64)) ||
+                                    (p.num_rows >= 17u && p.num_rows <= 32u && r32_moe_mode_ == R32MoeMode::MxF16M32));
+            if (mx_f16_ok || want_nv_f16) {
                 if ((H & 7u) == 0u &&
                     alloc_nax_scratch(s, uint64_t(p.num_rows) * H * sizeof(uint16_t),
                                       uint64_t(p.num_rows) * sizeof(float), &x_half_v, &row_sc_v)) {
                     use_mx_f16  = is_mx;
                     use_nv_f16  = !is_mx;
                     f16_per_tok = true;
-                } else if (alloc_nax_scratch(s, 0ULL, uint64_t(P) * sizeof(float), nullptr, &row_sc_v)) {
-                    use_mx_f16 = is_mx;
-                    use_nv_f16 = !is_mx;
+                } else if (mx_f16_ok && alloc_nax_scratch(s, 0ULL, uint64_t(P) * sizeof(float), nullptr, &row_sc_v)) {
+                    use_mx_f16 = true;
                 }
             }
-            static const int kMoeM96Mode = []() {
-                if (const char* s = std::getenv("DYNAMO_MOE_M96")) return std::atoi(s);
-                return 1; // 1=BM96 LD64 (16 KiB, 2 TGs/core), 0=disable (BM=64)
-            }();
-            static const uint32_t kMoeM96MinT = []() -> uint32_t {
-                if (const char* s = std::getenv("DYNAMO_MOE_M96_MIN_T")) return uint32_t(std::strtoul(s, nullptr, 10));
-                return 768u;
-            }();
-            static const uint32_t kMoeGxSwz = []() -> uint32_t {
-                if (const char* s = std::getenv("DYNAMO_MOE_GX")) return uint32_t(std::strtoul(s, nullptr, 10));
-                return 32u;
-            }();
-            const bool use_bm96_nv = (!is_mx && allow_fast_nv_nax_ && !use_nv_f16 && kMoeM96Mode != 0 &&
-                                      p.num_rows >= kMoeM96MinT && (H & 63u) == 0u && (I & 63u) == 0u &&
-                                      is_aligned16(p.mlp_in));
-            const bool use_bm96_mx = (use_mx_f16 && kMoeM96Mode != 0 && p.num_rows >= kMoeM96MinT);
-            const bool use_bm96    = use_bm96_nv || use_bm96_mx;
-            const uint32_t tile_m  = use_bm96 ? 96u : (use_bm64 ? 64u : (use_bm16 ? 16u : 32u));
-            const uint32_t gx_swz  = use_bm96 ? kMoeGxSwz : 0u;
+
+            uint32_t nv_f16_bm = 0u;
+            if (use_nv_f16) {
+                if (is_r64_range && r64_moe_mode_ == R64MoeMode::NaxF16M64) nv_f16_bm = 64u;
+                else if (prefill_moe_mode_ == PrefillMoeMode::F16M64)       nv_f16_bm = 64u;
+                else if (prefill_moe_mode_ == PrefillMoeMode::F16M96)       nv_f16_bm = 96u;
+                else if (prefill_moe_mode_ == PrefillMoeMode::F16M128)      nv_f16_bm = 128u;
+                else if (kMoeM128Mode != 0 && p.num_rows >= kMoeM128MinT)   nv_f16_bm = 128u;
+                else if (kMoeM96Mode != 0 && p.num_rows >= kMoeM96MinT)     nv_f16_bm = 96u;
+                else nv_f16_bm = 64u;
+            }
+            const bool use_bm128_nv = (dg_nv_ok && !use_nv_f16 &&
+                                       (prefill_moe_mode_ == PrefillMoeMode::Bf16M128 ||
+                                        (prefill_moe_mode_ != PrefillMoeMode::Bf16M96 && kMoeM128Mode != 0 && p.num_rows >= kMoeM128MinT)));
+            const bool use_bm96_nv  = (dg_nv_ok && !use_nv_f16 && !use_bm128_nv &&
+                                       (prefill_moe_mode_ == PrefillMoeMode::Bf16M96 ||
+                                        (kMoeM96Mode != 0 && p.num_rows >= kMoeM96MinT)));
+            const bool use_dg64_nv  = (dg_nv_ok && !use_nv_f16 && !use_bm128_nv && !use_bm96_nv &&
+                                       ((is_r64_range && (r64_moe_mode_ == R64MoeMode::NaxDgM64 || r64_moe_mode_ == R64MoeMode::Auto)) ||
+                                        (!is_r64_range && p.num_rows >= 65u)));
+            const bool use_dg_nv    = use_bm128_nv || use_bm96_nv || use_dg64_nv || use_nv_f16;
+
+            const bool use_bm128_mx = (use_mx_f16 &&
+                                       (prefill_moe_mode_ == PrefillMoeMode::MxF16M128 ||
+                                        (prefill_moe_mode_ != PrefillMoeMode::MxF16M96 && kMoeM128Mode != 0 && p.num_rows >= kMoeM128MinT)));
+            const bool use_bm96_mx  = (use_mx_f16 && !use_bm128_mx &&
+                                       (prefill_moe_mode_ == PrefillMoeMode::MxF16M96 ||
+                                        (kMoeM96Mode != 0 && p.num_rows >= kMoeM96MinT)));
+
+            const uint32_t tile_m   = use_nv_f16 ? nv_f16_bm
+                                    : ((use_bm128_nv || use_bm128_mx) ? 128u
+                                       : ((use_bm96_nv || use_bm96_mx) ? 96u
+                                          : ((use_dg64_nv || use_bm64) ? 64u : (use_bm16 ? 16u : 32u))));
+            const uint32_t gx_swz   = (use_dg_nv || use_bm128_mx || use_bm96_mx) ? kMoeGxSwz : 0u;
             const uint32_t max_tiles = std::min(P, ceil_div(P, tile_m) + E);
-            const bool nv_bn128      = (!is_mx && allow_fast_nv_nax_ && !use_nv_f16 && use_bm64 && !use_bm96_nv);
-            const bool mx_bn128_dn   = (use_mx_f16 && (use_bm64 || use_bm96_mx));
+            const bool nv_bn128      = (!is_mx && allow_fast_nv_nax_ && !use_dg_nv && use_bm64);
+            const bool mx_bn128_dn   = (use_mx_f16 && (use_bm64 || use_bm96_mx || use_bm128_mx));
             const uint32_t grid_x_gu = ceil_div(I, (use_mx_f16 || nv_bn128) ? 64u : 32u);
             const uint32_t grid_x_dn = ceil_div(H, (nv_bn128 || mx_bn128_dn) ? 128u : 64u);
 
@@ -1436,11 +1599,13 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                 }
                 s.stage_barrier(StageBarrier::DispatchToDispatch);
 
-                const uint32_t mx_tg = use_bm96_mx ? 192u : (use_bm64 ? 128u : 64u);
-                const MetalPipeline& mx_gu_p = use_bm96_mx ? p_nax_mx_moe_gu_f16_96_
-                                                           : (use_bm64 ? p_nax_mx_moe_gu_f16_64_ : p_nax_mx_moe_gu_f16_32_);
-                const MetalPipeline& mx_dn_p = use_bm96_mx ? p_nax_mx_moe_dn_f16_96_
-                                                           : (use_bm64 ? p_nax_mx_moe_dn_f16_64_ : p_nax_mx_moe_dn_f16_32_);
+                const uint32_t mx_tg = use_bm128_mx ? 256u : (use_bm96_mx ? 192u : (use_bm64 ? 128u : 64u));
+                const MetalPipeline& mx_gu_p = use_bm128_mx ? p_nax_mx_moe_gu_f16_128_
+                                                            : (use_bm96_mx ? p_nax_mx_moe_gu_f16_96_
+                                                                           : (use_bm64 ? p_nax_mx_moe_gu_f16_64_ : p_nax_mx_moe_gu_f16_32_));
+                const MetalPipeline& mx_dn_p = use_bm128_mx ? p_nax_mx_moe_dn_f16_128_
+                                                            : (use_bm96_mx ? p_nax_mx_moe_dn_f16_96_
+                                                                           : (use_bm64 ? p_nax_mx_moe_dn_f16_64_ : p_nax_mx_moe_dn_f16_32_));
                 MxMoeNaxParams mp{p.num_rows, E, K, H, I,
                                   (f16_per_tok ? 2u : 0u) | ((gx_swz > 0u) ? 8u : 0u),
                                   kMlpGateSoftcap, kMlpUpSoftcap, tcap, {gx_swz, 0, 0}};
@@ -1477,22 +1642,7 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
             }
 
             if (use_nv_f16) {
-                MoeNaxParams xgp{};
-                xgp.num_rows    = p.num_rows;
-                xgp.num_experts = E;
-                xgp.topk        = K;
-                xgp.hidden_size = H;
-                if (f16_per_tok) {
-                    BufferView xbufs[4] = {x_half_v, pairs_v, off_v, ypair_v};
-                    s.dispatch_threadgroups(p_moe_gather_x_sorted_, ceil_div(P, 8u), 1u, 1u,
-                                            256u, 1u, 1u, xbufs, 4u, &xgp, sizeof(xgp));
-                } else {
-                    BufferView xbufs[5] = {p.mlp_in, pairs_v, off_v, ypair_v, row_sc_v};
-                    s.dispatch_threadgroups(p_moe_gather_x_sorted_f16_, ceil_div(P, 8u), 1u, 1u,
-                                            256u, 1u, 1u, xbufs, 5u, &xgp, sizeof(xgp));
-                }
-                s.stage_barrier(StageBarrier::DispatchToDispatch);
-
+                // Direct-gather `half` NVFP4 NAX (`BM ∈ {64, 96, 128}`): ZERO `gather_x_sorted` SLC thrash!
                 MoeNaxParams np{};
                 np.num_rows    = p.num_rows;
                 np.num_experts = E;
@@ -1500,20 +1650,27 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                 np.hidden_size = H;
                 np.inter_size  = I;
                 np.flags       = ((p.w13.amax.size >= uint64_t(E) * 2ULL * sizeof(float)) ? 1u : 0u)
-                               | (f16_per_tok ? 2u : 0u);
+                               | 2u
+                               | ((gx_swz > 0u) ? 8u : 0u);
                 np.outer_denom = (p.w13.outer_denom > 0.0f) ? p.w13.outer_denom : kNvfp4OuterDenom;
                 np.gate_cap    = kMlpGateSoftcap;
                 np.up_cap      = kMlpUpSoftcap;
                 np.max_tiles   = tcap;
                 np.pad[0]      = gx_swz;
 
+                const uint32_t nv_tg = (nv_f16_bm == 128u) ? 256u : ((nv_f16_bm == 96u) ? 192u : 128u);
+                const MetalPipeline& nv_gu_p = (nv_f16_bm == 128u) ? p_nax_nv_moe_gu_f16_128_
+                                             : ((nv_f16_bm == 96u) ? p_nax_nv_moe_gu_f16_96_ : p_nax_nv_moe_gu_f16_64_);
+                const MetalPipeline& nv_dn_p = (nv_f16_bm == 128u) ? p_nax_nv_moe_dn_f16_128_
+                                             : ((nv_f16_bm == 96u) ? p_nax_nv_moe_dn_f16_96_ : p_nax_nv_moe_dn_f16_64_);
+
                 BufferView gu_bufs[11] = {
-                    ypair_v, pairs_v, off_v, tiles_v,
+                    x_half_v, pairs_v, off_v, tiles_v,
                     p.w13.data, p.w13.scales, or_dummy(p.w13.amax, dummy),
                     p.expert_wts, mid_view, tile_map, row_sc_v
                 };
-                s.dispatch_threadgroups_indirect(p_nax_nv_moe_gu_f16_64_,
-                                                 nax_ind.gpu_addr, 128u, 1u, 1u,
+                s.dispatch_threadgroups_indirect(nv_gu_p,
+                                                 nax_ind.gpu_addr, nv_tg, 1u, 1u,
                                                  gu_bufs, 11u, &np, sizeof(np));
                 s.stage_barrier(StageBarrier::DispatchToDispatch);
 
@@ -1522,8 +1679,8 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                     mid_view, pairs_v, off_v, tiles_v,
                     p.w2.data, p.w2.scales, or_dummy(p.w2.amax, dummy), ypair_v, tile_map
                 };
-                s.dispatch_threadgroups_indirect(p_nax_nv_moe_dn_f16_64_,
-                                                 nax_ind.gpu_addr + 16ULL, 128u, 1u, 1u,
+                s.dispatch_threadgroups_indirect(nv_dn_p,
+                                                 nax_ind.gpu_addr + 16ULL, nv_tg, 1u, 1u,
                                                  dn_bufs, 9u, &np, sizeof(np));
                 s.stage_barrier(StageBarrier::DispatchToDispatch);
 
@@ -1536,8 +1693,8 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                 return;
             }
 
-            // Gather `x [T, H]` -> `x_sorted [valid_pairs, H]` (SKIPPED for `use_bm96_nv`: direct `mlp_in` gather!)
-            if (!use_bm96_nv) {
+            // Gather `x [T, H]` -> `x_sorted [valid_pairs, H]` (SKIPPED for direct-gather `use_dg_nv`!)
+            if (!use_dg_nv) {
                 MoeNaxParams xgp{};
                 xgp.num_rows    = p.num_rows;
                 xgp.num_experts = E;
@@ -1564,30 +1721,39 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                 np.max_tiles   = tcap;
                 np.pad[0]      = gx_swz;
 
-                const bool use_nv_fast32 = (!use_bm96_nv && !use_bm64 && !use_bm16 &&
-                                            p.num_rows <= 32u && r32_moe_mode_ == R32MoeMode::NaxFastM32);
-                const uint32_t nv_tg = use_bm96_nv ? 192u : (use_bm16 ? 64u : 128u);
-                const MetalPipeline& nv_gu_p = use_bm96_nv
-                                             ? p_nax_nv_moe_gu_96_
-                                             : (use_bm16
-                                                ? p_nv_nax_gu_16_
-                                                : (use_nv_fast32
-                                                   ? p_nax_nv_moe_gu_fast32_
-                                                   : (!allow_fast_nv_nax_
-                                                      ? (use_bm64 ? p_nv_nax_gu_64_ : p_nv_nax_gu_)
-                                                      : (use_bm64 ? p_nax_nv_moe_gu_64_ : p_nax_nv_moe_gu_32_))));
-                const MetalPipeline& nv_dn_p = use_bm96_nv
-                                             ? p_nax_nv_moe_dn_96_
-                                             : (use_bm16
-                                                ? p_nv_nax_dn_16_
-                                                : (use_nv_fast32
-                                                   ? p_nax_nv_moe_dn_fast32_
-                                                   : (!allow_fast_nv_nax_
-                                                      ? (use_bm64 ? p_nv_nax_dn_64_ : p_nv_nax_dn_)
-                                                      : (use_bm64 ? p_nax_nv_moe_dn_64_ : p_nax_nv_moe_dn_32_))));
+                const bool use_nv_fast32 = (!use_dg_nv && !use_bm64 && !use_bm16 &&
+                                            ((p.num_rows <= 32u && r32_moe_mode_ == R32MoeMode::NaxFastM32) ||
+                                             (is_r64_range && r64_moe_mode_ == R64MoeMode::NaxFastM32)));
+                const uint32_t nv_tg = use_bm128_nv ? 256u : (use_bm96_nv ? 192u : (use_bm16 ? 64u : 128u));
+                const MetalPipeline& nv_gu_p = use_bm128_nv
+                                             ? p_nax_nv_moe_gu_128_
+                                             : (use_bm96_nv
+                                                ? p_nax_nv_moe_gu_96_
+                                                : (use_dg64_nv
+                                                   ? p_nax_nv_moe_gu_dg64_
+                                                   : (use_bm16
+                                                      ? p_nv_nax_gu_16_
+                                                      : (use_nv_fast32
+                                                         ? p_nax_nv_moe_gu_fast32_
+                                                         : (!allow_fast_nv_nax_
+                                                            ? (use_bm64 ? p_nv_nax_gu_64_ : p_nv_nax_gu_)
+                                                            : (use_bm64 ? p_nax_nv_moe_gu_64_ : p_nax_nv_moe_gu_32_))))));
+                const MetalPipeline& nv_dn_p = use_bm128_nv
+                                             ? p_nax_nv_moe_dn_128_
+                                             : (use_bm96_nv
+                                                ? p_nax_nv_moe_dn_96_
+                                                : (use_dg64_nv
+                                                   ? p_nax_nv_moe_dn_dg64_
+                                                   : (use_bm16
+                                                      ? p_nv_nax_dn_16_
+                                                      : (use_nv_fast32
+                                                         ? p_nax_nv_moe_dn_fast32_
+                                                         : (!allow_fast_nv_nax_
+                                                            ? (use_bm64 ? p_nv_nax_dn_64_ : p_nv_nax_dn_)
+                                                            : (use_bm64 ? p_nax_nv_moe_dn_64_ : p_nax_nv_moe_dn_32_))))));
 
                 BufferView gu_bufs[10] = {
-                    use_bm96_nv ? p.mlp_in : ypair_v, pairs_v, off_v, tiles_v,
+                    use_dg_nv ? p.mlp_in : ypair_v, pairs_v, off_v, tiles_v,
                     p.w13.data, p.w13.scales, or_dummy(p.w13.amax, dummy),
                     p.expert_wts, mid_view, tile_map
                 };
@@ -1739,15 +1905,20 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
         return;
     }
 
-    // C. Multi-Row Rows-Exact Verify (`R = 2..16`) & Continuous Batched Decode / Verify (`R = 17..32` Union32!):
-    const uint32_t step_r = (p.num_rows <= 16u) ? 16u : 32u;
+    // C. Multi-Row Rows-Exact Verify (`R = 2..16`) & Continuous Batched Decode / Verify (`R = 17..32` Union32, `R = 33..64` Union64!):
+    const uint32_t step_r = (p.num_rows <= 16u) ? 16u : ((p.num_rows <= 32u) ? 32u : 64u);
     for (uint32_t r0 = 0u; r0 < p.num_rows; r0 += step_r) {
         const uint32_t r_chunk = std::min(step_r, p.num_rows - r0);
-        const bool use_u32     = (r_chunk > 16u);
+        const bool use_u64     = (r_chunk > 32u);
+        const bool use_u32     = (r_chunk > 16u && r_chunk <= 32u);
         const uint32_t u_slot  = (aux_ring_idx_++) & 7u;
         BufferView union_tbl{};
         BufferView ind_args{};
-        if (use_u32) {
+        if (use_u64) {
+            const uint64_t u64_off = 4194304ULL + uint64_t(u_slot) * 49152ULL;
+            union_tbl = moe_aux_buf_.view(u64_off, 40976ULL);
+            ind_args  = moe_aux_buf_.view(u64_off + 40976ULL, 32ULL); // 16-byte aligned!
+        } else if (use_u32) {
             const uint64_t u32_off = 425984ULL + uint64_t(u_slot) * 12288ULL;
             union_tbl = moe_aux_buf_.view(u32_off, 10256ULL);
             ind_args  = moe_aux_buf_.view(u32_off + 10256ULL, 32ULL); // 16-byte aligned!
@@ -1766,14 +1937,20 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
         BufferView out_sub = p.out_moe.slice(uint64_t(r0) * H * sizeof(uint16_t), uint64_t(r_chunk) * H * sizeof(uint16_t));
 
         // `NR=1` (`72 / 144`) + `split_union_w4` achieves `506.1 GB/s` (`37.12 ms`) on B=16 AND `435+ GB/s` on R=4..16 verify!
-        const uint32_t max_w_ov = (use_u32 && r32_moe_mode_ == R32MoeMode::Union32W4) ? 4u : 0u;
+        uint32_t max_w_ov = 0u;
+        if (use_u64) {
+            if (r64_moe_mode_ == R64MoeMode::Union64W4 || (is_mx && r64_moe_mode_ == R64MoeMode::Auto)) max_w_ov = 4u;
+            else if (r64_moe_mode_ == R64MoeMode::Union64W8) max_w_ov = 8u;
+        } else if (use_u32 && r32_moe_mode_ == R32MoeMode::Union32W4) {
+            max_w_ov = 4u;
+        }
         MoeBuildUnionParams bp{r_chunk, E, K, ceil_div(I, 16u), ceil_div(H, 16u), {max_w_ov, 0, 0}};
         BufferView ubufs[3] = {ids_sub, union_tbl, ind_args};
-        s.dispatch_threadgroups(use_u32 ? p_moe_build_union32_ : p_moe_build_union_,
+        s.dispatch_threadgroups(use_u64 ? p_moe_build_union64_ : (use_u32 ? p_moe_build_union32_ : p_moe_build_union_),
                                 1u, 1u, 1u, 128u, 1u, 1u, ubufs, 3u, &bp, sizeof(bp));
         s.stage_barrier(StageBarrier::DispatchToDispatch);
 
-        if (!use_u32 && r_chunk >= 5u) {
+        if (!use_u64 && !use_u32 && r_chunk >= 5u) {
             const uint64_t split_off = 393216ULL + uint64_t((aux_ring_idx_++) & 7u) * 4096ULL;
             BufferView split_tbl = moe_aux_buf_.view(split_off, 3088ULL);
             BufferView split_ind = moe_aux_buf_.view(split_off + 3104ULL, 32ULL);
@@ -1786,14 +1963,19 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
 
         // Empirical M5 Max ABBA winner for NVFP4 & MXFP8 R=17..32: `union32_r4` (`s_buf[384]`, 6 KiB -> 5 TGs/core,
         // 1.13x-1.35x faster than BM=16/32 NAX, 5.4% faster than `union32_r8`, AND 0-bit-diff rows-exact!).
+        const bool u64_r8 = use_u64 && (r64_moe_mode_ == R64MoeMode::Union64R8 || r64_moe_mode_ == R64MoeMode::Union64W8);
         const bool u32_r8 = use_u32 && (r32_moe_mode_ == R32MoeMode::Union32R8);
         if (!is_mx) {
-            const MetalPipeline& w13_p = use_u32
-                ? (u32_r8 ? p_nv_w13_union32_r8_ : p_nv_w13_union32_r4_)
-                : ((r_chunk <= 4u) ? p_nv_w13_union_r4_ : ((r_chunk <= 8u) ? p_nv_w13_union_r8_ : p_nv_w13_union_));
-            const MetalPipeline& w2_p  = use_u32
-                ? (u32_r8 ? p_nv_w2_union32_r8_  : p_nv_w2_union32_r4_)
-                : ((r_chunk <= 4u) ? p_nv_w2_union_r4_  : ((r_chunk <= 8u) ? p_nv_w2_union_r8_  : p_nv_w2_union_));
+            const MetalPipeline& w13_p = use_u64
+                ? (u64_r8 ? p_nv_w13_union64_r8_ : p_nv_w13_union64_r4_)
+                : (use_u32
+                    ? (u32_r8 ? p_nv_w13_union32_r8_ : p_nv_w13_union32_r4_)
+                    : ((r_chunk <= 4u) ? p_nv_w13_union_r4_ : ((r_chunk <= 8u) ? p_nv_w13_union_r8_ : p_nv_w13_union_)));
+            const MetalPipeline& w2_p  = use_u64
+                ? (u64_r8 ? p_nv_w2_union64_r8_  : p_nv_w2_union64_r4_)
+                : (use_u32
+                    ? (u32_r8 ? p_nv_w2_union32_r8_  : p_nv_w2_union32_r4_)
+                    : ((r_chunk <= 4u) ? p_nv_w2_union_r4_  : ((r_chunk <= 8u) ? p_nv_w2_union_r8_  : p_nv_w2_union_)));
             MoeSimtParams sp{};
             sp.num_rows    = r_chunk;
             sp.num_experts = E;
@@ -1835,12 +2017,16 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                                         128u, 1u, 1u, dn_bufs, 11u, &sp, sizeof(sp));
             }
         } else {
-            const MetalPipeline& w13_p = use_u32
-                ? (u32_r8 ? p_mx_w13_union32_r8_ : p_mx_w13_union32_r4_)
-                : ((r_chunk <= 4u) ? p_mx_w13_union_r4_ : ((r_chunk <= 8u) ? p_mx_w13_union_r8_ : p_mx_w13_union_));
-            const MetalPipeline& w2_p  = use_u32
-                ? (u32_r8 ? p_mx_w2_union32_r8_  : p_mx_w2_union32_r4_)
-                : ((r_chunk <= 4u) ? p_mx_w2_union_r4_  : ((r_chunk <= 8u) ? p_mx_w2_union_r8_  : p_mx_w2_union_));
+            const MetalPipeline& w13_p = use_u64
+                ? (u64_r8 ? p_mx_w13_union64_r8_ : p_mx_w13_union64_r4_)
+                : (use_u32
+                    ? (u32_r8 ? p_mx_w13_union32_r8_ : p_mx_w13_union32_r4_)
+                    : ((r_chunk <= 4u) ? p_mx_w13_union_r4_ : ((r_chunk <= 8u) ? p_mx_w13_union_r8_ : p_mx_w13_union_)));
+            const MetalPipeline& w2_p  = use_u64
+                ? (u64_r8 ? p_mx_w2_union64_r8_  : p_mx_w2_union64_r4_)
+                : (use_u32
+                    ? (u32_r8 ? p_mx_w2_union32_r8_  : p_mx_w2_union32_r4_)
+                    : ((r_chunk <= 4u) ? p_mx_w2_union_r4_  : ((r_chunk <= 8u) ? p_mx_w2_union_r8_  : p_mx_w2_union_)));
             MxMoeSimtParams mp{};
             mp.num_rows    = r_chunk;
             mp.num_experts = E;
@@ -1922,8 +2108,9 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
     const uint32_t I = kIntermediateSize;
     const uint32_t E = kNumExperts;
     const uint32_t K = kTopKExperts;
-    const uint32_t R = std::min(p.num_rows, 32u);
-    const bool use_u32 = (R > 16u);
+    const uint32_t R = std::min(p.num_rows, 64u);
+    const bool use_u64 = (R > 32u);
+    const bool use_u32 = (R > 16u && R <= 32u);
 
     const uint32_t ring_rows = (p.mlp_conv_ring.size >= 3ULL * H * sizeof(uint16_t))
                              ? uint32_t(p.mlp_conv_ring.size / (H * sizeof(uint16_t)))
@@ -1997,7 +2184,11 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
         const uint32_t u_slot = (aux_ring_idx_++) & 7u;
         BufferView exl_union{};
         BufferView exl_ind{};
-        if (use_u32) {
+        if (use_u64) {
+            const uint64_t u64_off = 4194304ULL + uint64_t(u_slot) * 49152ULL;
+            exl_union = moe_aux_buf_.view(u64_off, 40976ULL);
+            exl_ind   = moe_aux_buf_.view(u64_off + 40976ULL, 32ULL);
+        } else if (use_u32) {
             const uint64_t u32_off = 425984ULL + uint64_t(u_slot) * 12288ULL;
             exl_union = moe_aux_buf_.view(u32_off, 10256ULL);
             exl_ind   = moe_aux_buf_.view(u32_off + 10256ULL, 32ULL);
@@ -2008,18 +2199,22 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
             exl_ind   = u_pool.slice(3104ULL, 32ULL);
         }
         BufferView ctr_u = moe_aux_buf_.view(40960ULL + uint64_t(u_slot) * 1024ULL, 1024ULL);
-        MoeBuildUnionParams bp{R, E, K, I / 128u, H / 128u, {use_u32 ? 4u : 0u, 0u, 0u}};
+        MoeBuildUnionParams bp{R, E, K, I / 128u, H / 128u, {(use_u64 || use_u32) ? 4u : 0u, 0u, 0u}};
         BufferView ubufs[3] = {p.expert_ids, exl_union, exl_ind};
-        s.dispatch_threadgroups(use_u32 ? p_moe_build_union32_ : p_moe_build_union_,
+        s.dispatch_threadgroups(use_u64 ? p_moe_build_union64_ : (use_u32 ? p_moe_build_union32_ : p_moe_build_union_),
                                 1u, 1u, 1u, 128u, 1u, 1u, ubufs, 3u, &bp, sizeof(bp));
         s.stage_barrier(StageBarrier::DispatchToDispatch);
 
-        const MetalPipeline& w13_p = use_u32
-            ? (w13_k3 ? p_exl3_w13_union32_k3_r4_ : p_exl3_w13_union32_k2_r4_)
-            : (w13_k3 ? p_exl3_w13_union_k3_r4_   : p_exl3_w13_union_k2_r4_);
-        const MetalPipeline& w2_p  = use_u32
-            ? (w2_k3  ? p_exl3_w2_union32_k3_r4_  : p_exl3_w2_union32_k2_r4_)
-            : (w2_k3  ? p_exl3_w2_union_k3_r4_    : p_exl3_w2_union_k2_r4_);
+        const MetalPipeline& w13_p = use_u64
+            ? (w13_k3 ? p_exl3_w13_union64_k3_r4_ : p_exl3_w13_union64_k2_r4_)
+            : (use_u32
+                ? (w13_k3 ? p_exl3_w13_union32_k3_r4_ : p_exl3_w13_union32_k2_r4_)
+                : (w13_k3 ? p_exl3_w13_union_k3_r4_   : p_exl3_w13_union_k2_r4_));
+        const MetalPipeline& w2_p  = use_u64
+            ? (w2_k3  ? p_exl3_w2_union64_k3_r4_  : p_exl3_w2_union64_k2_r4_)
+            : (use_u32
+                ? (w2_k3  ? p_exl3_w2_union32_k3_r4_  : p_exl3_w2_union32_k2_r4_)
+                : (w2_k3  ? p_exl3_w2_union_k3_r4_    : p_exl3_w2_union_k2_r4_));
 
         BufferView gu_bufs[7] = {x_rot_v, p.expert_wts, exl_union, p.w13.data, p.w13.scales, p.w2.amax, mid_view};
         s.dispatch_threadgroups_indirect(w13_p, exl_ind.gpu_addr, 512u, 1u, 1u, gu_bufs, 7u, &ep, sizeof(ep));
@@ -2044,9 +2239,19 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
     BufferView union_tbl = p.union_table;
     uint64_t   ind_addr  = p.indirect_grid_gpu_addr;
 
-    // For R > 16 (UnionEntry32 format) always build our 32-row union table into internal aux ring;
+    // For R > 32 (UnionEntry64) / R = 17..32 (UnionEntry32) build into internal aux ring;
     // for R = 2..16 keep caller's pre-built `union_table` (with fallback if omitted) + w4 split!
-    if (use_u32) {
+    if (use_u64) {
+        const uint32_t u_slot  = (aux_ring_idx_++) & 7u;
+        const uint64_t u64_off = 4194304ULL + uint64_t(u_slot) * 49152ULL;
+        union_tbl = moe_aux_buf_.view(u64_off, 40976ULL);
+        BufferView ind_v = moe_aux_buf_.view(u64_off + 40976ULL, 32ULL);
+        ind_addr = ind_v.gpu_addr;
+        MoeBuildUnionParams bp{R, E, K, ceil_div(I, 16u), ceil_div(H, 16u), {0, 0, 0}};
+        BufferView ubufs[3] = {p.expert_ids, union_tbl, ind_v};
+        s.dispatch_threadgroups(p_moe_build_union64_, 1u, 1u, 1u, 128u, 1u, 1u, ubufs, 3u, &bp, sizeof(bp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    } else if (use_u32) {
         const uint32_t u_slot  = (aux_ring_idx_++) & 7u;
         const uint64_t u32_off = 425984ULL + uint64_t(u_slot) * 12288ULL;
         union_tbl = moe_aux_buf_.view(u32_off, 10256ULL);
@@ -2066,7 +2271,7 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
         s.dispatch_threadgroups(p_moe_build_union_, 1u, 1u, 1u, 128u, 1u, 1u, ubufs, 3u, &bp, sizeof(bp));
         s.stage_barrier(StageBarrier::DispatchToDispatch);
     }
-    if (!use_u32 && R >= 5u && union_tbl.valid() && ind_addr != 0ULL) {
+    if (!use_u64 && !use_u32 && R >= 5u && union_tbl.valid() && ind_addr != 0ULL) {
         // Split UnionTable entries with >4 rows (`U <= 24`) / >8 rows (`U <= 44`) into parallel chunks (< 1.5 us)!
         const uint64_t split_off = 393216ULL + uint64_t((aux_ring_idx_++) & 7u) * 4096ULL;
         BufferView split_tbl = moe_aux_buf_.view(split_off, 3088ULL);
@@ -2126,12 +2331,16 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
             return;
         }
 
-        const MetalPipeline& w13_p = use_u32
-            ? p_nv_w13_union32_r4_
-            : ((R <= 4u) ? p_nv_w13_union_r4_ : ((R <= 8u) ? p_nv_w13_union_r8_ : p_nv_w13_union_));
-        const MetalPipeline& w2_p  = use_u32
-            ? p_nv_w2_union32_r4_
-            : ((R <= 4u) ? p_nv_w2_union_r4_  : ((R <= 8u) ? p_nv_w2_union_r8_  : p_nv_w2_union_));
+        const MetalPipeline& w13_p = use_u64
+            ? p_nv_w13_union64_r4_
+            : (use_u32
+                ? p_nv_w13_union32_r4_
+                : ((R <= 4u) ? p_nv_w13_union_r4_ : ((R <= 8u) ? p_nv_w13_union_r8_ : p_nv_w13_union_)));
+        const MetalPipeline& w2_p  = use_u64
+            ? p_nv_w2_union64_r4_
+            : (use_u32
+                ? p_nv_w2_union32_r4_
+                : ((R <= 4u) ? p_nv_w2_union_r4_  : ((R <= 8u) ? p_nv_w2_union_r8_  : p_nv_w2_union_)));
         BufferView gu_bufs[7] = {
             p.mlp_in, p.expert_wts, union_tbl,
             p.w13.data, p.w13.scales, or_dummy(p.w13.amax, dummy), mid_view
@@ -2206,12 +2415,16 @@ void MoeDispatcher::encode_moe_fused_tail(MetalCommandStream& s, const MoeFusedT
             return;
         }
 
-        const MetalPipeline& w13_p = use_u32
-            ? p_mx_w13_union32_r4_
-            : ((R <= 4u) ? p_mx_w13_union_r4_ : ((R <= 8u) ? p_mx_w13_union_r8_ : p_mx_w13_union_));
-        const MetalPipeline& w2_p  = use_u32
-            ? p_mx_w2_union32_r4_
-            : ((R <= 4u) ? p_mx_w2_union_r4_  : ((R <= 8u) ? p_mx_w2_union_r8_  : p_mx_w2_union_));
+        const MetalPipeline& w13_p = use_u64
+            ? p_mx_w13_union64_r4_
+            : (use_u32
+                ? p_mx_w13_union32_r4_
+                : ((R <= 4u) ? p_mx_w13_union_r4_ : ((R <= 8u) ? p_mx_w13_union_r8_ : p_mx_w13_union_)));
+        const MetalPipeline& w2_p  = use_u64
+            ? p_mx_w2_union64_r4_
+            : (use_u32
+                ? p_mx_w2_union32_r4_
+                : ((R <= 4u) ? p_mx_w2_union_r4_  : ((R <= 8u) ? p_mx_w2_union_r8_  : p_mx_w2_union_)));
         BufferView gu_bufs[6] = {p.mlp_in, p.expert_wts, union_tbl, p.w13.data, p.w13.scales, mid_view};
         s.dispatch_threadgroups_indirect(w13_p, ind_addr,
                                          128u, 1u, 1u, gu_bufs, 6u, &mp, sizeof(mp));
