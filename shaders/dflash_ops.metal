@@ -19158,6 +19158,7 @@ kernel void dflash_build_block_ln1_kp0_int8_8sg_bk512_h16(
     alignas(16) threadgroup struct {
         float inv_rms[BM];
         float mask_inv;
+        float prev_anchor_inv;
         float sg_ss[8];
         union {
             bfloat A[BM * LD_A]; // 16,640 B (36 TGs < 40 cores!)
@@ -19216,19 +19217,33 @@ kernel void dflash_build_block_ln1_kp0_int8_8sg_bk512_h16(
         }
     } else {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint mr = sg_id; mr < rows; mr += 8u) {
-            const uint gm = m0 + mr, b = gm / sl, tl = gm - b * sl;
-            if (tl == 0u) {
-                device const bfloat* sp = anchor + ulong(b) * H;
-                float ss = 0.0f;
-                for (uint c = ln * 4u; c + 4u <= H; c += 128u) {
-                    const float4 vf = float4(*reinterpret_cast<device const bfloat4*>(sp + c));
-                    ss += dot(vf, vf);
+        for (uint mr = sg_id; mr <= rows; mr += 8u) {
+            if (mr < rows) {
+                const uint gm = m0 + mr, b = gm / sl, tl = gm - b * sl;
+                if (tl == 0u) {
+                    device const bfloat* sp = anchor + ulong(b) * H;
+                    float ss = 0.0f;
+                    for (uint c = ln * 4u; c + 4u <= H; c += 128u) {
+                        const float4 vf = float4(*reinterpret_cast<device const bfloat4*>(sp + c));
+                        ss += dot(vf, vf);
+                    }
+                    ss = simd_sum(ss);
+                    if (ln == 0u) tg_smem.inv_rms[mr] = rsqrt(ss / float(H) + eps);
+                } else if (ln == 0u) {
+                    tg_smem.inv_rms[mr] = tg_smem.mask_inv;
                 }
-                ss = simd_sum(ss);
-                if (ln == 0u) tg_smem.inv_rms[mr] = rsqrt(ss / float(H) + eps);
+            } else if (m0 > 0u && ((m0 - 1u) % sl) == 0u) {
+                const uint b1 = (m0 - 1u) / sl;
+                device const bfloat* sp1 = anchor + ulong(b1) * H;
+                float ss1 = 0.0f;
+                for (uint c = ln * 4u; c + 4u <= H; c += 128u) {
+                    const float4 vf = float4(*reinterpret_cast<device const bfloat4*>(sp1 + c));
+                    ss1 += dot(vf, vf);
+                }
+                ss1 = simd_sum(ss1);
+                if (ln == 0u) tg_smem.prev_anchor_inv = rsqrt(ss1 / float(H) + eps);
             } else if (ln == 0u) {
-                tg_smem.inv_rms[mr] = tg_smem.mask_inv;
+                tg_smem.prev_anchor_inv = tg_smem.mask_inv;
             }
         }
     }
@@ -19301,17 +19316,7 @@ kernel void dflash_build_block_ln1_kp0_int8_8sg_bk512_h16(
         float4 y = (bk0 + dk0) * x0;
         const uint t_local = (p.seq_len > 0u) ? (gm % p.seq_len) : gm;
         if (p.K_conv >= 2u && t_local > 0u) {
-            float ir1 = (mr > 0u) ? tg_smem.inv_rms[mr - 1u] : tg_smem.mask_inv;
-            if (mr == 0u && ((gm - 1u) % sl) == 0u) {
-                const uint b1 = (gm - 1u) / sl;
-                device const bfloat* sp1 = anchor + ulong(b1) * H;
-                float ss1 = 0.0f;
-                for (uint k = 0u; k < H; k += 4u) {
-                    const float4 vf = float4(*reinterpret_cast<device const bfloat4*>(sp1 + k));
-                    ss1 += dot(vf, vf);
-                }
-                ir1 = rsqrt(ss1 / float(H) + eps);
-            }
+            const float ir1 = (mr > 0u) ? tg_smem.inv_rms[mr - 1u] : tg_smem.prev_anchor_inv;
             const float4 x1  = float4(bfloat4(float4(*reinterpret_cast<device const bfloat4*>(src_row_ptr(gm - 1u) + c)) * ir1 * lw4));
             const float4 bk1 = float4(*reinterpret_cast<device const bfloat4*>(base_k + 1u * H + c));
             const float  dk1 = float(bfloat(tg_smem.u.e.kp[mr][gl * 4u + 1u]));

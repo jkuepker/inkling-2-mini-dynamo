@@ -66,6 +66,26 @@ void reroll_ring_2d(const uint8_t* src_canonical,
 
 } // namespace
 
+uint64_t compute_leaf_ring_snapshot_bytes(const SequenceKVState& slot,
+                                          const KVPoolGeometry& geom,
+                                          uint32_t prompt_len) noexcept {
+    if (prompt_len == 0) return 0ULL;
+    const uint32_t swa_rows          = std::min<uint32_t>(prompt_len, geom.swa_ring_cap);
+    const DSparkKVViews dv           = get_dspark_kv_views(slot);
+    const bool     has_dspark        = slot.dspark_kv_rings.valid() && slot.dspark_f_rnn_ring.valid() && dv.dspark_l1_cap > 0;
+    const uint32_t dspark_local_rows = has_dspark ? std::min<uint32_t>(prompt_len, dv.dspark_ring_cap) : 0u;
+    const uint32_t dspark_l1_rows    = has_dspark ? std::min<uint32_t>(prompt_len, dv.dspark_l1_cap) : 0u;
+
+    const uint64_t swa_bytes    = static_cast<uint64_t>(kNumLocalVisits) * swa_rows * geom.visit_token_bytes;
+    const uint64_t conv_bytes   = slot.conv_rings.valid() ? geom.conv_rings_bytes : 0ULL;
+    const uint64_t dspark_bytes = has_dspark
+        ? ((2ULL * dspark_local_rows + dspark_l1_rows) * (2ULL * kKVDim * sizeof(uint16_t)) +
+           geom.dspark_f_rnn_bytes)
+        : 0ULL;
+    const uint64_t hot_bytes    = slot.full_hot_bf16.valid() ? geom.full_hot_bf16_bytes : 0ULL;
+    return swa_bytes + conv_bytes + dspark_bytes + hot_bytes;
+}
+
 Status capture_leaf_ring_snapshot(const SequenceKVState& slot,
                                   const KVPoolGeometry& geom,
                                   MetalCommandStream& stream,
@@ -110,86 +130,66 @@ Status capture_leaf_ring_snapshot(const SequenceKVState& slot,
 
     uint8_t* dst_base = out_snap->payload.ptr;
 
-    // 1. Canonicalize 40 SWA-1024 visits: each visit has planes [Hk=8, ring_cap=1040, head_row_bytes]
-    if (swa_bytes > 0 && slot.swa_kv_rings.host_ptr != nullptr) {
+    const uint64_t plane_tok_bytes[4] = {
+        geom.k_data_tok_bytes,
+        geom.v_data_tok_bytes,
+        geom.k_scale_tok_bytes,
+        geom.v_scale_tok_bytes,
+    };
+    const uint64_t src_visit_bytes  = static_cast<uint64_t>(geom.swa_ring_cap) * geom.visit_token_bytes;
+    const uint64_t dst_visit_bytes  = static_cast<uint64_t>(swa_rows) * geom.visit_token_bytes;
+    const uint32_t swa_start_idx    = (prompt_len - swa_rows) % geom.swa_ring_cap;
+    const bool     contiguous_plane = (swa_start_idx == 0 && swa_rows == geom.swa_ring_cap);
+
+    auto copy_swa_range = [&](uint32_t lv_begin, uint32_t lv_end) noexcept {
+        if (swa_bytes == 0 || slot.swa_kv_rings.host_ptr == nullptr) return;
         const auto* src_swa = static_cast<const uint8_t*>(slot.swa_kv_rings.host_ptr);
         uint8_t*    dst_swa = dst_base;
-
-        const uint64_t plane_tok_bytes[4] = {
-            geom.k_data_tok_bytes,
-            geom.v_data_tok_bytes,
-            geom.k_scale_tok_bytes,
-            geom.v_scale_tok_bytes,
-        };
-        const uint64_t src_visit_bytes = static_cast<uint64_t>(geom.swa_ring_cap) * geom.visit_token_bytes;
-        const uint64_t dst_visit_bytes = static_cast<uint64_t>(swa_rows) * geom.visit_token_bytes;
-
-        const uint32_t swa_start_idx = (prompt_len - swa_rows) % geom.swa_ring_cap;
-        const bool     contiguous_plane = (swa_start_idx == 0 && swa_rows == geom.swa_ring_cap);
-
-        auto copy_visit_range = [&](uint32_t lv_begin, uint32_t lv_end) noexcept {
-            for (uint32_t lv = lv_begin; lv < lv_end; ++lv) {
-                const uint8_t* s_v = src_swa + static_cast<uint64_t>(lv) * src_visit_bytes;
-                uint8_t*       d_v = dst_swa + static_cast<uint64_t>(lv) * dst_visit_bytes;
-                if (contiguous_plane) {
-                    std::memcpy(d_v, s_v, static_cast<size_t>(dst_visit_bytes));
-                    continue;
-                }
-                for (int p = 0; p < 4; ++p) {
-                    if (plane_tok_bytes[p] == 0) continue;
-                    uint64_t head_row_bytes = plane_tok_bytes[p] / kNumKVHeads;
-                    for (uint32_t kvh = 0; kvh < kNumKVHeads; ++kvh) {
-                        unroll_ring_2d(s_v + static_cast<uint64_t>(kvh) * geom.swa_ring_cap * head_row_bytes,
-                                       geom.swa_ring_cap,
-                                       prompt_len,
-                                       swa_rows,
-                                       head_row_bytes,
-                                       d_v + static_cast<uint64_t>(kvh) * swa_rows * head_row_bytes);
-                    }
-                    s_v += static_cast<uint64_t>(geom.swa_ring_cap) * plane_tok_bytes[p];
-                    d_v += static_cast<uint64_t>(swa_rows) * plane_tok_bytes[p];
-                }
+        for (uint32_t lv = lv_begin; lv < lv_end; ++lv) {
+            const uint8_t* s_v = src_swa + static_cast<uint64_t>(lv) * src_visit_bytes;
+            uint8_t*       d_v = dst_swa + static_cast<uint64_t>(lv) * dst_visit_bytes;
+            if (contiguous_plane) {
+                std::memcpy(d_v, s_v, static_cast<size_t>(dst_visit_bytes));
+                continue;
             }
-        };
-
-#if defined(__APPLE__)
-        if (swa_bytes >= (16ULL * 1024 * 1024)) {
-            struct Ctx { decltype(copy_visit_range)* fn; } ctx{&copy_visit_range};
-            dispatch_apply_f(4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
-                             [](void* raw, size_t chunk_idx) {
-                                 auto* c = static_cast<Ctx*>(raw);
-                                 uint32_t b = static_cast<uint32_t>(chunk_idx) * 10u;
-                                 uint32_t e = std::min<uint32_t>(kNumLocalVisits, b + 10u);
-                                 (*c->fn)(b, e);
-                             });
-        } else {
-            copy_visit_range(0, kNumLocalVisits);
+            for (int p = 0; p < 4; ++p) {
+                if (plane_tok_bytes[p] == 0) continue;
+                const uint64_t head_row_bytes = plane_tok_bytes[p] / kNumKVHeads;
+                for (uint32_t kvh = 0; kvh < kNumKVHeads; ++kvh) {
+                    unroll_ring_2d(s_v + static_cast<uint64_t>(kvh) * geom.swa_ring_cap * head_row_bytes,
+                                   geom.swa_ring_cap,
+                                   prompt_len,
+                                   swa_rows,
+                                   head_row_bytes,
+                                   d_v + static_cast<uint64_t>(kvh) * swa_rows * head_row_bytes);
+                }
+                s_v += static_cast<uint64_t>(geom.swa_ring_cap) * plane_tok_bytes[p];
+                d_v += static_cast<uint64_t>(swa_rows) * plane_tok_bytes[p];
+            }
         }
-#else
-        copy_visit_range(0, kNumLocalVisits);
-#endif
-    }
+    };
 
-    // 2. Canonicalize 48x4 Short-Conv causal rings ([19, C] BF16 per stream)
-    if (conv_bytes > 0 && slot.conv_rings.host_ptr != nullptr) {
+    const uint32_t rr          = geom.conv_ring_rows; // 19
+    const uint32_t active_conv = std::min<uint32_t>(prompt_len, rr);
+    const uint64_t stream_row_bytes[4] = {
+        kKVDim * sizeof(uint16_t),      // k: 2048 B
+        kKVDim * sizeof(uint16_t),      // v: 2048 B
+        kHiddenSize * sizeof(uint16_t), // attn: 4608 B
+        kHiddenSize * sizeof(uint16_t), // mlp: 4608 B
+    };
+    const uint64_t conv_visit_bytes = static_cast<uint64_t>(rr) *
+        (stream_row_bytes[0] + stream_row_bytes[1] + stream_row_bytes[2] + stream_row_bytes[3]);
+
+    auto copy_conv_range = [&](uint32_t v_begin, uint32_t v_end) noexcept {
+        if (conv_bytes == 0 || slot.conv_rings.host_ptr == nullptr) return;
         const auto* src_conv = static_cast<const uint8_t*>(slot.conv_rings.host_ptr);
         uint8_t*    dst_conv = dst_base + swa_bytes;
-
-        const uint32_t rr = geom.conv_ring_rows; // 19
-        const uint32_t active_conv = std::min<uint32_t>(prompt_len, rr);
-        const uint64_t stream_row_bytes[4] = {
-            kKVDim * sizeof(uint16_t),      // k: 2048 B
-            kKVDim * sizeof(uint16_t),      // v: 2048 B
-            kHiddenSize * sizeof(uint16_t), // attn: 4608 B
-            kHiddenSize * sizeof(uint16_t), // mlp: 4608 B
-        };
-
-        uint64_t off = 0;
-        for (uint32_t v = 0; v < kNumVisits; ++v) {
+        uint64_t off = static_cast<uint64_t>(v_begin) * conv_visit_bytes;
+        const uint32_t pad_rows = rr - active_conv;
+        for (uint32_t v = v_begin; v < v_end; ++v) {
             for (int s = 0; s < 4; ++s) {
-                uint64_t rbytes = stream_row_bytes[s];
-                uint64_t sbytes = static_cast<uint64_t>(rr) * rbytes;
-                uint32_t pad_rows = rr - active_conv;
+                const uint64_t rbytes = stream_row_bytes[s];
+                const uint64_t sbytes = static_cast<uint64_t>(rr) * rbytes;
                 if (pad_rows > 0) {
                     std::memset(dst_conv + off, 0, static_cast<size_t>(pad_rows * rbytes));
                 }
@@ -202,53 +202,108 @@ Status capture_leaf_ring_snapshot(const SequenceKVState& slot,
                 off += sbytes;
             }
         }
-    }
+    };
 
-    // 3. Canonicalize DSpark persistent state (L0 & L2 1040-row rings + L1 UNBOUNDED linear + 64-row f_rnn ring)
-    if (dspark_bytes > 0 && slot.dspark_kv_rings.host_ptr != nullptr &&
-        slot.dspark_f_rnn_ring.host_ptr != nullptr) {
+    auto copy_dspark_part = [&](uint32_t part_id) noexcept {
+        if (dspark_bytes == 0 || slot.dspark_kv_rings.host_ptr == nullptr ||
+            slot.dspark_f_rnn_ring.host_ptr == nullptr) {
+            return;
+        }
         const auto* src_frnn = static_cast<const uint8_t*>(slot.dspark_f_rnn_ring.host_ptr);
         uint8_t*    dst_dsp  = dst_base + swa_bytes + conv_bytes;
         constexpr uint64_t kDsparkRowBytes = kKVDim * sizeof(uint16_t); // 2048 B
-
-        // L0 & L2 rings (4 planes: L0_K, L0_V, L2_K, L2_V)
         const BufferView local_planes[4] = {dv.kv_k[0], dv.kv_v[0], dv.kv_k[2], dv.kv_v[2]};
-        for (uint64_t p = 0; p < 4; ++p) {
-            const auto* s_p = static_cast<const uint8_t*>(local_planes[p].host_ptr);
-            uint8_t*    d_p = dst_dsp + p * dspark_local_rows * kDsparkRowBytes;
+        if (part_id < 4u) {
+            const auto* s_p = static_cast<const uint8_t*>(local_planes[part_id].host_ptr);
+            uint8_t*    d_p = dst_dsp + static_cast<uint64_t>(part_id) * dspark_local_rows * kDsparkRowBytes;
             unroll_ring_2d(s_p, dv.dspark_ring_cap, prompt_len, dspark_local_rows, kDsparkRowBytes, d_p);
+        } else if (part_id == 4u) {
+            if (dspark_l1_rows > 0) {
+                uint8_t* dst_l1_k = dst_dsp + 4ULL * dspark_local_rows * kDsparkRowBytes;
+                std::memcpy(dst_l1_k, dv.kv_k[1].host_ptr, static_cast<size_t>(dspark_l1_rows * kDsparkRowBytes));
+            }
+        } else if (part_id == 5u) {
+            if (dspark_l1_rows > 0) {
+                uint8_t* dst_l1_v = dst_dsp + (4ULL * dspark_local_rows + dspark_l1_rows) * kDsparkRowBytes;
+                std::memcpy(dst_l1_v, dv.kv_v[1].host_ptr, static_cast<size_t>(dspark_l1_rows * kDsparkRowBytes));
+            }
+        } else if (part_id == 6u) {
+            uint8_t* dst_frnn = dst_dsp + (4ULL * dspark_local_rows + 2ULL * dspark_l1_rows) * kDsparkRowBytes;
+            const uint32_t frnn_cap    = kDsparkFRnnRingLen; // 64
+            const uint32_t active_frnn = std::min<uint32_t>(prompt_len, frnn_cap);
+            const uint64_t frnn_rbytes = kHiddenSize * sizeof(uint16_t);
+            const uint32_t pad_frnn    = frnn_cap - active_frnn;
+            if (pad_frnn > 0) {
+                std::memset(dst_frnn, 0, static_cast<size_t>(pad_frnn * frnn_rbytes));
+            }
+            unroll_ring_2d(src_frnn,
+                           frnn_cap,
+                           prompt_len,
+                           active_frnn,
+                           frnn_rbytes,
+                           dst_frnn + static_cast<uint64_t>(pad_frnn) * frnn_rbytes);
         }
+    };
 
-        // L1 unbounded linear full-attention (2 planes: L1_K, L1_V, rows [0 .. dspark_l1_rows))
-        uint8_t* dst_l1_k = dst_dsp + 4ULL * dspark_local_rows * kDsparkRowBytes;
-        uint8_t* dst_l1_v = dst_l1_k + static_cast<uint64_t>(dspark_l1_rows) * kDsparkRowBytes;
-        if (dspark_l1_rows > 0) {
-            std::memcpy(dst_l1_k, dv.kv_k[1].host_ptr, static_cast<size_t>(dspark_l1_rows * kDsparkRowBytes));
-            std::memcpy(dst_l1_v, dv.kv_v[1].host_ptr, static_cast<size_t>(dspark_l1_rows * kDsparkRowBytes));
+    auto copy_hot_slice = [&](size_t w, size_t n_workers) noexcept {
+        if (hot_bytes == 0 || slot.full_hot_bf16.host_ptr == nullptr) return;
+        const uint64_t chunk = hot_bytes / n_workers;
+        const uint64_t beg   = static_cast<uint64_t>(w) * chunk;
+        const uint64_t end   = (w + 1u == n_workers) ? hot_bytes : (beg + chunk);
+        if (end > beg) {
+            std::memcpy(dst_base + swa_bytes + conv_bytes + dspark_bytes + beg,
+                        static_cast<const uint8_t*>(slot.full_hot_bf16.host_ptr) + beg,
+                        static_cast<size_t>(end - beg));
         }
+    };
 
-        uint8_t* dst_frnn = dst_l1_v + static_cast<uint64_t>(dspark_l1_rows) * kDsparkRowBytes;
-        const uint32_t frnn_cap    = kDsparkFRnnRingLen; // 64
-        const uint32_t active_frnn = std::min<uint32_t>(prompt_len, frnn_cap);
-        const uint64_t frnn_rbytes = kHiddenSize * sizeof(uint16_t);
-        const uint32_t pad_frnn    = frnn_cap - active_frnn;
-        if (pad_frnn > 0) {
-            std::memset(dst_frnn, 0, static_cast<size_t>(pad_frnn * frnn_rbytes));
-        }
-        unroll_ring_2d(src_frnn,
-                       frnn_cap,
-                       prompt_len,
-                       active_frnn,
-                       frnn_rbytes,
-                       dst_frnn + static_cast<uint64_t>(pad_frnn) * frnn_rbytes);
+#if defined(__APPLE__)
+    if (v010_snap_opt_enabled() && total_bytes >= (4ULL * 1024 * 1024)) {
+        // Single 10-worker GCD parallel fan-out across SWA (4 visits/w), Conv (4-5 visits/w),
+        // DSpark planes (w=0..6), and full_hot_bf16 (1/10 slice/w) to saturate M5 Max P-core UMEM BW.
+        constexpr size_t kWorkers = 10u;
+        struct ParallelCtx {
+            decltype(copy_swa_range)*   swa_fn;
+            decltype(copy_conv_range)*  conv_fn;
+            decltype(copy_dspark_part)* dsp_fn;
+            decltype(copy_hot_slice)*   hot_fn;
+        } pctx{&copy_swa_range, &copy_conv_range, &copy_dspark_part, &copy_hot_slice};
+        dispatch_apply_f(kWorkers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &pctx,
+                         [](void* raw, size_t w) {
+                             auto* c = static_cast<ParallelCtx*>(raw);
+                             const uint32_t sb = static_cast<uint32_t>(w) * 4u;
+                             const uint32_t se = std::min<uint32_t>(kNumLocalVisits, sb + 4u);
+                             (*c->swa_fn)(sb, se);
+                             const uint32_t cb = static_cast<uint32_t>((w * kNumVisits) / kWorkers);
+                             const uint32_t ce = static_cast<uint32_t>(((w + 1u) * kNumVisits) / kWorkers);
+                             (*c->conv_fn)(cb, ce);
+                             if (w < 7u) (*c->dsp_fn)(static_cast<uint32_t>(w));
+                             (*c->hot_fn)(w, kWorkers);
+                         });
+    } else if (swa_bytes >= (16ULL * 1024 * 1024)) {
+        struct Ctx { decltype(copy_swa_range)* fn; } ctx{&copy_swa_range};
+        dispatch_apply_f(4, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &ctx,
+                         [](void* raw, size_t chunk_idx) {
+                             auto* c = static_cast<Ctx*>(raw);
+                             uint32_t b = static_cast<uint32_t>(chunk_idx) * 10u;
+                             uint32_t e = std::min<uint32_t>(kNumLocalVisits, b + 10u);
+                             (*c->fn)(b, e);
+                         });
+        copy_conv_range(0, kNumVisits);
+        for (uint32_t pid = 0; pid < 7u; ++pid) copy_dspark_part(pid);
+        copy_hot_slice(0, 1);
+    } else {
+        copy_swa_range(0, kNumLocalVisits);
+        copy_conv_range(0, kNumVisits);
+        for (uint32_t pid = 0; pid < 7u; ++pid) copy_dspark_part(pid);
+        copy_hot_slice(0, 1);
     }
-
-    // 4. Copy full_hot_bf16 ([0..4) anchor + hot-64 BF16 tail across 8 full visits)
-    if (hot_bytes > 0 && slot.full_hot_bf16.host_ptr != nullptr) {
-        std::memcpy(dst_base + swa_bytes + conv_bytes + dspark_bytes,
-                    slot.full_hot_bf16.host_ptr,
-                    static_cast<size_t>(hot_bytes));
-    }
+#else
+    copy_swa_range(0, kNumLocalVisits);
+    copy_conv_range(0, kNumVisits);
+    for (uint32_t pid = 0; pid < 7u; ++pid) copy_dspark_part(pid);
+    copy_hot_slice(0, 1);
+#endif
 
     (void)stream;
     return Status::Ok();
@@ -276,25 +331,25 @@ Status restore_leaf_ring_snapshot(SequenceKVState& slot,
     const uint32_t swa_restore_rows = (swa_rows > backoff) ? (swa_rows - backoff) : 0u;
 
     // 1. Restore 40 SWA-1024 visits into slot.swa_kv_rings at exact (pos % 1040) ring slots
-    if (snap.swa_bytes > 0 && slot.swa_kv_rings.host_ptr != nullptr) {
+    const uint64_t plane_tok_bytes[4] = {
+        geom.k_data_tok_bytes,
+        geom.v_data_tok_bytes,
+        geom.k_scale_tok_bytes,
+        geom.v_scale_tok_bytes,
+    };
+    const uint64_t src_visit_bytes = static_cast<uint64_t>(swa_rows) * geom.visit_token_bytes;
+    const uint64_t dst_visit_bytes = static_cast<uint64_t>(geom.swa_ring_cap) * geom.visit_token_bytes;
+
+    auto restore_swa_range = [&](uint32_t lv_begin, uint32_t lv_end) noexcept {
+        if (snap.swa_bytes == 0 || slot.swa_kv_rings.host_ptr == nullptr) return;
         const uint8_t* src_swa = src_base;
         auto*          dst_swa = static_cast<uint8_t*>(slot.swa_kv_rings.host_ptr);
-
-        const uint64_t plane_tok_bytes[4] = {
-            geom.k_data_tok_bytes,
-            geom.v_data_tok_bytes,
-            geom.k_scale_tok_bytes,
-            geom.v_scale_tok_bytes,
-        };
-        const uint64_t src_visit_bytes = static_cast<uint64_t>(swa_rows) * geom.visit_token_bytes;
-        const uint64_t dst_visit_bytes = static_cast<uint64_t>(geom.swa_ring_cap) * geom.visit_token_bytes;
-
-        for (uint32_t lv = 0; lv < kNumLocalVisits; ++lv) {
+        for (uint32_t lv = lv_begin; lv < lv_end; ++lv) {
             const uint8_t* s_v = src_swa + static_cast<uint64_t>(lv) * src_visit_bytes;
             uint8_t*       d_v = dst_swa + static_cast<uint64_t>(lv) * dst_visit_bytes;
             for (int p = 0; p < 4; ++p) {
                 if (plane_tok_bytes[p] == 0) continue;
-                uint64_t head_row_bytes = plane_tok_bytes[p] / kNumKVHeads;
+                const uint64_t head_row_bytes = plane_tok_bytes[p] / kNumKVHeads;
                 for (uint32_t kvh = 0; kvh < kNumKVHeads; ++kvh) {
                     reroll_ring_2d(s_v + static_cast<uint64_t>(kvh) * swa_rows * head_row_bytes,
                                    geom.swa_ring_cap,
@@ -308,7 +363,24 @@ Status restore_leaf_ring_snapshot(SequenceKVState& slot,
                 d_v += static_cast<uint64_t>(geom.swa_ring_cap) * plane_tok_bytes[p];
             }
         }
+    };
+
+#if defined(__APPLE__)
+    if (v010_snap_opt_enabled() && snap.swa_bytes >= (4ULL * 1024 * 1024)) {
+        struct RestoreCtx { decltype(restore_swa_range)* fn; } rctx{&restore_swa_range};
+        dispatch_apply_f(8, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &rctx,
+                         [](void* raw, size_t w) {
+                             auto* c = static_cast<RestoreCtx*>(raw);
+                             const uint32_t b = static_cast<uint32_t>(w) * 5u;
+                             const uint32_t e = std::min<uint32_t>(kNumLocalVisits, b + 5u);
+                             (*c->fn)(b, e);
+                         });
+    } else {
+        restore_swa_range(0, kNumLocalVisits);
     }
+#else
+    restore_swa_range(0, kNumLocalVisits);
+#endif
 
     // 2. Restore 48x4 Short-Conv causal rings into slot.conv_rings at exact (pos % 19) ring slots
     if (snap.conv_bytes > 0 && slot.conv_rings.host_ptr != nullptr) {

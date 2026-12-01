@@ -2173,7 +2173,7 @@ void DFlash2Drafter::encode_ingest(MetalCommandStream& s, const DFlashIngestDisp
         }
 
         const bool use_v080_ing_nv4 = !kV080Legacy && !kV070Legacy && has_batch_kernels_ && cfg_.num_layers == 5u &&
-                                      qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 && chunk >= 6u && chunk <= 64u &&
+                                      qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 && chunk >= 5u && chunk <= 64u &&
                                       (H % 128u) == 0u && ingest_kv_nvfp4_w_.view().valid() &&
                                       pl_rmsnorm_to_half_.valid() && pl_ingest_kv_proj_nvfp4_all5_h16_.valid();
         DFlashNormParams np{chunk, H, 0u, cfg_.rms_norm_eps, 0u, 0u, 0u, 0u};
@@ -2425,7 +2425,7 @@ void DFlash2Drafter::encode_ingest_batch(MetalCommandStream& s, const DFlashBatc
     }
 
     const bool use_v080_ing_nv4_b = !kV080LegacyB && !kV070Legacy && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 &&
-                                    total_rows >= 6u && total_rows <= 64u && (H % 128u) == 0u && ingest_kv_nvfp4_w_.view().valid() &&
+                                    total_rows >= 5u && total_rows <= 64u && (H % 128u) == 0u && ingest_kv_nvfp4_w_.view().valid() &&
                                     pl_rmsnorm_to_half_.valid() && pl_ingest_kv_proj_nvfp4_all5_h16_.valid();
     DFlashNormParams np{total_rows, H, 0u, cfg_.rms_norm_eps, 0u, 0u, 0u, 0u};
     const BufferView nbufs[3] = {scratch_h_ctx_.view(), hidden_norm_w_.view(), scratch_h_ctx_.view()};
@@ -2876,11 +2876,13 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                                (kp_prec_ == DFlashWeightPrec::INT8) &&
                                (cfg_.head_dim == 128u) && ((H % 256u) == 0u) &&
                                ((q_dim % 256u) == 0u) && ((I % 256u) == 0u);
+    const bool v010_df_legacy  = (std::getenv("DYNAMO_V010_BATCH_LEGACY") != nullptr) || kV090Legacy;
     const bool use_v090_fp16   = !kV090Legacy && use_v080_fp16 && has_v090_fp16_body_;
     const bool use_v090_8sg_kp = use_v090_fp16 && !kDfV090No8SgKp;
     const bool use_v090_db_pcn = use_v090_fp16 && kDfV090Db256Pcn;
+    const bool use_v010_db_pcn64 = use_v090_fp16 && !v010_df_legacy;
     const bool use_l0_build_kp = use_p9_body &&
-                                 ((M_tot <= 16u) || (use_v090_8sg_kp && kDfV090L0Ext && M_tot <= 64u)) &&
+                                 ((M_tot <= 16u) || (use_v090_8sg_kp && (!v010_df_legacy || kDfV090L0Ext) && M_tot <= 64u)) &&
                                  ((H % 256u) == 0u) &&
                                  (kp_prec_ == DFlashWeightPrec::INT8) &&
                                  (use_v080_fp16 ? pl_build_ln1_kp0_int8_h16_.valid() : pl_build_ln1_kp0_int8_.valid());
@@ -3403,11 +3405,11 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                 lw.aconv.base_bf16.view(), scratch_dyn_.view(), x_in,
                 x_out, scratch_ss_ws_.view(),
             };
-            // v0.9.0 pure-FP16 NVFP4 o_proj (16 KiB BK=256 DB at M<=16 & M>32 = 1.02-1.04x; 3-TG h16 at M=17..32)
+            // v0.10.0 pure-FP16 NVFP4 o_proj (16 KiB BK=256 DB at M>32 = 1.03-1.05x; 3-TG h16 at M<=32)
             if (use_v090_db_pcn && M_tot <= 16u) {
                 s.dispatch_threadgroups(pl_pcn_ss_nvfp4_db256_h16_, ceil_div(H, 16u), 1u, 1,
                                         128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
-            } else if (use_v090_db_pcn && M_tot > 32u) {
+            } else if ((use_v090_db_pcn || use_v010_db_pcn64) && M_tot > 32u) {
                 s.dispatch_threadgroups(pl_pcn_ss_nvfp4_db256_h64_bn16_, ceil_div(H, 16u), ceil_div(M_tot, 64u), 1,
                                         128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             } else if (use_v080_fp16) {
@@ -3615,7 +3617,7 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             if (use_v090_db_pcn && M_tot <= 16u) {
                 s.dispatch_threadgroups(pl_pcn_ss_nvfp4_db256_h16_, ceil_div(H, 16u), 1u, 1,
                                         128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
-            } else if (use_v090_db_pcn && M_tot > 32u) {
+            } else if ((use_v090_db_pcn || use_v010_db_pcn64) && M_tot > 32u) {
                 s.dispatch_threadgroups(pl_pcn_ss_nvfp4_db256_h64_bn16_, ceil_div(H, 16u), ceil_div(M_tot, 64u), 1,
                                         128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             } else if (use_v080_fp16) {

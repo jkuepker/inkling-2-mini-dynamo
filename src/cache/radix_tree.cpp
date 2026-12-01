@@ -70,6 +70,24 @@ void RadixPrefixTree::insert_pages(const int32_t* token_ids,
     }
 }
 
+namespace {
+
+inline uint64_t snapshot_ram_charge(const std::shared_ptr<LeafRingSnapshotData>& snap) noexcept {
+    if (snap == nullptr || !snap->payload.valid()) return 0ULL;
+    if (v010_snap_opt_enabled() && snap->payload.capacity >= AlignedBuffer::kPoolMinBytes) {
+        return std::max(snap->payload.size, snap->payload.capacity);
+    }
+    return snap->payload.size;
+}
+
+} // namespace
+
+void RadixPrefixTree::evict_ram_snapshots_for_incoming(uint64_t incoming_bytes) {
+    if (incoming_bytes == 0 || max_ram_snapshot_bytes_ == 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    evict_ram_snapshots_to_budget_locked(incoming_bytes);
+}
+
 void RadixPrefixTree::insert_leaf_snapshot(const int32_t* token_ids,
                                            uint32_t prompt_len,
                                            std::shared_ptr<LeafRingSnapshotData> ram_snap,
@@ -78,14 +96,12 @@ void RadixPrefixTree::insert_leaf_snapshot(const int32_t* token_ids,
     std::lock_guard<std::mutex> lock(mu_);
 
     Hash256 eh = compute_leaf_tail_hash(token_ids, prompt_len, build_fp_);
-    uint64_t new_ram_bytes = (ram_snap != nullptr && ram_snap->payload.valid())
-                                 ? ram_snap->payload.size
-                                 : 0ULL;
+    uint64_t new_ram_bytes = snapshot_ram_charge(ram_snap);
 
     auto it = leaf_snapshots_.find(eh);
     if (it != leaf_snapshots_.end()) {
         if (it->second.ram_snap != nullptr && it->second.ram_snap->payload.valid()) {
-            uint64_t old_bytes = it->second.ram_snap->payload.size;
+            uint64_t old_bytes = snapshot_ram_charge(it->second.ram_snap);
             current_ram_snapshot_bytes_ = (current_ram_snapshot_bytes_ >= old_bytes)
                                               ? (current_ram_snapshot_bytes_ - old_bytes)
                                               : 0ULL;
@@ -402,7 +418,7 @@ void RadixPrefixTree::evict_ram_snapshots_to_budget_locked(uint64_t incoming_byt
             }
         }
         if (victim == nullptr) break;
-        uint64_t freed = victim->ram_snap->payload.size;
+        uint64_t freed = snapshot_ram_charge(victim->ram_snap);
         victim->ram_snap.reset();
         current_ram_snapshot_bytes_ = (current_ram_snapshot_bytes_ >= freed)
                                           ? (current_ram_snapshot_bytes_ - freed)
