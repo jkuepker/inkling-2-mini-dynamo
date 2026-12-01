@@ -1102,6 +1102,261 @@ kernel void nv_moe_w2_r1(device const ushort*            mid_in     [[buffer(0)]
 }
 
 // ============================================================================
+// 4a-opt. v0.8.0 Goldmine 4: Zero-TG-SRAM + 1-Step Weight-Prefetched R=1 Decode (0-bit-diff!)
+//         - Drops `s_x[288]` / `s_mid[144]` staging barriers (4.5 / 2.25 KiB fit 100% in L1!)
+//         - Software-pipelines next `uint4` weight + `ushort` scale loads across `nv_dot16_decoded`!
+// ============================================================================
+template <uint NSG>
+inline void nv_moe_w13_situ_r1_ztg_impl(device const ushort*   x,
+                                        device const int*      expert_ids,
+                                        device const float*    expert_wts,
+                                        device const uchar*    w13,
+                                        device const uchar*    s13,
+                                        device const float*    amax13,
+                                        device ushort*         mid_out,
+                                        constant MoeSimtParams& p,
+                                        uint2 tg, uint sg, uint lane) {
+    constexpr uint ROWS_PER_TG = NSG * 4u; // 32 (NSG=8) or 16 (NSG=4)
+    const uint slot = tg.x;
+    if (slot >= p.topk) return;
+    const int  eid = expert_ids[slot];
+    const uint H   = p.hidden_size;
+    const uint I   = p.inter_size;
+    const uint g   = sg * 4u + (lane >> 3);
+    const uint li  = lane & 7u;
+    const uint r   = tg.y * ROWS_PER_TG + g;
+
+    if (eid < 0 || uint(eid) >= p.num_experts) {
+        if (li == 0u && r < I) mid_out[ulong(slot) * I + r] = 0u;
+        return;
+    }
+    if (r >= I) return;
+
+    const bool  x_a16     = (p.flags & 4u) != 0u;
+    const bool  amax_pair = (p.flags & 16u) != 0u;
+    const uint  e         = uint(eid);
+    const uint  nc32      = H >> 5;
+    const uint  nb16      = H >> 4;
+    const ulong roww      = ulong(nb16) * 8ul;
+    const bool  w_a16     = ((p.flags & 8u) != 0u) && ((H & 31u) == 0u);
+    const bool  s_even    = ((ulong(s13) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+    const ulong rg        = ulong(e) * 2ul * I + r;
+    device const uchar* wg  = w13 + rg * roww;
+    device const uchar* wu  = w13 + (rg + I) * roww;
+    device const uchar* sgp = s13 + rg * nb16;
+    device const uchar* sup = s13 + (rg + I) * nb16;
+
+    float ag = 0.0f, au = 0.0f;
+    if (li < nc32) {
+        uint4  wg4 = nv_load_w16(wg + li * 16u, w_a16);
+        uint4  wu4 = nv_load_w16(wu + li * 16u, w_a16);
+        ushort sg2 = nv_load_s2(sgp + li * 2u, s_even);
+        ushort su2 = nv_load_s2(sup + li * 2u, s_even);
+        for (uint c = li; c < nc32; c += NV_LG8) {
+            const uint cn = c + NV_LG8;
+            uint4  wg4_n = uint4(0u), wu4_n = uint4(0u);
+            ushort sg2_n = 0u,        su2_n = 0u;
+            if (cn < nc32) {
+                wg4_n = nv_load_w16(wg + cn * 16u, w_a16);
+                wu4_n = nv_load_w16(wu + cn * 16u, w_a16);
+                sg2_n = nv_load_s2(sgp + cn * 2u, s_even);
+                su2_n = nv_load_s2(sup + cn * 2u, s_even);
+            }
+            float4 xa0, xa1, xb0, xb1, w0, w1, w2v, w3v;
+            {
+                const uint4 x0 = bf_load8(x + (4u * c + 0u) * 8u, x_a16);
+                const uint4 x1 = bf_load8(x + (4u * c + 1u) * 8u, x_a16);
+                bf_unpack8_f4(x0, xa0, xa1);
+                bf_unpack8_f4(x1, xb0, xb1);
+                nv_unpack8_f4(wg4.x, w0, w1); nv_unpack8_f4(wg4.y, w2v, w3v);
+                ag = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg2 & 0xFFu), xa0, xa1, xb0, xb1, ag);
+                nv_unpack8_f4(wu4.x, w0, w1); nv_unpack8_f4(wu4.y, w2v, w3v);
+                au = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su2 & 0xFFu), xa0, xa1, xb0, xb1, au);
+            }
+            {
+                const uint4 x2 = bf_load8(x + (4u * c + 2u) * 8u, x_a16);
+                const uint4 x3 = bf_load8(x + (4u * c + 3u) * 8u, x_a16);
+                bf_unpack8_f4(x2, xa0, xa1);
+                bf_unpack8_f4(x3, xb0, xb1);
+                nv_unpack8_f4(wg4.z, w0, w1); nv_unpack8_f4(wg4.w, w2v, w3v);
+                ag = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg2 >> 8), xa0, xa1, xb0, xb1, ag);
+                nv_unpack8_f4(wu4.z, w0, w1); nv_unpack8_f4(wu4.w, w2v, w3v);
+                au = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su2 >> 8), xa0, xa1, xb0, xb1, au);
+            }
+            wg4 = wg4_n; wu4 = wu4_n; sg2 = sg2_n; su2 = su2_n;
+        }
+    }
+
+    if (((H & 16u) != 0u) && (li == 0u)) {
+        const uint u = nc32 * 2u;
+        const uint4 x0 = bf_load8(x + u * 16u,      x_a16);
+        const uint4 x1 = bf_load8(x + u * 16u + 8u, x_a16);
+        ag = nv_dot16_u2(nv_load_w8(wg + u * 8u, false), nv_e4m3_scale_folded(sgp[u]), x0, x1, ag);
+        au = nv_dot16_u2(nv_load_w8(wu + u * 8u, false), nv_e4m3_scale_folded(sup[u]), x0, x1, au);
+    }
+
+    ag = nv_reduce8(ag);
+    au = nv_reduce8(au);
+
+    if (li == 0u) {
+        const float gs_g = nv_global_scale(amax13[amax_pair ? (2u * e) : e], p.outer_denom);
+        const float gs_u = nv_global_scale(amax13[amax_pair ? (2u * e + 1u) : e], p.outer_denom);
+        mid_out[ulong(slot) * I + r] = ink_situ_bf16(ag * gs_g, au * gs_u, expert_wts[slot], p.gate_cap, p.up_cap);
+    }
+}
+
+kernel void nv_moe_w13_situ_r1_ztg128(device const ushort*    x          [[buffer(0)]],
+                                      device const int*       expert_ids [[buffer(1)]],
+                                      device const float*     expert_wts [[buffer(2)]],
+                                      device const uchar*     w13        [[buffer(3)]],
+                                      device const uchar*     s13        [[buffer(4)]],
+                                      device const float*     amax13     [[buffer(5)]],
+                                      device ushort*          mid_out    [[buffer(6)]],
+                                      constant MoeSimtParams& p          [[buffer(7)]],
+                                      uint2 tg   [[threadgroup_position_in_grid]],
+                                      uint  sg   [[simdgroup_index_in_threadgroup]],
+                                      uint  lane [[thread_index_in_simdgroup]]) {
+    nv_moe_w13_situ_r1_ztg_impl<4u>(x, expert_ids, expert_wts, w13, s13, amax13, mid_out, p, tg, sg, lane);
+}
+
+kernel void nv_moe_w2_r1_ztg(device const ushort*            mid_in     [[buffer(0)]],
+                             device const int*               expert_ids [[buffer(1)]],
+                             device const uchar*             w2         [[buffer(2)]],
+                             device const uchar*             s2         [[buffer(3)]],
+                             device const float*             amax2      [[buffer(4)]],
+                             coherent(device) device ushort* y_pair     [[buffer(5)]],
+                             device atomic_uint*             tile_ctr   [[buffer(6)]],
+                             device ushort*                  out_moe    [[buffer(7)]],
+                             device const ushort*            sconv_w    [[buffer(8)]],
+                             device ushort*                  conv_ring  [[buffer(9)]],
+                             device const ushort*            attn_out   [[buffer(10)]],
+                             device ushort*                  blocks     [[buffer(11)]],
+                             device ushort*                  partial    [[buffer(12)]],
+                             constant MoeSimtParams&         p          [[buffer(13)]],
+                             uint2 tg   [[threadgroup_position_in_grid]],
+                             uint  tid  [[thread_index_in_threadgroup]],
+                             uint  sg   [[simdgroup_index_in_threadgroup]],
+                             uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint s_last;
+
+    const uint slot = tg.x;
+    if (slot >= p.topk) return;
+    const int  eid = expert_ids[slot];
+    const uint H   = p.hidden_size;
+    const uint I   = p.inter_size;
+    const uint g   = sg * 4u + (lane >> 3); // 0..15
+    const uint li  = lane & 7u;             // 0..7
+    const uint n0  = tg.y * 32u + g * 2u;
+    const uint n1  = n0 + 1u;
+
+    if (eid >= 0 && uint(eid) < p.num_experts) {
+        if (n0 < H) {
+            const bool  m_a16  = (p.flags & 4u) != 0u;
+            const bool  has1   = (n1 < H);
+            const uint  e      = uint(eid);
+            const uint  nc32   = I >> 5;
+            const uint  nb16   = I >> 4;
+            const ulong roww   = ulong(nb16) * 8ul;
+            const bool  w_a16  = ((p.flags & 8u) != 0u) && ((I & 31u) == 0u);
+            const bool  s_even = ((ulong(s2) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+            const ulong rn0    = ulong(e) * H + n0;
+            device const ushort* mr  = mid_in + ulong(slot) * I;
+            device const uchar*  wr0 = w2 + rn0 * roww;
+            device const uchar*  sr0 = s2 + rn0 * nb16;
+
+            float acc0 = 0.0f, acc1 = 0.0f;
+            if (li < nc32) {
+                uint4  w4_0 = nv_load_w16(wr0 + li * 16u, w_a16);
+                ushort s2_0 = nv_load_s2(sr0 + li * 2u, s_even);
+                uint4  w4_1 = has1 ? nv_load_w16(wr0 + roww + li * 16u, w_a16) : uint4(0u);
+                ushort s2_1 = has1 ? nv_load_s2(sr0 + nb16 + li * 2u, s_even) : 0u;
+                for (uint c = li; c < nc32; c += NV_LG8) {
+                    const uint cn = c + NV_LG8;
+                    uint4  w4_0_n = uint4(0u), w4_1_n = uint4(0u);
+                    ushort s2_0_n = 0u,        s2_1_n = 0u;
+                    if (cn < nc32) {
+                        w4_0_n = nv_load_w16(wr0 + cn * 16u, w_a16);
+                        s2_0_n = nv_load_s2(sr0 + cn * 2u, s_even);
+                        if (has1) {
+                            w4_1_n = nv_load_w16(wr0 + roww + cn * 16u, w_a16);
+                            s2_1_n = nv_load_s2(sr0 + nb16 + cn * 2u, s_even);
+                        }
+                    }
+                    float4 ha0, ha1, hb0, hb1, w0, w1, w2v, w3v;
+                    {
+                        const uint4 h0 = bf_load8(mr + (4u * c + 0u) * 8u, m_a16);
+                        const uint4 h1 = bf_load8(mr + (4u * c + 1u) * 8u, m_a16);
+                        bf_unpack8_f4(h0, ha0, ha1);
+                        bf_unpack8_f4(h1, hb0, hb1);
+                        nv_unpack8_f4(w4_0.x, w0, w1); nv_unpack8_f4(w4_0.y, w2v, w3v);
+                        acc0 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_0 & 0xFFu), ha0, ha1, hb0, hb1, acc0);
+                        if (has1) {
+                            nv_unpack8_f4(w4_1.x, w0, w1); nv_unpack8_f4(w4_1.y, w2v, w3v);
+                            acc1 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_1 & 0xFFu), ha0, ha1, hb0, hb1, acc1);
+                        }
+                    }
+                    {
+                        const uint4 h2 = bf_load8(mr + (4u * c + 2u) * 8u, m_a16);
+                        const uint4 h3 = bf_load8(mr + (4u * c + 3u) * 8u, m_a16);
+                        bf_unpack8_f4(h2, ha0, ha1);
+                        bf_unpack8_f4(h3, hb0, hb1);
+                        nv_unpack8_f4(w4_0.z, w0, w1); nv_unpack8_f4(w4_0.w, w2v, w3v);
+                        acc0 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_0 >> 8), ha0, ha1, hb0, hb1, acc0);
+                        if (has1) {
+                            nv_unpack8_f4(w4_1.z, w0, w1); nv_unpack8_f4(w4_1.w, w2v, w3v);
+                            acc1 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_1 >> 8), ha0, ha1, hb0, hb1, acc1);
+                        }
+                    }
+                    w4_0 = w4_0_n; s2_0 = s2_0_n; w4_1 = w4_1_n; s2_1 = s2_1_n;
+                }
+            }
+
+            if (((I & 16u) != 0u) && (li == 0u)) {
+                const uint u = nc32 * 2u;
+                const uint4 h0 = bf_load8(mr + u * 16u,      m_a16);
+                const uint4 h1 = bf_load8(mr + u * 16u + 8u, m_a16);
+                acc0 = nv_dot16_u2(nv_load_w8(wr0 + u * 8u, false), nv_e4m3_scale_folded(sr0[u]), h0, h1, acc0);
+                if (has1) {
+                    acc1 = nv_dot16_u2(nv_load_w8(wr0 + roww + u * 8u, false), nv_e4m3_scale_folded(sr0[nb16 + u]), h0, h1, acc1);
+                }
+            }
+
+            acc0 = nv_reduce8(acc0);
+            acc1 = nv_reduce8(acc1);
+
+            if (li == 0u) {
+                const float gs2 = nv_global_scale(amax2[e], p.outer_denom);
+                y_pair[ulong(slot) * H + n0] = f2bf(acc0 * gs2);
+                if (has1) y_pair[ulong(slot) * H + n1] = f2bf(acc1 * gs2);
+            }
+        }
+    } else if (li == 0u) {
+        if (n0 < H) y_pair[ulong(slot) * H + n0] = 0u;
+        if (n1 < H) y_pair[ulong(slot) * H + n1] = 0u;
+    }
+
+    if (!ink_moe_rt_last(tile_ctr + tg.y, p.topk, tid, &s_last)) return;
+    const uint c = tg.y * 32u + tid;
+    if (tid < 32u && c < H) {
+        float sum_c = 0.0f;
+        for (uint k = 0u; k < p.topk; ++k) {
+            const int id = expert_ids[k];
+            if (id < 0 || uint(id) >= p.num_experts) continue;
+            sum_c += bf2f(y_pair[ulong(k) * H + c]);
+        }
+        const ushort m_bf = f2bf(sum_c);
+        if ((p.flags & 1u) == 0u) {
+            out_moe[c] = m_bf;
+        } else {
+            ushort moe_col[1] = {m_bf};
+            ink_apply_moe_tail_channel(1u, H, p.pos0, p.ring_rows, p.num_blocks,
+                                       (p.flags & 2u) != 0u, false, p.tree_parent, c, moe_col,
+                                       sconv_w, conv_ring, attn_out, blocks, partial);
+        }
+    }
+}
+
+// ============================================================================
 // 4b. Single-Pass (`MAX_W <= 16`!) `LG = 8, NR = 1` Union `w13 + SiTU` & `w2` (`R = 2..16`, `tg = 128`):
 //     - `win_cnt == 1`: 0-K-loop-barrier `FULL_ROW` (`s_buf[288]` caches 100% of `H = 2304`)!
 //     - `r4` (`s_buf[288] = 4.5 KiB`): `Q=2` `STEP_C=36` (2 tiles!), `Q=4` `STEP_C=18` (4 tiles!)
