@@ -120,9 +120,9 @@ struct SamplerPickParams {
     uint  suppress_row;
     int   suppress_id; // >=0 to exclude rejected draft token on residual draw
     float softcap;     // >0 applies 30*tanh(x/30) directly in pick_stage1 (batched greedy fast-path)
-    uint  ignore_eos_mask; // bit r masks kTokEos for batch row r (r < 32)
+    uint  ignore_eos_mask; // bit r masks kTokEos for batch row r (0..31)
     int   eos_token_id;
-    uint  pad0;
+    uint  pad0;        // bit (r-32) masks kTokEos for batch row r (32..63)
     uint  pad1;
 };
 
@@ -181,20 +181,24 @@ struct SamplerVerifyBatchParams {
     uint  ignore_eos_mask;
     int   eos_token_id;
     uint  pad0;
+    uint  row_ignore_eos_mask_lo; // bit r (0..31) skips EOS truncation on global row r
+    uint  row_ignore_eos_mask_hi; // bit (r-32) (32..63) skips EOS truncation on global row r
+    uint  pad1;
+    uint  pad2;
 };
 
-// v0.5.0 Batched Heterogeneous Mode B + Greedy Verify Params (B <= 16 streams, R_total <= 32 rows).
+// v0.6.0 Batched Heterogeneous Mode B + Greedy Verify Params (B <= 16 streams, R_total <= 64 rows).
 struct SamplerBatchModeBParams {
-    uint  num_rows;               // R_total <= 32
+    uint  num_rows;               // R_total <= 64
     uint  num_streams;            // B <= 16
     uint  vocab_size;             // 200058
     uint  num_chunks;             // 64
     float softcap;                // 30.0f
     uint  cand_stride;            // 16 (0 => 1-pt flat_draft_probs)
     int   eos_token_id;           // kTokEos (200006)
-    uint  row_ignore_eos_mask;    // bit r (0..31) masks EOS on global row r
+    uint  row_ignore_eos_mask_lo; // bit r (0..31) masks EOS on global row r
     uint  stream_ignore_eos_mask; // bit b (0..15) skips EOS truncation on stream b
-    uint  pad0;
+    uint  row_ignore_eos_mask_hi; // bit (r-32) (32..63) masks EOS on global row r
     uint  pad1;
     uint  pad2;
 
@@ -210,8 +214,8 @@ struct SamplerBatchModeBParams {
     uint  seed_lo[16];
     uint  seed_hi[16];
 
-    uint  row_stream[32];         // stream index b for global row r
-    uint  row_local_pos[32];      // pos0[b] + (r - row_offset[b])
+    uint  row_stream[64];         // stream index b for global row r (0..63)
+    uint  row_local_pos[64];      // pos0[b] + (r - row_offset[b])
 };
 
 struct PromptLogprobsParams {
@@ -247,8 +251,10 @@ kernel void dynamo_samp_prepare_logits(
             masked = true;
         }
     }
-    if (int(i) == p.eos_token_id &&
-        (p.ignore_eos != 0u || (r < 32u && ((p.pad0 >> r) & 1u) != 0u))) {
+    const bool row_ig_eos = (r < 32u)
+        ? (((p.pad0 >> r) & 1u) != 0u)
+        : ((r < 64u) ? (((p.pad1 >> (r - 32u)) & 1u) != 0u) : false);
+    if (int(i) == p.eos_token_id && (p.ignore_eos != 0u || row_ig_eos)) {
         masked = true;
     }
 
@@ -434,6 +440,7 @@ static inline void dyn_samp_filter_row(
         float hi = m_scaled;
         for (int it = 0; it < 28; ++it) {
             float mid = 0.5f * (lo + hi);
+            if (mid == lo || mid == hi) break;
             uint cnt = 0u;
             for (uint i = tid; i < vocab_size; i += 256u) {
                 float v = row[i];
@@ -495,20 +502,31 @@ static inline void dyn_samp_filter_row(
         const uint allow_eq = (uint(top_k) > tg_u[0]) ? (uint(top_k) - tg_u[0]) : 0u;
 
         // Mask strictly below tau_k; for exact ties at tau_k keep strictly the lowest `allow_eq` token IDs.
-        if (tid == 0u) {
-            uint seen = 0u;
-            uint cutoff_id = 0u;
-            if (allow_eq > 0u) {
-                for (uint i = 0u; i < vocab_size; ++i) {
-                    float v = row[i];
-                    if (isfinite(v) && (v * inv_temp) == tau_k) {
-                        ++seen;
-                        cutoff_id = i + 1u;
-                        if (seen >= allow_eq) break;
-                    }
+        // Parallel 256-thread scan (replaces 1-thread serial 200K loop, 0-bit-diff!).
+        if (allow_eq == 0u) {
+            if (tid == 0u) tg_eq_cutoff[0] = 0u;
+        } else {
+            uint running = 0u;
+            if (tid == 0u) tg_eq_cutoff[0] = vocab_size;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint base = 0u; base < vocab_size; base += 256u) {
+                const uint i = base + tid;
+                const uint eq = (i < vocab_size && isfinite(row[i]) && (row[i] * inv_temp) == tau_k) ? 1u : 0u;
+                const uint sg_inc = simd_prefix_inclusive_sum(eq);
+                const uint sg_tot = simd_broadcast(sg_inc, 31u);
+                if (lane == 0u) tg_u[sg_id] = sg_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                uint sg_off = 0u;
+                for (uint s = 0u; s < sg_id; ++s) sg_off += tg_u[s];
+                uint blk_tot = 0u;
+                for (uint s = 0u; s < 8u; ++s) blk_tot += tg_u[s];
+                if (eq != 0u && (running + sg_off + sg_inc) == allow_eq) {
+                    tg_eq_cutoff[0] = i + 1u;
                 }
+                running += blk_tot;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (running >= allow_eq) break;
             }
-            tg_eq_cutoff[0] = cutoff_id;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         const uint eq_cutoff = tg_eq_cutoff[0];
@@ -640,10 +658,13 @@ kernel void dynamo_samp_pick_stage1(
     float best_v = -INFINITY;
     int   best_i = 0x7FFFFFFF;
 
+    const bool row_ig_eos = (r < 32u)
+        ? (((p.ignore_eos_mask >> r) & 1u) != 0u)
+        : ((r < 64u) ? (((p.pad0 >> (r - 32u)) & 1u) != 0u) : false);
+
     for (uint i = lo + tid; i < hi; i += 256u) {
         if (p.suppress_id >= 0 && r == p.suppress_row && int(i) == p.suppress_id) continue;
-        if (p.ignore_eos_mask != 0u && ((p.ignore_eos_mask >> (r & 31u)) & 1u) != 0u &&
-            int(i) == p.eos_token_id) continue;
+        if (row_ig_eos && int(i) == p.eos_token_id) continue;
         float v = row[i];
         if (!isfinite(v)) continue;
         if (p.softcap > 0.0f) {
@@ -1679,23 +1700,28 @@ kernel void dynamo_samp_verify_and_emit_batch(
     }
     slot.token_ids[accepted] = sampled_ids[off + accepted];
     uint emitted = accepted + 1u;
-    const bool ignore_eos = ((p.ignore_eos_mask >> b) & 1u) != 0u;
+    const bool ignore_eos = ((p.ignore_eos_mask >> min(b, 31u)) & 1u) != 0u;
     if (!ignore_eos) {
         for (uint i = 0u; i < emitted; ++i) {
-            if (slot.token_ids[i] == p.eos_token_id) {
+            const uint gr = off + i;
+            const bool row_ig = (gr < 32u)
+                ? (((p.row_ignore_eos_mask_lo >> gr) & 1u) != 0u)
+                : ((gr < 64u) ? (((p.row_ignore_eos_mask_hi >> (gr - 32u)) & 1u) != 0u) : false);
+            if (!row_ig && slot.token_ids[i] == p.eos_token_id) {
                 emitted = i + 1u;
                 slot.flags |= 1u;
                 break;
             }
         }
     }
+    for (uint i = emitted; i < 8u; ++i) slot.token_ids[i] = 0;
     slot.num_emitted = emitted;
     slot.flags |= 2u;
     out_slots[b] = slot;
 }
 
 // ============================================================================
-// 5b. v0.5.0 Batched Heterogeneous Zero-Bias Mode B + Greedy Verify (B<=16, R<=32)
+// 5b. v0.6.0 Batched Heterogeneous Zero-Bias Mode B + Greedy Verify (B<=16, R<=64)
 // ============================================================================
 kernel void dynamo_samp_softmax_stats_batch_s1(
     device const float*               work_logits [[buffer(0)]],
@@ -1709,7 +1735,7 @@ kernel void dynamo_samp_softmax_stats_batch_s1(
 
     const uint chunk = tg_id.x;
     const uint r     = tg_id.y;
-    if (chunk >= p.num_chunks || r >= min(p.num_rows, 32u)) return;
+    if (chunk >= p.num_chunks || r >= min(p.num_rows, 64u)) return;
 
     const uint b = min(p.row_stream[r], 15u);
     if (p.is_sampled[b] == 0u) {
@@ -1777,7 +1803,7 @@ kernel void dynamo_samp_filter_logits_batch(
     uint                              sg_id       [[simdgroup_index_in_threadgroup]],
     uint                              lane        [[thread_index_in_simdgroup]]) {
 
-    if (r >= min(p.num_rows, 32u)) return;
+    if (r >= min(p.num_rows, 64u)) return;
     const uint b = min(p.row_stream[r], 15u);
     if (p.is_sampled[b] == 0u) return;
     const float min_p = p.min_p[b];
@@ -1805,7 +1831,7 @@ kernel void dynamo_samp_pick_batch_s1(
 
     const uint chunk = tg_id.x;
     const uint r     = tg_id.y;
-    if (chunk >= p.num_chunks || r >= min(p.num_rows, 32u)) return;
+    if (chunk >= p.num_chunks || r >= min(p.num_rows, 64u)) return;
 
     const uint  b          = min(p.row_stream[r], 15u);
     const bool  is_sampled = (p.is_sampled[b] != 0u);
@@ -2076,7 +2102,10 @@ kernel void dynamo_samp_verify_mode_b_batch(
         const bool stream_ig = ((p.stream_ignore_eos_mask >> min(b, 31u)) & 1u) != 0u;
         if (!stream_ig) {
             for (uint i = 0u; i < emitted; ++i) {
-                const bool row_ig = ((p.row_ignore_eos_mask >> min(off + i, 31u)) & 1u) != 0u;
+                const uint gr = off + i;
+                const bool row_ig = (gr < 32u)
+                    ? (((p.row_ignore_eos_mask_lo >> gr) & 1u) != 0u)
+                    : ((gr < 64u) ? (((p.row_ignore_eos_mask_hi >> (gr - 32u)) & 1u) != 0u) : false);
                 if (!row_ig && tg_tokens[i] == p.eos_token_id) {
                     emitted = i + 1u;
                     eos_hit = true;
