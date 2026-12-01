@@ -428,6 +428,10 @@ private:
     MetalPipeline pl_batch_loop_down_nax_sk_m64_;
     MetalPipeline pl_batch_loop_gf_y_nax_sk_;
     MetalPipeline pl_batch_loop_norm_288_;
+    MetalPipeline pl_batch_loop_norm_route_nax_sk_m16_;
+    MetalPipeline pl_batch_loop_gf_y_nax_bn64_m16_;
+    MetalPipeline pl_batch_loop_gf_y_nax_bn64_m32_;
+    MetalPipeline pl_batch_visit_prep_288_;
     MetalPipeline pl_batch_conv_next_mix_;
     MetalPipeline pl_batch_conv_next_mix_fast_;
     MetalPipeline pl_r8_loop_prep_pair_;
@@ -443,11 +447,18 @@ private:
     MetalPipeline pl_batch_attn_mr3_g3_;
     MetalPipeline pl_batch_attn_mr4_g3_;
     MetalPipeline pl_batch_attn_mr6_g3_;
+    MetalPipeline pl_batch_attn_m1_wht_g3_;
+    MetalPipeline pl_batch_attn_mr2_wht_g3_;
+    MetalPipeline pl_batch_attn_mr3_wht_g3_;
+    MetalPipeline pl_batch_attn_mr4_wht_g3_;
+    MetalPipeline pl_batch_attn_mr6_wht_g3_;
     bool          has_batch_pipelines_        = false;
     bool          has_batch_loop_fused_norm_  = false;
     bool          has_batch_route_split_      = false;
     bool          has_batch_route_nax_        = false;
     bool          has_batch_loop_nax_         = false;
+    bool          has_batch_v080_opt_         = false;
+    bool          has_batch_visit_prep_288_   = false;
     bool          has_batch_conv_next_fast_   = false;
     bool          has_r8_exact_opt_           = false;
     bool          has_batch_attn_h24_         = false;
@@ -456,6 +467,11 @@ private:
     bool          has_batch_attn_mr3_g3_      = false;
     bool          has_batch_attn_mr4_g3_      = false;
     bool          has_batch_attn_mr6_g3_      = false;
+    bool          has_batch_attn_m1_wht_g3_   = false;
+    bool          has_batch_attn_mr2_wht_g3_  = false;
+    bool          has_batch_attn_mr3_wht_g3_  = false;
+    bool          has_batch_attn_mr4_wht_g3_  = false;
+    bool          has_batch_attn_mr6_wht_g3_  = false;
     bool          batch_weights_supported_    = false;
     CompositeKernelRegistry* comp_kernels_    = nullptr;
     std::vector<BufferView>  batch_conv_attn_views_;
@@ -470,6 +486,7 @@ private:
     MetalBuffer   batch_ctr_;
     MetalBuffer   batch_dummy_;
     MetalBuffer   batch_attn_descs_;
+    MetalBuffer   batch_attn_wht_descs_;
 
     struct PendingTapEntry {
         SequenceKVState* slot           = nullptr;
