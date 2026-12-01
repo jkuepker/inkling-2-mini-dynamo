@@ -4219,7 +4219,7 @@ inline void mr_g3_batch_body(
     }
 }
 
-kernel void ink_attn_decode_mr2_g3_batch(
+kernel void ink_attn_decode_mr2_g3_batch_simt(
     device const ushort* q_raw        [[buffer(0)]],
     device const ushort* r_raw        [[buffer(1)]],
     device const ushort* gate         [[buffer(2)]],
@@ -4947,10 +4947,10 @@ kernel void NAME(                                                               
                                  smem4, qw_tg, r_tg4, part_m, part_l);                             \
 }
 
-DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr2_wht_g3_batch, 2u,  6)
-DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr3_wht_g3_batch, 3u,  9)
-DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr4_wht_g3_batch, 4u, 12)
-DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr6_wht_g3_batch, 6u, 18)
+DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr2_wht_g3_batch_simt, 2u,  6)
+DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr3_wht_g3_batch_simt, 3u,  9)
+DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr4_wht_g3_batch_simt, 4u, 12)
+DEFINE_MR_WHT_G3_BATCH(ink_attn_decode_mr6_wht_g3_batch_simt, 6u, 18)
 
 // ============================================================================
 // v0.9.0 Goldmine 3B — Lean <=56-VGPR 2-Row Warp-Shared WHT-128 Batch Attention (`mr{2,3,4,6}_wht_g3_batch_v090`):
