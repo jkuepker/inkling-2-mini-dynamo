@@ -2762,8 +2762,8 @@ struct BatchAttnStreamDesc {
     device ushort*    kv_cache_v;  // 24
     device const int* page_table;  // 32
     uint              pos0;        // 40
-    uint              row_off;     // 44 (0..31 starting global row in q/r/gate/sink/k/v/out_gated)
-    uint              rcnt;        // 48 (1..4 contiguous causal rows for stream b)
+    uint              row_off;     // 44 (0..63 starting global row in q/r/gate/sink/k/v/out_gated)
+    uint              rcnt;        // 48 (1..6 contiguous causal rows for stream b)
     uint              pad[3];      // 52..63
 };
 
@@ -3340,14 +3340,16 @@ kernel void ink_attn_decode_m1_g3_batch(
 }
 
 // ============================================================================
-// 1-Dispatch Multi-Row GQA-3 Batched BF16 Decode/Verify Attention:
+// 1-Dispatch Multi-Row GQA-3 Batched BF16 Decode/Verify Attention (`row_off in 0..63`, `rcnt in 1..6`):
 // - `ink_attn_decode_mr2_g3_batch` (`MAX_NR = 2`, 5.75 KiB SRAM -> 4 TGs/core, zero spill)
+// - `ink_attn_decode_mr3_g3_batch` (`MAX_NR = 3`, 6.59 KiB SRAM -> 4 TGs/core, MAX_QL=5, zero spill)
 // - `ink_attn_decode_mr4_g3_batch` (`MAX_NR = 4`, 7.44 KiB SRAM -> 4 TGs/core, zero spill)
+// - `ink_attn_decode_mr6_g3_batch` (`MAX_NR = 6`, 9.13 KiB SRAM -> 3 TGs/core, MAX_QL=5, zero spill)
 // Grid: `(Hk=8, 1, B)`, TG: 256T (`8` warps), 15 buffers + `AttnDecodeParams` (`ap.R = B`).
 // Causally updates `conv_ring_k/v` and `kv_cache_k/v` for `r = 0..rcnt-1` at `pos0 + r`, and
 // shares every BF16 KV load across all 3 GQA Q-heads AND all `rcnt` causal rows in 1 KV pass!
 // Uses 32-lane parallel rank-16 rel-bias reduction (100% SIMD utilization, -30 VGPRs) and
-// 2-half warp-split (`hz = 0,1`, max 6 queries/warp = 36 acc regs -> zero spill!) for `rcnt = 3..4`.
+// 1/2/4-group warp partitioning (every group spans <= 2 rows, <= 5..6 queries/warp -> zero spill!).
 // ============================================================================
 template <uint MAX_NR>
 inline void mr_g3_batch_body(
@@ -3376,7 +3378,8 @@ inline void mr_g3_batch_body(
     threadgroup float*   part_m,
     threadgroup float*   part_l) {
     using namespace ad_util;
-    constexpr uint G = 3u, D = 128u, MAX_QL = 6u;
+    constexpr uint G = 3u, D = 128u;
+    constexpr uint MAX_QL = (MAX_NR == 3u || MAX_NR == 6u) ? 5u : 6u;
     const uint kvh = tg.x;
     const uint b   = tg.z;
     if (kvh >= p.Hk || b >= p.R) return;
@@ -3510,14 +3513,50 @@ inline void mr_g3_batch_body(
         st_bf4(ring_v + ulong(rp) * kv_c + kvh_off, xv_cur_sv);
     }
 
-    // For `MAX_NR > 2` and `nr >= 3`, split 8 warps into 2 halves (`hz = 0,1`) sharing L1D KV
-    // with at most 6 queries/warp (`36` accumulator regs -> zero register spill!).
-    const bool split_hz = (MAX_NR > 2u) && (nr >= 3u);
-    const uint hz       = split_hz ? (sg >> 2u) : 0u;
-    const uint lsg      = split_hz ? (sg & 3u)  : sg;
-    const uint tile_st  = split_hz ? 4u : 8u;
-    const uint q_beg    = split_hz ? ((nr == 3u) ? (hz * 5u) : (hz * 6u)) : 0u;
-    const uint nq_sub   = split_hz ? ((nr == 3u) ? ((hz == 0u) ? 5u : 4u) : 6u) : nq;
+    // Unified 1/2/4-group warp partitioning across the 8 warps:
+    // - Every group covers a contiguous slice `[q_beg, q_beg + nq_sub)` spanning AT MOST 2 rows
+    //   (`row_a` and `row_a + 1`) and AT MOST `MAX_QL` queries (`<= 5` for mr3/mr6, `<= 6` for mr2/mr4 -> zero spill!).
+    uint n_grp = 1u;
+    if (MAX_NR >= 6u && nr >= 4u) {
+        n_grp = 4u;
+    } else if ((MAX_NR >= 3u && nr >= 3u) || (MAX_QL < 6u && nr >= 2u)) {
+        n_grp = 2u;
+    }
+    const uint grp_sz  = (n_grp == 4u) ? 2u : ((n_grp == 2u) ? 4u : 8u);
+    const uint grp     = (n_grp == 4u) ? (sg >> 1u) : ((n_grp == 2u) ? (sg >> 2u) : 0u);
+    const uint lsg     = sg & (grp_sz - 1u);
+    const uint tile_st = grp_sz;
+
+    uint q_beg = 0u, nq_sub = nq, n_ep = nq;
+    if (n_grp == 2u) {
+        if (nr == 2u) {        // [3, 3] -> rows {0}, {1}
+            q_beg = grp * 3u;
+            nq_sub = 3u;
+            n_ep = 3u;
+        } else if (nr == 3u) { // [5, 4] -> rows {0,1}, {1,2}
+            q_beg = grp * 5u;
+            nq_sub = (grp == 0u) ? 5u : 4u;
+            n_ep = 5u;
+        } else {               // nr == 4: [6, 6] -> rows {0,1}, {2,3}
+            q_beg = grp * 6u;
+            nq_sub = 6u;
+            n_ep = 6u;
+        }
+    } else if (n_grp == 4u) {
+        if (nr == 4u) {        // [3, 3, 3, 3] -> rows {0}, {1}, {2}, {3}
+            q_beg = grp * 3u;
+            nq_sub = 3u;
+            n_ep = 3u;
+        } else if (nr == 5u) { // [4, 4, 4, 3] -> rows {0,1}, {1,2}, {2,3}, {4}
+            q_beg = grp * 4u;
+            nq_sub = (grp < 3u) ? 4u : 3u;
+            n_ep = 4u;
+        } else {               // nr == 6: [5, 4, 5, 4] -> rows {0,1}, {1,2}, {3,4}, {4,5}
+            q_beg = (grp >> 1u) * 9u + (grp & 1u) * 5u;
+            nq_sub = ((grp & 1u) == 0u) ? 5u : 4u;
+            n_ep = 5u;
+        }
+    }
     const uint row_a    = q_beg / G;
     const uint split_ql = (row_a + 1u) * G - q_beg;
     const uint lane_k   = lane & 7u;
@@ -3684,8 +3723,7 @@ inline void mr_g3_batch_body(
     }
 
     // Epilogue: warp reduction + sink + sigmoid gate.
-    // When `split_hz` is true, `hz=0` (`sg=0..3`) and `hz=1` (`sg=4..7`) merge & store in parallel!
-    const uint n_ep = split_hz ? ((nr == 3u) ? 5u : 6u) : nq;
+    // All `n_grp` group leaders (`lsg == 0`) merge & store in parallel!
     #pragma unroll
     for (uint ql = 0u; ql < MAX_QL; ++ql) {
         if (ql >= n_ep) break;
@@ -3701,8 +3739,8 @@ inline void mr_g3_batch_body(
             const uint qi = q_beg + ql;
             const uint rr = qi / G;
             const uint hq = h0 + (qi - rr * G);
-            const uint s_beg = split_hz ? (hz * 4u) : 0u;
-            const uint s_end = split_hz ? (s_beg + 4u) : 8u;
+            const uint s_beg = grp * grp_sz;
+            const uint s_end = s_beg + grp_sz;
             float  m_tot = -INFINITY, l_tot = 0.0f;
             float4 a_tot = float4(0.0f);
             for (uint s = s_beg; s < s_end; ++s) {
@@ -3756,6 +3794,38 @@ kernel void ink_attn_decode_mr2_g3_batch(
                          smem4, q_tg, r_tg4, part_m, part_l);
 }
 
+kernel void ink_attn_decode_mr3_g3_batch(
+    device const ushort* q_raw        [[buffer(0)]],
+    device const ushort* r_raw        [[buffer(1)]],
+    device const ushort* gate         [[buffer(2)]],
+    device const ushort* sink         [[buffer(3)]],
+    device const ushort* k_raw        [[buffer(4)]],
+    device const ushort* v_raw        [[buffer(5)]],
+    device const ushort* k_taps       [[buffer(6)]],
+    device const ushort* v_taps       [[buffer(7)]],
+    device const ushort* q_l2_scale   [[buffer(8)]],
+    device const ushort* rel_l2_scale [[buffer(9)]],
+    device const ushort* rel_proj_t   [[buffer(10)]],
+    device const ushort* k_sconv_w    [[buffer(11)]],
+    device const ushort* v_sconv_w    [[buffer(12)]],
+    device const BatchAttnStreamDesc* descs [[buffer(13)]],
+    device ushort*       out_gated    [[buffer(14)]],
+    constant ad_util::AttnDecodeParams& p [[buffer(15)]],
+    uint3 tg     [[threadgroup_position_in_grid]],
+    uint  sg     [[simdgroup_index_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]]) {
+    // 4096 B smem4 + 2304 B q_tg + 288 B r_tg4 + 64 B part_m/l = 6752 B <= 8 KiB (4 TGs/core, MAX_QL=5!)
+    threadgroup float4  smem4[8 * 32];
+    threadgroup bfloat4 q_tg[9][32];
+    threadgroup bfloat4 r_tg4[9][4];
+    threadgroup float   part_m[8];
+    threadgroup float   part_l[8];
+    mr_g3_batch_body<3u>(q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,
+                         q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,
+                         descs, out_gated, p, tg, sg, lane,
+                         smem4, q_tg, r_tg4, part_m, part_l);
+}
+
 kernel void ink_attn_decode_mr4_g3_batch(
     device const ushort* q_raw        [[buffer(0)]],
     device const ushort* r_raw        [[buffer(1)]],
@@ -3783,6 +3853,38 @@ kernel void ink_attn_decode_mr4_g3_batch(
     threadgroup float   part_m[8];
     threadgroup float   part_l[8];
     mr_g3_batch_body<4u>(q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,
+                         q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,
+                         descs, out_gated, p, tg, sg, lane,
+                         smem4, q_tg, r_tg4, part_m, part_l);
+}
+
+kernel void ink_attn_decode_mr6_g3_batch(
+    device const ushort* q_raw        [[buffer(0)]],
+    device const ushort* r_raw        [[buffer(1)]],
+    device const ushort* gate         [[buffer(2)]],
+    device const ushort* sink         [[buffer(3)]],
+    device const ushort* k_raw        [[buffer(4)]],
+    device const ushort* v_raw        [[buffer(5)]],
+    device const ushort* k_taps       [[buffer(6)]],
+    device const ushort* v_taps       [[buffer(7)]],
+    device const ushort* q_l2_scale   [[buffer(8)]],
+    device const ushort* rel_l2_scale [[buffer(9)]],
+    device const ushort* rel_proj_t   [[buffer(10)]],
+    device const ushort* k_sconv_w    [[buffer(11)]],
+    device const ushort* v_sconv_w    [[buffer(12)]],
+    device const BatchAttnStreamDesc* descs [[buffer(13)]],
+    device ushort*       out_gated    [[buffer(14)]],
+    constant ad_util::AttnDecodeParams& p [[buffer(15)]],
+    uint3 tg     [[threadgroup_position_in_grid]],
+    uint  sg     [[simdgroup_index_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]]) {
+    // 4096 B smem4 + 4608 B q_tg + 576 B r_tg4 + 64 B part_m/l = 9344 B <= 10.6 KiB (3 TGs/core, MAX_QL=5!)
+    threadgroup float4  smem4[8 * 32];
+    threadgroup bfloat4 q_tg[18][32];
+    threadgroup bfloat4 r_tg4[18][4];
+    threadgroup float   part_m[8];
+    threadgroup float   part_l[8];
+    mr_g3_batch_body<6u>(q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,
                          q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,
                          descs, out_gated, p, tg, sg, lane,
                          smem4, q_tg, r_tg4, part_m, part_l);
