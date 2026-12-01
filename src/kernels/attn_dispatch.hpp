@@ -239,7 +239,57 @@ struct alignas(4) UnionEntry {
 };
 static_assert(sizeof(UnionEntry) == 24);
 
+// Exact GPU stream descriptor layouts for 1-dispatch batched decode/verify attention:
+// - `BatchAttnStreamDesc` (64 B): BF16 KV (`ink_attn_decode_{m1,mr2,mr3,mr4,mr6}_g3_batch`)
+// - `BatchAttnWhtStreamDesc` (96 B): Quantized KV (`ink_attn_decode_{m1,mr2,mr3,mr4,mr6}_wht_g3_batch`)
+struct alignas(16) BatchAttnStreamDesc {
+    uint64_t conv_ring_k; // 0
+    uint64_t conv_ring_v; // 8
+    uint64_t kv_cache_k;  // 16
+    uint64_t kv_cache_v;  // 24
+    uint64_t page_table;  // 32
+    uint32_t pos0;        // 40
+    uint32_t row_off;     // 44
+    uint32_t rcnt;        // 48
+    uint32_t pad[3];      // 52..63
+};
+static_assert(sizeof(BatchAttnStreamDesc) == 64);
+
+struct alignas(16) BatchAttnWhtStreamDesc {
+    uint64_t conv_ring_k; // 0
+    uint64_t conv_ring_v; // 8
+    uint64_t kv_cache_k;  // 16
+    uint64_t kv_cache_v;  // 24
+    uint64_t kv_scales_k; // 32
+    uint64_t kv_scales_v; // 40
+    uint64_t kv_hot_bf16; // 48
+    uint64_t page_table;  // 56
+    uint32_t pos0;        // 64
+    uint32_t row_off;     // 68
+    uint32_t rcnt;        // 72
+    uint32_t pad[5];      // 76..95
+};
+static_assert(sizeof(BatchAttnWhtStreamDesc) == 96);
+
 } // namespace attn_abi
+
+struct BatchAttnDecodeDispatch {
+    BufferView q_raw, r_raw, gate, sink, k_raw, v_raw;
+    BufferView k_taps, v_taps;           // Full visits only
+    BufferView q_l2_scale, rel_l2_scale; // [24,128], [24,16] BF16
+    BufferView rel_proj_t;               // [1024, 16] BF16
+    BufferView k_sconv_w, v_sconv_w;     // [4, 1024] BF16
+    BufferView stream_descs;             // BatchAttnStreamDesc[B] (BF16) or BatchAttnWhtStreamDesc[B] (quantized)
+    BufferView out_gated;                // [total_rows, 3072] BF16
+    uint32_t   num_streams   = 1;        // B in 1..16
+    uint32_t   max_rcnt      = 1;        // max(rcnt[b]) in 1..6 (selects m1/mr2/mr3/mr4/mr6)
+    uint32_t   ring_capacity = kSlidingWindow + kRingMargin; // 1040
+    uint32_t   page_tokens   = kDefaultGlobalPageTokens;     // 256
+    KVDtype    kv_dtype      = KVDtype::BF16;
+    bool       is_full_visit = false;
+    bool       open_verify   = false;
+    bool       has_hot_bf16  = false;    // Enables hot-64 + [0..4) BF16 slab (`flags & 64u`) when kv_dtype != BF16
+};
 
 struct TreeCompactVisit {
     BufferView kv_cache_k, kv_cache_v;
@@ -277,6 +327,8 @@ public:
 
     void encode_visit_prep_inproj(MetalCommandStream& s, const VisitPrepInProjDispatch& p);
     void encode_attn_decode_fused(MetalCommandStream& s, const AttnDecodeFusedDispatch& p);
+    void encode_attn_decode_batch(MetalCommandStream& s, const BatchAttnDecodeDispatch& p);
+    bool supports_batch_attn_decode(KVDtype kv_dtype, uint32_t max_rcnt) const noexcept;
     void encode_attn_prefill_nax(MetalCommandStream& s, const AttnPrefillNaxDispatch& p);
     void encode_wo_postnorm_route(MetalCommandStream& s, const WoPostNormRouteDispatch& p);
     void encode_loop_msg_pre(MetalCommandStream& s, const LoopMsgPreDispatch& p);
@@ -295,6 +347,25 @@ public:
     bool v070_prefill_opt_enabled() const noexcept { return v070_prefill_opt_; }
     void set_v070_swa_mode(int m) noexcept { v070_swa_mode_ = m; }
     void set_v070_int8_mode(int m) noexcept { v070_int8_mode_ = m; }
+
+    // v0.8.0 prefill loop / convmix / visit-prep + R=1..8 loop optimization toggles (default enabled; allows paired ABBA vs v0.7.0).
+    void set_v080_prefill_loop_opt_enabled(bool en) noexcept { v080_prefill_loop_opt_ = en; }
+    bool v080_prefill_loop_opt_enabled() const noexcept { return v080_prefill_loop_opt_; }
+    void set_v080_r8_loop_opt_enabled(bool en) noexcept { v080_r8_loop_opt_ = en; }
+    bool v080_r8_loop_opt_enabled() const noexcept { return v080_r8_loop_opt_; }
+    void set_v080_wht_batch_opt_enabled(bool en) noexcept { v080_wht_batch_opt_ = en; }
+    bool v080_wht_batch_opt_enabled() const noexcept { return v080_wht_batch_opt_; }
+    void set_v080_loop_msg_cfg(uint32_t gx, uint32_t rows_tg) noexcept {
+        v080_loop_msg_gx_ = gx;
+        v080_loop_msg_rows_ = rows_tg;
+    }
+    void set_v080_chunk_cfg(uint32_t s3_sd1, uint32_t s3_sd3, uint32_t s1, bool chunk_pre, bool fuse_norm_route) noexcept {
+        v080_chunk_s3_sd1_ = s3_sd1;
+        v080_chunk_s3_sd3_ = s3_sd3;
+        v080_chunk_s1_ = s1;
+        v080_chunk_pre_ = chunk_pre;
+        v080_fuse_norm_route_ = fuse_norm_route;
+    }
 
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
@@ -370,6 +441,25 @@ private:
                                       const BufferView& router_bias = BufferView{},
                                       const BufferView& out_ids = BufferView{},
                                       const BufferView& out_wts = BufferView{});
+    void encode_ctrl_down_dequant(MetalCommandStream& s, uint32_t S, const QuantWeightView* down,
+                                  const BufferView& w_l_half, const BufferView& w_r_bf);
+    void encode_loop_blend_nax_v4_chunk(MetalCommandStream& s,
+                                        uint32_t S, uint32_t Sd, uint32_t r0, uint32_t bt, uint32_t T_tot,
+                                        bool dest_local,
+                                        const BufferView& dest_uh, const BufferView& inv_wd, const BufferView& msgs,
+                                        const BufferView& w_l_half, const BufferView& w_r_bf,
+                                        const BufferView& h_buf, const BufferView& y_scale_buf,
+                                        const BufferView& y_half_buf, const BufferView& ss_part_buf,
+                                        const QuantWeightView* down, const QuantWeightView* gain,
+                                        const QuantWeightView* forget, const BufferView* norm_w,
+                                        const BufferView* out_x,
+                                        bool route_after = false,
+                                        const attn_abi::RouterNormParams* rp_rt_base = nullptr,
+                                        const BufferView& router_w = BufferView{},
+                                        const BufferView& router_bias = BufferView{},
+                                        const BufferView& out_ids = BufferView{},
+                                        const BufferView& out_wts = BufferView{});
+    uint64_t loop_nax_v4_ws_need(uint32_t S, uint32_t Sd, uint32_t T, uint32_t bt, bool chunk_pre) const noexcept;
     void encode_route_par(MetalCommandStream& s, uint32_t slot, const attn_abi::RouterNormParams& rp, uint32_t rows,
                           const BufferView& mlp_in, const BufferView& router_w, const BufferView& router_bias,
                           const BufferView& ids, const BufferView& wts, const BufferView& union_table,
@@ -389,6 +479,7 @@ private:
     MetalPipeline pso_visit_prep_norm_;
     MetalPipeline pso_loop_msg_pre_;
     MetalPipeline pso_loop_msg_pre_vec_;
+    MetalPipeline pso_loop_msg_pre_fast_;
     MetalPipeline pso_loop_blend_pair_;
     MetalPipeline pso_loop_blend_down_;
     MetalPipeline pso_loop_blend_gate_norm_;
@@ -492,6 +583,16 @@ private:
     MetalPipeline pso_decode_mr4_quant_tree_;
     MetalPipeline pso_decode_mr8_quant_;
     MetalPipeline pso_decode_mr8_quant_tree_;
+    MetalPipeline pso_decode_m1_g3_batch_;
+    MetalPipeline pso_decode_mr2_g3_batch_;
+    MetalPipeline pso_decode_mr3_g3_batch_;
+    MetalPipeline pso_decode_mr4_g3_batch_;
+    MetalPipeline pso_decode_mr6_g3_batch_;
+    MetalPipeline pso_decode_m1_wht_g3_batch_;
+    MetalPipeline pso_decode_mr2_wht_g3_batch_;
+    MetalPipeline pso_decode_mr3_wht_g3_batch_;
+    MetalPipeline pso_decode_mr4_wht_g3_batch_;
+    MetalPipeline pso_decode_mr6_wht_g3_batch_;
     MetalPipeline pso_tree_commit_compact_;
 
     bool     tree_active_       = false;
@@ -524,11 +625,33 @@ private:
     MetalPipeline pso_prefill_int8_nax_hist_;
     MetalPipeline pso_prefill_int8_nax_local_;
     MetalPipeline pso_prefill_int8_nax_s6_v2_;
+    // v0.8.0 prefill loop blend & fast split VisitPrepInProj (attn_prefill_nax.metal)
+    MetalPipeline pso_ctrl_down_dequant_;
+    MetalPipeline pso_loop_down_nax_direct_v2_;
+    MetalPipeline pso_loop_down_nax_direct_v2_bm16_;
+    MetalPipeline pso_loop_down_nax_direct_v3_;
+    MetalPipeline pso_loop_gf_y_nax_v4_;
+    MetalPipeline pso_loop_norm_y_half_;
+    MetalPipeline pso_loop_norm_route_nax_topk_;
+    MetalPipeline pso_vp_dequant_nvfp4_to_bf16_;
+    MetalPipeline pso_vp_inproj_main_dq_bf_128x128_;
+    MetalPipeline pso_vp_inproj_aux_nax_;
 
     bool v060_opt_ = true;
     bool v070_prefill_opt_ = true;
     int  v070_swa_mode_ = 0;   // 0=bf16+f16o (default: 1.65-1.75x, 1.2e-3 FP32-GT!), 1=fp16, 2=bf16+f32o
     int  v070_int8_mode_ = 0;  // 0=auto (2-stage pos0>=4096 else 1-stage v2), 1=1-stage v2, 2=2-stage
+    bool     v080_prefill_loop_opt_ = true;
+    bool     v080_r8_loop_opt_      = true;
+    bool     v080_wht_batch_opt_    = true;
+    bool     v080_down_v3_          = true;
+    uint32_t v080_loop_msg_gx_      = 2u;
+    uint32_t v080_loop_msg_rows_    = 1u;
+    uint32_t v080_chunk_s3_sd1_     = 2048u;
+    uint32_t v080_chunk_s3_sd3_     = 2048u;
+    uint32_t v080_chunk_s1_         = 4096u;
+    bool     v080_chunk_pre_        = true;
+    bool     v080_fuse_norm_route_  = true;
 };
 
 } // namespace dynamo

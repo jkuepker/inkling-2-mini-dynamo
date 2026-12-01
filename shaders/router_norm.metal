@@ -1556,7 +1556,7 @@ kernel void NAME(device const ushort* attn_out       [[buffer(0)]],             
                  device const ushort* attn_sconv_w   [[buffer(5)]],                              \
                  device ushort*       attn_conv_ring [[buffer(6)]],                              \
                  device ushort*       out_proj       [[buffer(7)]],                              \
-                 coherent(device) device ushort* out_attn_conv [[buffer(8)]],                              \
+                 coherent(device) device ushort* out_attn_conv [[buffer(8)]],                    \
                  constant rn_util::RouterNormParams& p [[buffer(9)]],                            \
                  uint tgid [[threadgroup_position_in_grid]],                                     \
                  uint tid  [[thread_position_in_threadgroup]],                                   \
@@ -3913,7 +3913,7 @@ kernel void ink_norm_route_from_y_m1(
     uint sg    [[simdgroup_index_in_threadgroup]],
     uint nsg   [[simdgroups_per_threadgroup]]) {
     threadgroup ushort x_tg[2304];
-    threadgroup float  inv_s[1];
+    threadgroup float  inv_s[16];
     threadgroup uint   last_flag;
     threadgroup uint   sg_cnt[8];
 
@@ -3989,51 +3989,138 @@ kernel void ink_norm_route_from_y_m1(
         return;
     }
 
-    for (uint r = 0u; r < R; ++r) {
-        if (sg == 0u) {
+    if ((p.flags & 8192u) == 0u && (D & 7u) == 0u) {
+        // v0.8.0 Goldmine 2: ZERO-barrier-loop, 1x `router_w` read across `rc <= 8` rows (EXACT 0-bit-diff vs R=1!)
+        for (uint r = sg; r < R; r += nsg) {
             float t = 0.0f;
             for (uint q = lane; q < ntx; q += 32u) t += ss_ws[ulong(r) * ntx + q];
             t = simd_sum(t);
-            if (lane == 0u) inv_s[0] = precise::rsqrt(t / float(D) + p.eps);
+            if (lane == 0u) inv_s[r] = precise::rsqrt(t / float(D) + p.eps);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        const float inv = inv_s[0];
-        device const float4* yr4 = (device const float4*)(y_ws + ulong(r) * D);
-        device ushort4*      xm4 = (device ushort4*)(out_mlp_in + ulong(r) * D);
-        for (uint c4 = tid; c4 < (D >> 2u); c4 += nsg * 32u) {
-            const float4  y4 = yr4[c4];
-            const ushort4 w4 = nw4[c4];
-            const ushort4 bv = ushort4(rn_util::f2bf(y4.x * inv * rn_util::bf2f(w4.x)),
-                                       rn_util::f2bf(y4.y * inv * rn_util::bf2f(w4.y)),
-                                       rn_util::f2bf(y4.z * inv * rn_util::bf2f(w4.z)),
-                                       rn_util::f2bf(y4.w * inv * rn_util::bf2f(w4.w)));
-            xt4[c4] = bv;
-            if (write_gm) xm4[c4] = bv;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (sg < rows_per_tg && e < p.E) {
-            constexpr uint U = 4u, BLOCK = 32u * U;
-            const uint nblk = k8 / BLOCK;
-            float acc = 0.0f;
-            uint i = lane;
-            for (uint b = 0u; b < nblk; ++b, i += BLOCK) {
-                _Pragma("clang loop unroll(full)")
-                for (uint u = 0u; u < U; ++u) {
-                    const uint c = i + 32u * u;
-                    acc += rn_util::dot8_u4(rn_util::bf_load8(wr_s + c * 8u, w_a16),
-                                            rn_util::load_uint4_tg(x_tg, c));
+        if (write_gm) {
+            const uint d4 = D >> 2u;
+            for (uint r = 0u; r < R; ++r) {
+                const float inv = inv_s[r];
+                device const float4* yr4 = (device const float4*)(y_ws + ulong(r) * D);
+                device ushort4*      xm4 = (device ushort4*)(out_mlp_in + ulong(r) * D);
+                for (uint c4 = tid; c4 < d4; c4 += nsg * 32u) {
+                    const float4  y4 = yr4[c4];
+                    const ushort4 w4 = nw4[c4];
+                    xm4[c4] = ushort4(rn_util::f2bf((y4.x * inv) * rn_util::bf2f(w4.x)),
+                                      rn_util::f2bf((y4.y * inv) * rn_util::bf2f(w4.y)),
+                                      rn_util::f2bf((y4.z * inv) * rn_util::bf2f(w4.z)),
+                                      rn_util::f2bf((y4.w * inv) * rn_util::bf2f(w4.w)));
                 }
             }
-            for (i = nblk * BLOCK + lane; i < k8; i += 32u) {
-                acc += rn_util::dot8_u4(rn_util::bf_load8(wr_s + i * 8u, w_a16),
-                                        rn_util::load_uint4_tg(x_tg, i));
-            }
-            const float lv = simd_sum(acc);
-            if (lane == 0u) logits[ulong(r) * p.E + e] = lv;
         }
-        if (r + 1u < R) threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < rows_per_tg && e < p.E) {
+            if (R <= 4u) {
+                float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                for (uint c = lane; c < k8; c += 32u) {
+                    const uint4 wv = rn_util::bf_load8(wr_s + c * 8u, w_a16);
+                    const ushort4 wa = nw4[2u * c + 0u];
+                    const ushort4 wb = nw4[2u * c + 1u];
+                    const float4 nfa = float4(rn_util::bf2f(wa.x), rn_util::bf2f(wa.y), rn_util::bf2f(wa.z), rn_util::bf2f(wa.w));
+                    const float4 nfb = float4(rn_util::bf2f(wb.x), rn_util::bf2f(wb.y), rn_util::bf2f(wb.z), rn_util::bf2f(wb.w));
+                    #pragma unroll
+                    for (uint lr = 0u; lr < 4u; ++lr) {
+                        if (lr < R) {
+                            const float inv = inv_s[lr];
+                            device const float4* yp = (device const float4*)(y_ws + ulong(lr) * D) + 2u * c;
+                            const float4 ya = (yp[0] * inv) * nfa;
+                            const float4 yb = (yp[1] * inv) * nfb;
+                            const ushort4 ba = ushort4(rn_util::f2bf(ya.x), rn_util::f2bf(ya.y), rn_util::f2bf(ya.z), rn_util::f2bf(ya.w));
+                            const ushort4 bb = ushort4(rn_util::f2bf(yb.x), rn_util::f2bf(yb.y), rn_util::f2bf(yb.z), rn_util::f2bf(yb.w));
+                            const uint2 u0 = as_type<uint2>(ba);
+                            const uint2 u1 = as_type<uint2>(bb);
+                            acc[lr] += rn_util::dot8_u4(wv, uint4(u0.x, u0.y, u1.x, u1.y));
+                        }
+                    }
+                }
+                for (uint lr = 0u; lr < R; ++lr) {
+                    const float lv = simd_sum(acc[lr]);
+                    if (lane == 0u) logits[ulong(lr) * p.E + e] = lv;
+                }
+            } else {
+                for (uint r0 = 0u; r0 < R; r0 += 8u) {
+                    const uint rc = min(8u, R - r0);
+                    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    for (uint c = lane; c < k8; c += 32u) {
+                        const uint4 wv = rn_util::bf_load8(wr_s + c * 8u, w_a16);
+                        const ushort4 wa = nw4[2u * c + 0u];
+                        const ushort4 wb = nw4[2u * c + 1u];
+                        const float4 nfa = float4(rn_util::bf2f(wa.x), rn_util::bf2f(wa.y), rn_util::bf2f(wa.z), rn_util::bf2f(wa.w));
+                        const float4 nfb = float4(rn_util::bf2f(wb.x), rn_util::bf2f(wb.y), rn_util::bf2f(wb.z), rn_util::bf2f(wb.w));
+                        for (uint lr = 0u; lr < rc; ++lr) {
+                            const uint r = r0 + lr;
+                            const float inv = inv_s[r];
+                            device const float4* yp = (device const float4*)(y_ws + ulong(r) * D) + 2u * c;
+                            const float4 ya = (yp[0] * inv) * nfa;
+                            const float4 yb = (yp[1] * inv) * nfb;
+                            const ushort4 ba = ushort4(rn_util::f2bf(ya.x), rn_util::f2bf(ya.y), rn_util::f2bf(ya.z), rn_util::f2bf(ya.w));
+                            const ushort4 bb = ushort4(rn_util::f2bf(yb.x), rn_util::f2bf(yb.y), rn_util::f2bf(yb.z), rn_util::f2bf(yb.w));
+                            const uint2 u0 = as_type<uint2>(ba);
+                            const uint2 u1 = as_type<uint2>(bb);
+                            acc[lr] += rn_util::dot8_u4(wv, uint4(u0.x, u0.y, u1.x, u1.y));
+                        }
+                    }
+                    for (uint lr = 0u; lr < rc; ++lr) {
+                        const float lv = simd_sum(acc[lr]);
+                        if (lane == 0u) logits[ulong(r0 + lr) * p.E + e] = lv;
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint r = 0u; r < R; ++r) {
+            if (sg == 0u) {
+                float t = 0.0f;
+                for (uint q = lane; q < ntx; q += 32u) t += ss_ws[ulong(r) * ntx + q];
+                t = simd_sum(t);
+                if (lane == 0u) inv_s[0] = precise::rsqrt(t / float(D) + p.eps);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const float inv = inv_s[0];
+            device const float4* yr4 = (device const float4*)(y_ws + ulong(r) * D);
+            device ushort4*      xm4 = (device ushort4*)(out_mlp_in + ulong(r) * D);
+            for (uint c4 = tid; c4 < (D >> 2u); c4 += nsg * 32u) {
+                const float4  y4 = yr4[c4];
+                const ushort4 w4 = nw4[c4];
+                const ushort4 bv = ushort4(rn_util::f2bf(y4.x * inv * rn_util::bf2f(w4.x)),
+                                           rn_util::f2bf(y4.y * inv * rn_util::bf2f(w4.y)),
+                                           rn_util::f2bf(y4.z * inv * rn_util::bf2f(w4.z)),
+                                           rn_util::f2bf(y4.w * inv * rn_util::bf2f(w4.w)));
+                xt4[c4] = bv;
+                if (write_gm) xm4[c4] = bv;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (sg < rows_per_tg && e < p.E) {
+                constexpr uint U = 4u, BLOCK = 32u * U;
+                const uint nblk = k8 / BLOCK;
+                float acc = 0.0f;
+                uint i = lane;
+                for (uint b = 0u; b < nblk; ++b, i += BLOCK) {
+                    _Pragma("clang loop unroll(full)")
+                    for (uint u = 0u; u < U; ++u) {
+                        const uint c = i + 32u * u;
+                        acc += rn_util::dot8_u4(rn_util::bf_load8(wr_s + c * 8u, w_a16),
+                                                rn_util::load_uint4_tg(x_tg, c));
+                    }
+                }
+                for (i = nblk * BLOCK + lane; i < k8; i += 32u) {
+                    acc += rn_util::dot8_u4(rn_util::bf_load8(wr_s + i * 8u, w_a16),
+                                            rn_util::load_uint4_tg(x_tg, i));
+                }
+                const float lv = simd_sum(acc);
+                if (lane == 0u) logits[ulong(r) * p.E + e] = lv;
+            }
+            if (r + 1u < R) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
     }
 
     if (!rn_util::rt_last(ctr, ngrid, tid, &last_flag)) return;
@@ -5160,6 +5247,28 @@ kernel void ink_mix_route_part_vec(
     }
 
     if ((p.flags & 4u) != 0u) {
+        if ((p.flags & 4096u) != 0u) {
+            // v0.8.0 compact unit-RMS half dest (`|dest*wd| <= 48.0`) + `inv_wd`!
+            float ssd = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 3u; ++j) ssd += dot(mix[j], mix[j]);
+            const float sd_sg = simd_sum(ssd);
+            if (lane == 0u) part[sg] = sd_sg;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot_d = 0.0f;
+            for (uint s = 0u; s < nsg; ++s) tot_d += part[s];
+            const float mean_sq = tot_d / float(D) + p.src_eps;
+            const float wd_s = precise::rsqrt(mean_sq);
+            if (tid == 0u) ((device float*)out_pair)[t_loc] = precise::sqrt(mean_sq);
+            device bfloat4* d0b = (device bfloat4*)((device bfloat*)out_dest_f32 + ulong(t_loc) * D);
+            const float4 v_wd = float4(wd_s);
+            #pragma unroll
+            for (uint j = 0u; j < 3u; ++j) {
+                const uint c4 = tid + j * 192u;
+                if (c4 < D4) d0b[c4] = bfloat4(mix[j] * v_wd);
+            }
+            return;
+        }
         device float4* dst4 = (device float4*)(out_dest_f32 + ulong(t_loc) * D);
         float ssd = 0.0f;
         #pragma unroll
