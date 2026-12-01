@@ -384,6 +384,30 @@ public:
     void set_v010_prefill_opt_enabled(bool en) noexcept { v010_prefill_opt_ = en; }
     bool v010_prefill_opt_enabled() const noexcept { return v010_prefill_opt_; }
 
+    // v0.11.0 optimization toggles (default enabled; paired ABBA vs v0.10.0 + env rollback).
+    void set_v011_bf16_swa_nax_opt_enabled(bool en) noexcept { v011_bf16_swa_nax_opt_ = en; }
+    bool v011_bf16_swa_nax_opt_enabled() const noexcept { return v011_bf16_swa_nax_opt_; }
+    void set_v011_bf16_nax_thresholds(uint32_t swa_min_pos, uint32_t full_w8_min_pos, uint32_t full_w4_min_pos) noexcept {
+        v011_bf16_swa_min_pos_     = swa_min_pos;
+        v011_bf16_full_w8_min_pos_ = full_w8_min_pos;
+        v011_bf16_full_w4_min_pos_ = full_w4_min_pos;
+    }
+    void set_v011_batch_splitk_opt_enabled(bool en) noexcept { v011_batch_splitk_opt_ = en; }
+    bool v011_batch_splitk_opt_enabled() const noexcept { return v011_batch_splitk_opt_; }
+    void set_v011_batch_splitk_cfg(uint32_t swa_splits, uint32_t full_splits, uint32_t min_tiles32) noexcept {
+        v011_batch_swa_splits_  = swa_splits;
+        v011_batch_full_splits_ = full_splits;
+        v011_batch_min_tiles32_ = min_tiles32;
+    }
+    void set_v011_wht_nax_opt_enabled(bool en) noexcept { v011_wht_nax_opt_ = en; }
+    bool v011_wht_nax_opt_enabled() const noexcept { return v011_wht_nax_opt_; }
+    void set_v011_wht_nax_modes(uint32_t swa_mode, uint32_t full_mode) noexcept {
+        v011_wht_swa_mode_  = swa_mode;
+        v011_wht_full_mode_ = full_mode;
+    }
+    void set_v011_prefill_opt_enabled(bool en) noexcept { v011_prefill_opt_ = en; }
+    bool v011_prefill_opt_enabled() const noexcept { return v011_prefill_opt_; }
+
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
         return v.valid() ? v : dummy_buf_.view();
@@ -598,10 +622,8 @@ private:
     MetalPipeline pso_decode_mr8_;
     MetalPipeline pso_decode_mr8_tree_;
     MetalPipeline pso_decode_mr_nax_;
-    MetalPipeline pso_decode_mr1_bf16_nax_;
-    MetalPipeline pso_decode_mr4_bf16_nax_;
-    MetalPipeline pso_decode_mr16_bf16_nax_;
-    MetalPipeline pso_decode_mr16_bf16_nax_tree_;
+    // [mode: 0=w4c512 (Full>=3072), 1=w8c256 (SWA>=min, Full 1024..3071)][slot: 0=mr1, 1=mr2, 2=mr4, 3=mr8, 4=mr16, 5=tree]
+    MetalPipeline pso_decode_bf16_nax_[2][6];
     MetalPipeline pso_decode_mr4_quant_;
     MetalPipeline pso_decode_mr4_quant_tree_;
     MetalPipeline pso_decode_mr8_quant_;
@@ -611,12 +633,27 @@ private:
     MetalPipeline pso_decode_mr3_g3_batch_;
     MetalPipeline pso_decode_mr4_g3_batch_;
     MetalPipeline pso_decode_mr6_g3_batch_;
+    MetalPipeline pso_decode_m1_g3_batch_sk_;
+    MetalPipeline pso_decode_mr2_g3_batch_sk_;
+    MetalPipeline pso_decode_mr3_g3_batch_sk_;
+    MetalPipeline pso_decode_mr4_g3_batch_sk_;
+    MetalPipeline pso_decode_mr6_g3_batch_sk_;
     MetalPipeline pso_decode_mr2_g3_batch_simt_;
     MetalPipeline pso_decode_m1_wht_g3_batch_;
     MetalPipeline pso_decode_mr2_wht_g3_batch_;
     MetalPipeline pso_decode_mr3_wht_g3_batch_;
     MetalPipeline pso_decode_mr4_wht_g3_batch_;
     MetalPipeline pso_decode_mr6_wht_g3_batch_;
+    MetalPipeline pso_decode_m1_wht_g3_batch_sk_;
+    MetalPipeline pso_decode_mr2_wht_g3_batch_sk_;
+    MetalPipeline pso_decode_mr3_wht_g3_batch_sk_;
+    MetalPipeline pso_decode_mr4_wht_g3_batch_sk_;
+    MetalPipeline pso_decode_mr6_wht_g3_batch_sk_;
+    MetalPipeline pso_decode_mr1_whtq4_g3_batch_sk_;
+    MetalPipeline pso_decode_mr2_whtq4_g3_batch_sk_;
+    MetalPipeline pso_decode_mr3_whtq4_g3_batch_sk_;
+    MetalPipeline pso_decode_mr4_whtq4_g3_batch_sk_;
+    MetalPipeline pso_decode_mr6_whtq4_g3_batch_sk_;
     MetalPipeline pso_decode_mr2_wht_g3_batch_simt_;
     MetalPipeline pso_decode_mr3_wht_g3_batch_simt_;
     MetalPipeline pso_decode_mr4_wht_g3_batch_simt_;
@@ -627,6 +664,8 @@ private:
     MetalPipeline pso_decode_mr6_wht_g3_batch_v090_;
     MetalPipeline pso_decode_mr_wht_nax_;
     MetalPipeline pso_decode_mr_wht_nax_tree_;
+    // [mode: 0=w4c128, 1=w8c256, 2=w4c512, 3=w4c1024][slot: 0=mr1, 1=mr2, 2=mr4, 3=mr8, 4=mr16, 5=tree]
+    MetalPipeline pso_decode_whtq4_nax_[4][6];
     MetalPipeline pso_tree_commit_compact_;
 
     bool     tree_active_       = false;
@@ -681,6 +720,17 @@ private:
     // v0.10.0 Goldmine 3A prefill W_o 128x128 (lossless FP8 raw + BF16 NAX)
     MetalPipeline pso_wo_dequant_fp8_raw_to_bf16_;
     MetalPipeline pso_wo_dq_bf_128x128_;
+    // v0.11.0 Target 4 prefill attention, lossless flat dequant, zero-cb ct.store GEMMs, direct-aux & 2-warp split-N LoopDown v5
+    MetalPipeline pso_prefill_swa_fp16_f32_s6_v11_;
+    MetalPipeline pso_prefill_full_fp16_s6_v11_;
+    MetalPipeline pso_prefill_int8_nax_hist_pv128_;
+    MetalPipeline pso_prefill_int8_nax_s6_v2_pv128_;
+    MetalPipeline pso_wo_dequant_fp8_raw_flat_to_bf16_;
+    MetalPipeline pso_vp_dequant_fp8_flat_to_bf16_;
+    MetalPipeline pso_wo_dq_bf_64x128_;
+    MetalPipeline pso_vp_inproj_main_dq_bf_128x128_v11_;
+    MetalPipeline pso_vp_inproj_aux_dq_bf_;
+    MetalPipeline pso_loop_down_nax_direct_v5_;
 
     bool v060_opt_ = true;
     bool v070_prefill_opt_ = true;
@@ -702,9 +752,21 @@ private:
     bool     v090_r4_loop_opt_      = true;
     bool     v090_attn_opt_         = true;
     bool     v010_wht_nax_opt_      = true;
-    bool     v010_bf16_nax_opt_     = true;
-    bool     v010_bf16_batch_opt_   = true;
-    bool     v010_prefill_opt_      = true;
+    bool     v010_bf16_nax_opt_      = true;
+    bool     v010_bf16_batch_opt_    = true;
+    bool     v010_prefill_opt_       = true;
+    bool     v011_bf16_swa_nax_opt_     = true;
+    uint32_t v011_bf16_swa_min_pos_     = 1024u;
+    uint32_t v011_bf16_full_w8_min_pos_ = 1024u;
+    uint32_t v011_bf16_full_w4_min_pos_ = 3072u;
+    bool     v011_batch_splitk_opt_     = true;
+    uint32_t v011_batch_swa_splits_     = 0u;
+    uint32_t v011_batch_full_splits_    = 0u;
+    uint32_t v011_batch_min_tiles32_    = 0u;
+    bool     v011_wht_nax_opt_          = true;
+    uint32_t v011_wht_swa_mode_         = 0u;    // 0=w4c128 (auto default), 1=w8c256, 4=auto
+    uint32_t v011_wht_full_mode_        = 4u;    // 4=auto (<2048 w8c256, [2048,8192) w4c512, >=8192 w4c1024)
+    bool     v011_prefill_opt_          = true;
 };
 
 } // namespace dynamo

@@ -3011,26 +3011,39 @@ kernel void ink_attn_decode_m1_h24_batch(
 //   V latency, gates `rel_proj_t` + `relb` + `exp2` to `lane < 8u`, and uses branchless
 //   contiguous 8-key tiles (`contig_8`) for both Full and SWA visits!
 // ============================================================================
-kernel void ink_attn_decode_m1_g3_batch(
-    device const ushort* q_raw        [[buffer(0)]],
-    device const ushort* r_raw        [[buffer(1)]],
-    device const ushort* gate         [[buffer(2)]],
-    device const ushort* sink         [[buffer(3)]],
-    device const ushort* k_raw        [[buffer(4)]],
-    device const ushort* v_raw        [[buffer(5)]],
-    device const ushort* k_taps       [[buffer(6)]],
-    device const ushort* v_taps       [[buffer(7)]],
-    device const ushort* q_l2_scale   [[buffer(8)]],
-    device const ushort* rel_l2_scale [[buffer(9)]],
-    device const ushort* rel_proj_t   [[buffer(10)]],
-    device const ushort* k_sconv_w    [[buffer(11)]],
-    device const ushort* v_sconv_w    [[buffer(12)]],
-    device const BatchAttnStreamDesc* descs [[buffer(13)]],
-    device ushort*       out_gated    [[buffer(14)]],
-    constant ad_util::AttnDecodeParams& p [[buffer(15)]],
-    uint3 tg     [[threadgroup_position_in_grid]],
-    uint  sg     [[simdgroup_index_in_threadgroup]],
-    uint  lane   [[thread_index_in_simdgroup]]) {
+template <bool HAS_SPLITK>
+inline void m1_g3_batch_body(
+    device const ushort* q_raw,
+    device const ushort* r_raw,
+    device const ushort* gate,
+    device const ushort* sink,
+    device const ushort* k_raw,
+    device const ushort* v_raw,
+    device const ushort* k_taps,
+    device const ushort* v_taps,
+    device const ushort* q_l2_scale,
+    device const ushort* rel_l2_scale,
+    device const ushort* rel_proj_t,
+    device const ushort* k_sconv_w,
+    device const ushort* v_sconv_w,
+    device const BatchAttnStreamDesc* descs,
+    device ushort*       out_gated,
+    coherent(device) device float2* split_ml,
+    coherent(device) device float4* split_acc,
+    device atomic_uint*  ctr,
+    constant ad_util::AttnDecodeParams& p,
+    uint3 tg,
+    uint3 ngrid,
+    uint  tid_tg,
+    uint  sg,
+    uint  lane,
+    threadgroup float4  (*part_a)[32],
+    threadgroup bfloat4 (*cand_kv)[32],
+    threadgroup bfloat4 (*q_tg)[32],
+    threadgroup bfloat  (*r_tg)[16],
+    threadgroup float   (*part_m)[3],
+    threadgroup float   (*part_l)[3],
+    threadgroup uint*   last_flag_p) {
     using namespace ad_util;
     constexpr uint G = 3u, D = 128u;
     const uint kvh = tg.x;
@@ -3043,6 +3056,22 @@ kernel void ink_attn_decode_m1_g3_batch(
     const uint lo       = (is_full || pos + 1u <= p.window) ? 0u : (pos + 1u - p.window);
     const uint tile_beg = lo >> 3u;
     const uint tile_end = (pos >> 3u) + 1u;
+    const uint n_tiles  = tile_end - tile_beg;
+    uint sp = 0u, active_splits = 1u;
+    uint t_beg = tile_beg, t_end = tile_end;
+    if constexpr (HAS_SPLITK) {
+        const uint k_min_t8 = max(8u, p.pos0 * 4u);
+        const bool ring_ok  = is_full || (p.ring_cap >= p.window + 1u);
+        active_splits = (ngrid.y > 1u && ring_ok && n_tiles >= 2u * k_min_t8)
+                            ? min(ngrid.y, n_tiles / k_min_t8) : 1u;
+        sp = tg.y;
+        if (sp >= active_splits) return;
+        if (active_splits > 1u) {
+            t_beg = tile_beg + (sp * n_tiles) / active_splits;
+            t_end = tile_beg + ((sp + 1u) * n_tiles) / active_splits;
+        }
+    }
+    const bool writer   = (!HAS_SPLITK) || (sp == active_splits - 1u);
     const uint d4       = lane * 4u;
     const uint kv_c     = p.Hk * D;
     const uint kvh_off  = kvh * D + d4;
@@ -3063,15 +3092,9 @@ kernel void ink_attn_decode_m1_g3_batch(
     device ushort*       kvc_v  = bd.kv_cache_v;
     device const int*    ptbl   = bd.page_table;
 
-    threadgroup float4  part_a[8][32];
-    threadgroup bfloat4 cand_kv[2][32];
-    threadgroup bfloat4 q_tg[3][32];
-    threadgroup bfloat  r_tg[3][16];
-    threadgroup float   part_m[8][3];
-    threadgroup float   part_l[8][3];
-
     const float q_sc = p.scale * LOG2E;
     if (sg < 2u) {
+        if (writer) {
         const bool do_v = (sg == 1u);
         device const ushort* taps_p = do_v ? vt_b   : kt_b;
         device const ushort* raw_p  = do_v ? v_b    : k_b;
@@ -3112,6 +3135,7 @@ kernel void ink_attn_decode_m1_g3_batch(
         const ulong row = kv_row_index(pos, kvh, p, ptbl);
         st_bf4(kvc_p + row * D + d4, fin);
         st_bf4(ring_p + ulong(pos % p.conv_rr) * kv_c + kvh_off, x_cur);
+        }
     } else if (sg < 2u + G) {
         const uint m = sg - 2u;
         const uint h = h0 + m;
@@ -3143,7 +3167,7 @@ kernel void ink_attn_decode_m1_g3_batch(
     float  l_st[3] = {0.0f, 0.0f, 0.0f};
     float4 a_st[3] = {float4(0.0f), float4(0.0f), float4(0.0f)};
 
-    for (uint tile = tile_beg + sg; tile < tile_end; tile += 8u) {
+    for (uint tile = t_beg + sg; tile < t_end; tile += 8u) {
         const uint t0 = tile << 3u;
         const bool contig_8 = (t0 >= lo) && (t0 + 7u < pos) &&
                               (is_full || ((t0 % p.ring_cap) + 7u < p.ring_cap));
@@ -3326,19 +3350,123 @@ kernel void ink_attn_decode_m1_g3_batch(
                 const float ls = part_l[s][m];
                 if (ls > 0.0f) ck_merge(m_tot, l_tot, a_tot, part_m[s][m], ls, part_a[s][lane]);
             }
+            if (!HAS_SPLITK || active_splits == 1u) {
+                const float sink_s = bf2f(snk_b[hq]) * LOG2E;
+                float4 o4 = float4(0.0f);
+                if (l_tot > 0.0f) {
+                    const float mn = max(m_tot, sink_s);
+                    const float s_kv = precise::exp2(m_tot - mn);
+                    const float s_sn = precise::exp2(sink_s - mn);
+                    o4 = (a_tot * s_kv) / fma(l_tot, s_kv, s_sn);
+                }
+                const float4 g4 = ld_bf4(g_b + hq * D + d4);
+                const float4 sig = 1.0f / (1.0f + precise::exp(-g4));
+                st_bf4(out_b + hq * D + d4, o4 * sig);
+            } else {
+                const ulong base = (ulong(b) * p.H + hq) * p.num_splits + sp;
+                if (lane == 0u) split_ml[base] = float2(m_tot, l_tot);
+                if (l_tot > 0.0f) split_acc[base * 32ul + lane] = a_tot;
+            }
+        }
+    }
+    if constexpr (HAS_SPLITK) {
+        if (active_splits == 1u) return;
+        if (!ck_last_tg(ctr + b * p.Hk + kvh, active_splits, tid_tg, last_flag_p)) return;
+        if (sg < 3u) {
+            const uint hq = h0 + sg;
+            const ulong row_base = (ulong(b) * p.H + hq) * p.num_splits;
+            float  mt = -INFINITY, lt = 0.0f;
+            float4 at = float4(0.0f);
+            for (uint s = 0u; s < active_splits; ++s) {
+                const float2 ml = split_ml[row_base + s];
+                if (ml.y > 0.0f) ck_merge(mt, lt, at, ml.x, ml.y, split_acc[(row_base + s) * 32ul + lane]);
+            }
             const float sink_s = bf2f(snk_b[hq]) * LOG2E;
             float4 o4 = float4(0.0f);
-            if (l_tot > 0.0f) {
-                const float mn = max(m_tot, sink_s);
-                const float s_kv = precise::exp2(m_tot - mn);
+            if (lt > 0.0f) {
+                const float mn = max(mt, sink_s);
+                const float s_kv = precise::exp2(mt - mn);
                 const float s_sn = precise::exp2(sink_s - mn);
-                o4 = (a_tot * s_kv) / fma(l_tot, s_kv, s_sn);
+                o4 = (at * s_kv) / fma(lt, s_kv, s_sn);
             }
             const float4 g4 = ld_bf4(g_b + hq * D + d4);
             const float4 sig = 1.0f / (1.0f + precise::exp(-g4));
             st_bf4(out_b + hq * D + d4, o4 * sig);
         }
     }
+}
+
+kernel void ink_attn_decode_m1_g3_batch(
+    device const ushort* q_raw        [[buffer(0)]],
+    device const ushort* r_raw        [[buffer(1)]],
+    device const ushort* gate         [[buffer(2)]],
+    device const ushort* sink         [[buffer(3)]],
+    device const ushort* k_raw        [[buffer(4)]],
+    device const ushort* v_raw        [[buffer(5)]],
+    device const ushort* k_taps       [[buffer(6)]],
+    device const ushort* v_taps       [[buffer(7)]],
+    device const ushort* q_l2_scale   [[buffer(8)]],
+    device const ushort* rel_l2_scale [[buffer(9)]],
+    device const ushort* rel_proj_t   [[buffer(10)]],
+    device const ushort* k_sconv_w    [[buffer(11)]],
+    device const ushort* v_sconv_w    [[buffer(12)]],
+    device const BatchAttnStreamDesc* descs [[buffer(13)]],
+    device ushort*       out_gated    [[buffer(14)]],
+    constant ad_util::AttnDecodeParams& p [[buffer(15)]],
+    uint3 tg     [[threadgroup_position_in_grid]],
+    uint  sg     [[simdgroup_index_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]]) {
+    threadgroup float4  part_a[8][32];
+    threadgroup bfloat4 cand_kv[2][32];
+    threadgroup bfloat4 q_tg[3][32];
+    threadgroup bfloat  r_tg[3][16];
+    threadgroup float   part_m[8][3];
+    threadgroup float   part_l[8][3];
+    threadgroup uint    last_flag;
+    m1_g3_batch_body<false>(
+        q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,
+        q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,
+        descs, out_gated, nullptr, nullptr, nullptr, p, tg, uint3(1u), 0u, sg, lane,
+        part_a, cand_kv, q_tg, r_tg, part_m, part_l, &last_flag);
+}
+
+kernel void ink_attn_decode_m1_g3_batch_sk(
+    device const ushort* q_raw        [[buffer(0)]],
+    device const ushort* r_raw        [[buffer(1)]],
+    device const ushort* gate         [[buffer(2)]],
+    device const ushort* sink         [[buffer(3)]],
+    device const ushort* k_raw        [[buffer(4)]],
+    device const ushort* v_raw        [[buffer(5)]],
+    device const ushort* k_taps       [[buffer(6)]],
+    device const ushort* v_taps       [[buffer(7)]],
+    device const ushort* q_l2_scale   [[buffer(8)]],
+    device const ushort* rel_l2_scale [[buffer(9)]],
+    device const ushort* rel_proj_t   [[buffer(10)]],
+    device const ushort* k_sconv_w    [[buffer(11)]],
+    device const ushort* v_sconv_w    [[buffer(12)]],
+    device const BatchAttnStreamDesc* descs [[buffer(13)]],
+    device ushort*       out_gated    [[buffer(14)]],
+    coherent(device) device float2* split_ml  [[buffer(15)]],
+    coherent(device) device float4* split_acc [[buffer(16)]],
+    device atomic_uint*  ctr          [[buffer(17)]],
+    constant ad_util::AttnDecodeParams& p [[buffer(18)]],
+    uint3 tg     [[threadgroup_position_in_grid]],
+    uint3 ngrid  [[threadgroups_per_grid]],
+    uint  tid_tg [[thread_index_in_threadgroup]],
+    uint  sg     [[simdgroup_index_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]]) {
+    threadgroup float4  part_a[8][32];
+    threadgroup bfloat4 cand_kv[2][32];
+    threadgroup bfloat4 q_tg[3][32];
+    threadgroup bfloat  r_tg[3][16];
+    threadgroup float   part_m[8][3];
+    threadgroup float   part_l[8][3];
+    threadgroup uint    last_flag;
+    m1_g3_batch_body<true>(
+        q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,
+        q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,
+        descs, out_gated, split_ml, split_acc, ctr, p, tg, ngrid, tid_tg, sg, lane,
+        part_a, cand_kv, q_tg, r_tg, part_m, part_l, &last_flag);
 }
 
 // ============================================================================
@@ -3362,26 +3490,39 @@ struct BatchAttnWhtStreamDesc {
     uint              pad[5];      // 76..95
 };
 
-kernel void ink_attn_decode_m1_wht_g3_batch(
-    device const ushort* q_raw        [[buffer(0)]],
-    device const ushort* r_raw        [[buffer(1)]],
-    device const ushort* gate         [[buffer(2)]],
-    device const ushort* sink         [[buffer(3)]],
-    device const ushort* k_raw        [[buffer(4)]],
-    device const ushort* v_raw        [[buffer(5)]],
-    device const ushort* k_taps       [[buffer(6)]],
-    device const ushort* v_taps       [[buffer(7)]],
-    device const ushort* q_l2_scale   [[buffer(8)]],
-    device const ushort* rel_l2_scale [[buffer(9)]],
-    device const ushort* rel_proj_t   [[buffer(10)]],
-    device const ushort* k_sconv_w    [[buffer(11)]],
-    device const ushort* v_sconv_w    [[buffer(12)]],
-    device const BatchAttnWhtStreamDesc* descs [[buffer(13)]],
-    device ushort*       out_gated    [[buffer(14)]],
-    constant ad_util::AttnDecodeParams& p [[buffer(15)]],
-    uint3 tg     [[threadgroup_position_in_grid]],
-    uint  sg     [[simdgroup_index_in_threadgroup]],
-    uint  lane   [[thread_index_in_simdgroup]]) {
+template <bool HAS_SPLITK>
+inline void m1_wht_g3_batch_body(
+    device const ushort* q_raw,
+    device const ushort* r_raw,
+    device const ushort* gate,
+    device const ushort* sink,
+    device const ushort* k_raw,
+    device const ushort* v_raw,
+    device const ushort* k_taps,
+    device const ushort* v_taps,
+    device const ushort* q_l2_scale,
+    device const ushort* rel_l2_scale,
+    device const ushort* rel_proj_t,
+    device const ushort* k_sconv_w,
+    device const ushort* v_sconv_w,
+    device const BatchAttnWhtStreamDesc* descs,
+    device ushort*       out_gated,
+    coherent(device) device float2* split_ml,
+    coherent(device) device float4* split_acc,
+    device atomic_uint*  ctr,
+    constant ad_util::AttnDecodeParams& p,
+    uint3 tg,
+    uint3 ngrid,
+    uint  tid_tg,
+    uint  sg,
+    uint  lane,
+    threadgroup float4  (*part_a)[32],
+    threadgroup bfloat4 (*q_tg)[32],
+    threadgroup float4  (*qw_tg)[32],
+    threadgroup bfloat  (*r_tg)[16],
+    threadgroup float   (*part_m)[3],
+    threadgroup float   (*part_l)[3],
+    threadgroup uint*   last_flag_p) {
     using namespace ad_util;
     constexpr uint G = 3u, D = 128u;
     const uint kvh = tg.x;
@@ -3396,6 +3537,22 @@ kernel void ink_attn_decode_m1_wht_g3_batch(
     const uint lo       = (is_full || pos + 1u <= p.window) ? 0u : (pos + 1u - p.window);
     const uint tile_beg = lo >> 3u;
     const uint tile_end = (pos >> 3u) + 1u;
+    const uint n_tiles  = tile_end - tile_beg;
+    uint sp = 0u, active_splits = 1u;
+    uint t_beg = tile_beg, t_end = tile_end;
+    if constexpr (HAS_SPLITK) {
+        const uint k_min_t8 = max(8u, p.pos0 * 4u);
+        const bool ring_ok  = is_full || (p.ring_cap >= p.window + 1u);
+        active_splits = (ngrid.y > 1u && ring_ok && n_tiles >= 2u * k_min_t8)
+                            ? min(ngrid.y, n_tiles / k_min_t8) : 1u;
+        sp = tg.y;
+        if (sp >= active_splits) return;
+        if (active_splits > 1u) {
+            t_beg = tile_beg + (sp * n_tiles) / active_splits;
+            t_end = tile_beg + ((sp + 1u) * n_tiles) / active_splits;
+        }
+    }
+    const bool writer   = (!HAS_SPLITK) || (sp == active_splits - 1u);
     const uint d4       = lane * 4u;
     const uint kv_c     = p.Hk * D;
     const uint kvh_off  = kvh * D + d4;
@@ -3419,16 +3576,11 @@ kernel void ink_attn_decode_m1_wht_g3_batch(
     device ushort*       hot_bf = bd.kv_hot_bf16;
     device const int*    ptbl   = bd.page_table;
 
-    threadgroup float4  part_a[8][32];
     threadgroup bfloat4 (*cand_kv)[32] = (threadgroup bfloat4 (*)[32])part_a;
-    threadgroup bfloat4 q_tg[3][32];
-    threadgroup float4  qw_tg[3][32];
-    threadgroup bfloat  r_tg[3][16];
-    threadgroup float   part_m[8][3];
-    threadgroup float   part_l[8][3];
 
     const float q_sc = p.scale * LOG2E;
     if (sg < 2u) {
+        if (writer) {
         const bool do_v = (sg == 1u);
         device const ushort* taps_p = do_v ? vt_b      : kt_b;
         device const ushort* raw_p  = do_v ? v_b       : k_b;
@@ -3481,6 +3633,7 @@ kernel void ink_attn_decode_m1_wht_g3_batch(
             st_bf4(hot_bf + hot_row_offset(slot, sg, kvh, p.Hk, D) + d4, fin);
         }
         st_bf4(ring_p + ulong(pos % p.conv_rr) * kv_c + kvh_off, x_cur);
+        }
     } else if (sg < 2u + G) {
         const uint m = sg - 2u;
         const uint h = h0 + m;
@@ -3522,7 +3675,7 @@ kernel void ink_attn_decode_m1_wht_g3_batch(
     float  l_st[3] = {0.0f, 0.0f, 0.0f};
     float4 a_st[3] = {float4(0.0f), float4(0.0f), float4(0.0f)};
 
-    for (uint tile = tile_beg + sg; tile < tile_end; tile += 8u) {
+    for (uint tile = t_beg + sg; tile < t_end; tile += 8u) {
         const uint t0 = tile << 3u;
         const ulong pg_row0 = (is_full && t0 < pos) ? fast_pg_row0(t0, kvh, p, ptbl) : 0ul;
         const bool page_contig = is_full && ((p.page_tokens == 256u) || ((t0 % p.page_tokens) + 8u <= p.page_tokens));
@@ -3781,19 +3934,123 @@ kernel void ink_attn_decode_m1_wht_g3_batch(
                 const float ls = part_l[s][m];
                 if (ls > 0.0f) ck_merge(m_tot, l_tot, a_tot, part_m[s][m], ls, part_a[s][lane]);
             }
+            if (!HAS_SPLITK || active_splits == 1u) {
+                const float sink_s = bf2f(snk_b[hq]) * LOG2E;
+                float4 o4 = float4(0.0f);
+                if (l_tot > 0.0f) {
+                    const float mn = max(m_tot, sink_s);
+                    const float s_kv = precise::exp2(m_tot - mn);
+                    const float s_sn = precise::exp2(sink_s - mn);
+                    o4 = (a_tot * s_kv) / fma(l_tot, s_kv, s_sn);
+                }
+                const float4 g4 = ld_bf4(g_b + hq * D + d4);
+                const float4 sig = 1.0f / (1.0f + precise::exp(-g4));
+                st_bf4(out_b + hq * D + d4, o4 * sig);
+            } else {
+                const ulong base = (ulong(b) * p.H + hq) * p.num_splits + sp;
+                if (lane == 0u) split_ml[base] = float2(m_tot, l_tot);
+                if (l_tot > 0.0f) split_acc[base * 32ul + lane] = a_tot;
+            }
+        }
+    }
+    if constexpr (HAS_SPLITK) {
+        if (active_splits == 1u) return;
+        if (!ck_last_tg(ctr + b * p.Hk + kvh, active_splits, tid_tg, last_flag_p)) return;
+        if (sg < 3u) {
+            const uint hq = h0 + sg;
+            const ulong row_base = (ulong(b) * p.H + hq) * p.num_splits;
+            float  mt = -INFINITY, lt = 0.0f;
+            float4 at = float4(0.0f);
+            for (uint s = 0u; s < active_splits; ++s) {
+                const float2 ml = split_ml[row_base + s];
+                if (ml.y > 0.0f) ck_merge(mt, lt, at, ml.x, ml.y, split_acc[(row_base + s) * 32ul + lane]);
+            }
             const float sink_s = bf2f(snk_b[hq]) * LOG2E;
             float4 o4 = float4(0.0f);
-            if (l_tot > 0.0f) {
-                const float mn = max(m_tot, sink_s);
-                const float s_kv = precise::exp2(m_tot - mn);
+            if (lt > 0.0f) {
+                const float mn = max(mt, sink_s);
+                const float s_kv = precise::exp2(mt - mn);
                 const float s_sn = precise::exp2(sink_s - mn);
-                o4 = (a_tot * s_kv) / fma(l_tot, s_kv, s_sn);
+                o4 = (at * s_kv) / fma(lt, s_kv, s_sn);
             }
             const float4 g4 = ld_bf4(g_b + hq * D + d4);
             const float4 sig = 1.0f / (1.0f + precise::exp(-g4));
             st_bf4(out_b + hq * D + d4, o4 * sig);
         }
     }
+}
+
+kernel void ink_attn_decode_m1_wht_g3_batch(
+    device const ushort* q_raw        [[buffer(0)]],
+    device const ushort* r_raw        [[buffer(1)]],
+    device const ushort* gate         [[buffer(2)]],
+    device const ushort* sink         [[buffer(3)]],
+    device const ushort* k_raw        [[buffer(4)]],
+    device const ushort* v_raw        [[buffer(5)]],
+    device const ushort* k_taps       [[buffer(6)]],
+    device const ushort* v_taps       [[buffer(7)]],
+    device const ushort* q_l2_scale   [[buffer(8)]],
+    device const ushort* rel_l2_scale [[buffer(9)]],
+    device const ushort* rel_proj_t   [[buffer(10)]],
+    device const ushort* k_sconv_w    [[buffer(11)]],
+    device const ushort* v_sconv_w    [[buffer(12)]],
+    device const BatchAttnWhtStreamDesc* descs [[buffer(13)]],
+    device ushort*       out_gated    [[buffer(14)]],
+    constant ad_util::AttnDecodeParams& p [[buffer(15)]],
+    uint3 tg     [[threadgroup_position_in_grid]],
+    uint  sg     [[simdgroup_index_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]]) {
+    threadgroup float4  part_a[8][32];
+    threadgroup bfloat4 q_tg[3][32];
+    threadgroup float4  qw_tg[3][32];
+    threadgroup bfloat  r_tg[3][16];
+    threadgroup float   part_m[8][3];
+    threadgroup float   part_l[8][3];
+    threadgroup uint    last_flag;
+    m1_wht_g3_batch_body<false>(
+        q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,
+        q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,
+        descs, out_gated, nullptr, nullptr, nullptr, p, tg, uint3(1u), 0u, sg, lane,
+        part_a, q_tg, qw_tg, r_tg, part_m, part_l, &last_flag);
+}
+
+kernel void ink_attn_decode_m1_wht_g3_batch_sk(
+    device const ushort* q_raw        [[buffer(0)]],
+    device const ushort* r_raw        [[buffer(1)]],
+    device const ushort* gate         [[buffer(2)]],
+    device const ushort* sink         [[buffer(3)]],
+    device const ushort* k_raw        [[buffer(4)]],
+    device const ushort* v_raw        [[buffer(5)]],
+    device const ushort* k_taps       [[buffer(6)]],
+    device const ushort* v_taps       [[buffer(7)]],
+    device const ushort* q_l2_scale   [[buffer(8)]],
+    device const ushort* rel_l2_scale [[buffer(9)]],
+    device const ushort* rel_proj_t   [[buffer(10)]],
+    device const ushort* k_sconv_w    [[buffer(11)]],
+    device const ushort* v_sconv_w    [[buffer(12)]],
+    device const BatchAttnWhtStreamDesc* descs [[buffer(13)]],
+    device ushort*       out_gated    [[buffer(14)]],
+    coherent(device) device float2* split_ml  [[buffer(15)]],
+    coherent(device) device float4* split_acc [[buffer(16)]],
+    device atomic_uint*  ctr          [[buffer(17)]],
+    constant ad_util::AttnDecodeParams& p [[buffer(18)]],
+    uint3 tg     [[threadgroup_position_in_grid]],
+    uint3 ngrid  [[threadgroups_per_grid]],
+    uint  tid_tg [[thread_index_in_threadgroup]],
+    uint  sg     [[simdgroup_index_in_threadgroup]],
+    uint  lane   [[thread_index_in_simdgroup]]) {
+    threadgroup float4  part_a[8][32];
+    threadgroup bfloat4 q_tg[3][32];
+    threadgroup float4  qw_tg[3][32];
+    threadgroup bfloat  r_tg[3][16];
+    threadgroup float   part_m[8][3];
+    threadgroup float   part_l[8][3];
+    threadgroup uint    last_flag;
+    m1_wht_g3_batch_body<true>(
+        q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,
+        q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,
+        descs, out_gated, split_ml, split_acc, ctr, p, tg, ngrid, tid_tg, sg, lane,
+        part_a, q_tg, qw_tg, r_tg, part_m, part_l, &last_flag);
 }
 
 // ============================================================================
