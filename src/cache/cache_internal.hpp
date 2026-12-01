@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <list>
@@ -39,9 +40,19 @@ struct Hash256Hasher {
     }
 };
 
+// v0.10.0 rollback flag for snapshot pre-faulted slab pool & parallel copy optimization.
+inline bool v010_snap_opt_enabled() noexcept {
+    static const bool kDisabled = []() -> bool {
+        const char* e = std::getenv("DYNAMO_NO_V010_SNAP_OPT");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    return !kDisabled;
+}
+
 // RAII 16 KiB-aligned unwired memory buffer (`posix_memalign(16384, ...)`).
 // Mandatory for macOS XNU F_NOCACHE + F_RDAHEAD=0 and to avoid IOGPUMemory wired panics.
-// Pools pre-faulted large buffers (>= 1 MiB) so F_NOCACHE pread never triggers XNU vm_map_lock page-fault storms.
+// Pools pre-faulted large buffers (>= 1 MiB) so F_NOCACHE pread & ring snapshots never trigger
+// XNU vm_map_lock page-fault storms.
 struct AlignedBuffer {
     uint8_t* ptr      = nullptr;
     uint64_t size     = 0; // Logical aligned size for current request (multiple of kSsdFileAlign = 16384)
@@ -50,7 +61,7 @@ struct AlignedBuffer {
     AlignedBuffer() noexcept = default;
 
     static constexpr uint64_t kPoolMinBytes   = 1ULL * 1024 * 1024;
-    static constexpr uint64_t kPoolMaxTotal   = 2048ULL * 1024 * 1024;
+    static constexpr uint64_t kPoolMaxTotal   = 3072ULL * 1024 * 1024;
     static constexpr size_t   kPoolMaxEntries = 128;
 
     struct PoolState {
@@ -72,32 +83,60 @@ struct AlignedBuffer {
         return s_pool;
     }
 
+    // Canonical slab capacity bucket for a logical byte size so pooled buffers reuse cleanly
+    // across short prompts (<= 64 MiB), full 1040-row SWA rings (<= 192 MiB), and DSpark (> 192 MiB).
+    static uint64_t bucket_capacity(uint64_t bytes) noexcept {
+        if (bytes == 0) return 0;
+        const uint64_t aligned = align_up(bytes, kSsdFileAlign);
+        if (!v010_snap_opt_enabled()) {
+            if (aligned > (16ULL * 1024 * 1024)) {
+                return std::max<uint64_t>(align_up(aligned, 64ULL * 1024 * 1024),
+                                          256ULL * 1024 * 1024);
+            }
+            return aligned;
+        }
+        // Keep <= 8 MiB exact (2 MiB / 3.54 MiB / 8 MiB SSD global pages).
+        if (aligned <= (8ULL * 1024 * 1024)) return aligned;
+        if (aligned <= (64ULL * 1024 * 1024)) return 64ULL * 1024 * 1024;
+        if (aligned <= (192ULL * 1024 * 1024)) return 192ULL * 1024 * 1024;
+        return align_up(aligned, 64ULL * 1024 * 1024);
+    }
+
     static Status allocate(uint64_t bytes, AlignedBuffer* out) noexcept {
         if (out == nullptr) {
             return Status::Err(ErrorCode::InvalidArgument, "AlignedBuffer::allocate null out");
         }
         out->reset();
         if (bytes == 0) return Status::Ok();
-        uint64_t aligned = align_up(bytes, kSsdFileAlign);
-        // Bucket large LeafRingSnapshotData allocations (> 16 MiB) up to canonical 256 MiB / 64 MiB
-        // capacity so pooled buffers are 100% reusable across 128..16K prompt lengths with zero page faults.
-        uint64_t alloc_cap = aligned;
-        if (aligned > (16ULL * 1024 * 1024)) {
-            alloc_cap = std::max<uint64_t>(align_up(aligned, 64ULL * 1024 * 1024),
-                                           256ULL * 1024 * 1024);
-        }
+        const uint64_t aligned   = align_up(bytes, kSsdFileAlign);
+        const uint64_t alloc_cap = bucket_capacity(bytes);
+        const bool     snap_opt  = v010_snap_opt_enabled();
 
         if (aligned >= kPoolMinBytes) {
             PoolState& p = pool();
             std::lock_guard<std::mutex> lk(p.mu);
-            size_t best_idx = SIZE_MAX;
-            uint64_t best_sz = UINT64_MAX;
-            for (size_t i = 0; i < p.free_bufs.size(); ++i) {
-                uint64_t sz = p.free_bufs[i].second;
+            size_t   best_idx = SIZE_MAX;
+            uint64_t best_sz  = UINT64_MAX;
+            // Scan LIFO (MRU first) so recycled slabs stay hottest in CPU TLB & SLC!
+            for (size_t ri = p.free_bufs.size(); ri > 0; --ri) {
+                const size_t   i  = ri - 1u;
+                const uint64_t sz = p.free_bufs[i].second;
                 if (sz >= aligned && sz <= alloc_cap + (64ULL * 1024 * 1024) && sz < best_sz) {
-                    best_sz = sz;
+                    best_sz  = sz;
                     best_idx = i;
                     if (sz == alloc_cap || sz == aligned) break;
+                }
+            }
+            // Fallback for snapshots (> 8 MiB): reuse any larger idle pre-faulted slab rather
+            // than calling posix_memalign and incurring a multi-millisecond kernel page-fault storm.
+            if (best_idx == SIZE_MAX && snap_opt && aligned > (8ULL * 1024 * 1024)) {
+                for (size_t ri = p.free_bufs.size(); ri > 0; --ri) {
+                    const size_t   i  = ri - 1u;
+                    const uint64_t sz = p.free_bufs[i].second;
+                    if (sz >= aligned && sz < best_sz) {
+                        best_sz  = sz;
+                        best_idx = i;
+                    }
                 }
             }
             if (best_idx != SIZE_MAX) {
@@ -131,14 +170,26 @@ struct AlignedBuffer {
 
     static void prewarm(uint64_t bytes, uint32_t count) noexcept {
         if (bytes == 0 || count == 0) return;
+        const bool snap_opt = v010_snap_opt_enabled();
         std::vector<AlignedBuffer> tmp(count);
         for (uint32_t i = 0; i < count; ++i) {
             if (allocate(bytes, &tmp[i]).ok() && tmp[i].ptr != nullptr) {
-                for (uint64_t off = 0; off < tmp[i].size; off += kSsdFileAlign) {
-                    tmp[i].ptr[off] = 0;
+                // Touch the FULL slab capacity (1 non-zero byte per 16 KiB hardware page) so XNU
+                // maps real physical pages (never zero-compressed) and recycling triggers 0 faults.
+                const uint64_t touch_bytes = snap_opt ? tmp[i].capacity : tmp[i].size;
+                auto* vp = reinterpret_cast<volatile uint8_t*>(tmp[i].ptr);
+                const uint8_t mark = snap_opt ? static_cast<uint8_t>(1u) : static_cast<uint8_t>(0u);
+                for (uint64_t off = 0; off < touch_bytes; off += kSsdFileAlign) {
+                    vp[off] = mark;
                 }
             }
         }
+    }
+
+    static size_t pooled_entry_count() noexcept {
+        PoolState& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        return p.free_bufs.size();
     }
 
     ~AlignedBuffer() noexcept { reset(); }
@@ -280,6 +331,11 @@ struct LeafRingSnapshotData {
         return swa_bytes + conv_bytes + dspark_bytes + hot_bf16_bytes;
     }
 };
+
+// Compute exact unaligned payload bytes required for `capture_leaf_ring_snapshot` at `prompt_len`.
+uint64_t compute_leaf_ring_snapshot_bytes(const SequenceKVState& slot,
+                                          const KVPoolGeometry& geom,
+                                          uint32_t prompt_len) noexcept;
 
 // Capture canonical unrolled state from `slot` at `prompt_len` into `out_snap` (and `slot.swa_ring_snapshot`).
 Status capture_leaf_ring_snapshot(const SequenceKVState& slot,
@@ -498,6 +554,10 @@ public:
                               uint32_t prompt_len,
                               std::shared_ptr<LeafRingSnapshotData> ram_snap,
                               bool on_ssd);
+
+    // Pre-evict LRU RAM snapshots to make room for an incoming snapshot BEFORE allocating its buffer,
+    // returning evicted pre-faulted AlignedBuffers directly to the pool for zero-page-fault reuse.
+    void evict_ram_snapshots_for_incoming(uint64_t incoming_bytes);
 
     // Retrieve an L1 RAM leaf snapshot by its entry_hash (nullptr if evicted or SSD-only).
     std::shared_ptr<LeafRingSnapshotData> get_ram_leaf_snapshot(const Hash256& entry_hash);

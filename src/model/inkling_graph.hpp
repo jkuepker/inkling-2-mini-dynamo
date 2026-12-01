@@ -469,7 +469,24 @@ private:
     MetalPipeline pl_batch_attn_mr3_wht_g3_;
     MetalPipeline pl_batch_attn_mr4_wht_g3_;
     MetalPipeline pl_batch_attn_mr6_wht_g3_;
+    MetalPipeline pl_packed_sconv_ring_write_;
+    MetalPipeline pl_packed_save_rows_;
+    MetalPipeline pl_packed_scatter_rows_;
+    MetalPipeline pl_packed_fix_mix_route_;
+    MetalPipeline pl_packed_fix_conv_next_mix_;
+    MetalPipeline pl_v010_loop_norm_route_bn16_sk_z_;
+    MetalPipeline pl_v010_msg_pre_norm_288_;
+    MetalPipeline pl_v010_mix_route_part_slim_;
+    MetalPipeline pl_v010_conv_next_mix_slim_;
+    MetalPipeline pl_v010_visit_prep_slim_;
+    MetalPipeline pl_v010_loop_down_nax_sk_split_m16_;
+    MetalPipeline pl_v010_loop_down_nax_sk_split_m32_;
+    MetalPipeline pl_v010_loop_down_nax_sk_split_m64_;
+    MetalPipeline pl_v010_loop_gf_y_nax_bn64_direct_bf16_m16_;
+    MetalPipeline pl_v010_loop_gf_y_nax_bn64_direct_bf16_m32_;
     bool          has_batch_pipelines_        = false;
+    bool          has_packed_fix_pipelines_   = false;
+    bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;
     bool          has_batch_route_split_      = false;
     bool          has_batch_route_nax_        = false;
@@ -506,6 +523,17 @@ private:
     MetalBuffer   batch_dummy_;
     MetalBuffer   batch_attn_descs_;
     MetalBuffer   batch_attn_wht_descs_;
+    MetalBuffer   batch_msgs_norm_buf_;
+    MetalBuffer   batch_conv_attn_ptrs_;
+    MetalBuffer   batch_conv_mlp_ptrs_;
+    MetalBuffer   packed_dummy_conv_ring_;
+    MetalBuffer   packed_saved_partial_;
+    MetalBuffer   packed_fix_msg_;
+    MetalBuffer   packed_fix_x0_;
+    MetalBuffer   packed_fix_x1_;
+    MetalBuffer   packed_fix_x2_;
+    MetalBuffer   packed_fix_ids_;
+    MetalBuffer   packed_fix_wts_;
 
     struct PendingTapEntry {
         SequenceKVState* slot           = nullptr;

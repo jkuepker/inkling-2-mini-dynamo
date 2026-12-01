@@ -397,8 +397,10 @@ public:
         if (cfg_.enable_prefix_cache && cfg_.enable_ring_snapshots) {
             const char* dflash_env = std::getenv("DYNAMO_DFLASH_MODE");
             const char* dflash_dir = std::getenv("DYNAMO_DFLASH_DIR");
-            const bool is_dflash = (dflash_env != nullptr && std::strcmp(dflash_env, "dflash") == 0 &&
-                                    dflash_dir != nullptr && dflash_dir[0] != '\0');
+            const bool explicit_off = (dflash_env != nullptr) &&
+                (std::strcmp(dflash_env, "0") == 0 || std::strcmp(dflash_env, "off") == 0);
+            const bool is_dflash = (dflash_env != nullptr && !explicit_off) ||
+                (dflash_env == nullptr && dflash_dir != nullptr && dflash_dir[0] != '\0');
             const bool need_dspark = !is_dflash &&
                                      (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
             const uint32_t dspark_prewarm_rows = std::min<uint32_t>(cfg_.max_model_len, 16384u) + kRingMargin;
@@ -409,7 +411,19 @@ public:
             const uint64_t tail_est = align_up(
                 geom_.swa_rings_bytes + geom_.conv_rings_bytes + dspark_est + geom_.full_hot_bf16_bytes,
                 kSsdFileAlign);
-            AlignedBuffer::prewarm(tail_est, 2u);
+            if (v010_snap_opt_enabled()) {
+                if (cfg_.ram_cache_max_bytes == 0 || cfg_.ram_cache_max_bytes >= (512ULL * 1024 * 1024)) {
+                    // Pre-fault 3x full-ring slabs + 4x 64 MiB short-prompt slabs so steady-state
+                    // captures across any mix of short (<=300 tok) and long (>=1040 tok) prompts
+                    // NEVER call posix_memalign or trigger XNU vm_map_lock page-fault storms.
+                    AlignedBuffer::prewarm(tail_est, 3u);
+                    AlignedBuffer::prewarm(64ULL * 1024 * 1024, 4u);
+                } else {
+                    AlignedBuffer::prewarm(tail_est, 1u);
+                }
+            } else {
+                AlignedBuffer::prewarm(tail_est, 2u);
+            }
         }
 
         if (!cfg_.ssd_cache_dir.empty() && cfg_.enable_prefix_cache) {
@@ -832,6 +846,13 @@ public:
 
         std::shared_ptr<LeafRingSnapshotData> snap;
         if (cfg_.enable_ring_snapshots && !skip_redundant_tail) {
+            if (v010_snap_opt_enabled()) {
+                // Pre-evict LRU RAM snapshots BEFORE allocating the new snapshot's AlignedBuffer
+                // so evicted pre-faulted buffers immediately return to the free-list pool!
+                const uint64_t expected_bytes = compute_leaf_ring_snapshot_bytes(slot, geom_, prompt_len);
+                const uint64_t bucket_bytes   = AlignedBuffer::bucket_capacity(expected_bytes);
+                radix_.evict_ram_snapshots_for_incoming(bucket_bytes);
+            }
             snap = std::make_shared<LeafRingSnapshotData>();
             Status st = capture_leaf_ring_snapshot(slot, geom_, stream, token_ids,
                                                    prompt_len, build_fp_, snap.get());
@@ -1043,8 +1064,10 @@ private:
 
         const char* dflash_env = std::getenv("DYNAMO_DFLASH_MODE");
         const char* dflash_dir = std::getenv("DYNAMO_DFLASH_DIR");
-        const bool is_dflash = (dflash_env != nullptr && std::strcmp(dflash_env, "dflash") == 0 &&
-                                dflash_dir != nullptr && dflash_dir[0] != '\0');
+        const bool explicit_off = (dflash_env != nullptr) &&
+            (std::strcmp(dflash_env, "0") == 0 || std::strcmp(dflash_env, "off") == 0);
+        const bool is_dflash = (dflash_env != nullptr && !explicit_off) ||
+            (dflash_env == nullptr && dflash_dir != nullptr && dflash_dir[0] != '\0');
         const bool need_dspark = !is_dflash &&
                                  (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade);
         if (need_dspark) {

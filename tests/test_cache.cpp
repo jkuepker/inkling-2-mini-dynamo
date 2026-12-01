@@ -1014,6 +1014,88 @@ void test_scheduler_16_streams() {
                 step_count);
 }
 
+// ============================================================================
+// Test 8: v0.10.0 Pre-Faulted Slab Pool Reuse, Pre-Eviction & Fast Parallel Capture
+// ============================================================================
+void test_v010_snapshot_slab_pool_and_speed() {
+    std::printf("[TEST 8] Verifying v0.10.0 pre-faulted snapshot slab pool recycling, pre-eviction & warm hits...\n");
+
+    TestMetalDevice dev;
+    TestMetalCommandStream stream;
+    EngineConfig cfg{};
+    cfg.max_num_seqs          = 4;
+    cfg.kv_page_tokens        = 256;
+    cfg.ram_cache_max_bytes   = 1024ULL * 1024 * 1024; // 1 GiB -> 512 MiB RAM snapshot budget
+    cfg.kv_dtype              = KVDtype::BF16;
+    cfg.enable_prefix_cache   = true;
+    cfg.enable_ring_snapshots = true;
+    cfg.spec.mode             = SpecMode::Off; // No DSpark rings (matches DFlash2 layout: ~176 MiB full ring)
+
+    Hash256 fp = blake3_hash("test-v010-snap-pool", 19);
+    std::unique_ptr<KVCacheManager> mgr;
+    TEST_ASSERT(KVCacheManager::create(dev, cfg, fp, &mgr).ok(), "KVCacheManager::create failed");
+
+    // 1. Capture 5 distinct 128-token prompts followed by 5 distinct 1040-token prompts:
+    //    must exercise pre-eviction & zero-page-fault slab reuse across short -> long transitions!
+    double max_128_ms = 0.0, min_128_ms = 1e9;
+    std::vector<int32_t> last_128(128);
+    for (int rep = 0; rep < 5; ++rep) {
+        SequenceKVState* slot = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(static_cast<uint32_t>(10 + rep), &slot).ok(), "acquire_slot(128) failed");
+        TEST_ASSERT(mgr->ensure_capacity(*slot, 128).ok(), "ensure_capacity(128) failed");
+        slot->seq_len = 128;
+        std::vector<int32_t> toks(128);
+        for (uint32_t i = 0; i < 128; ++i) toks[i] = 10000 * (rep + 1) + static_cast<int32_t>(i);
+        auto t0 = std::chrono::steady_clock::now();
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*slot, stream, toks.data(), 128).ok(),
+                    "capture_prompt_snapshot(128) failed");
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        max_128_ms = std::max(max_128_ms, ms);
+        min_128_ms = std::min(min_128_ms, ms);
+        last_128 = std::move(toks);
+        mgr->release_slot(static_cast<uint32_t>(10 + rep));
+    }
+
+    double max_1040_ms = 0.0, min_1040_ms = 1e9;
+    std::vector<int32_t> last_1040(1040);
+    for (int rep = 0; rep < 5; ++rep) {
+        SequenceKVState* slot = nullptr;
+        TEST_ASSERT(mgr->acquire_slot(static_cast<uint32_t>(20 + rep), &slot).ok(), "acquire_slot(1040) failed");
+        TEST_ASSERT(mgr->ensure_capacity(*slot, 1040).ok(), "ensure_capacity(1040) failed");
+        slot->seq_len = 1040;
+        static_cast<uint32_t*>(slot->swa_kv_rings.host_ptr)[0] = 0x13579BDFu ^ static_cast<uint32_t>(rep);
+        std::vector<int32_t> toks(1040);
+        for (uint32_t i = 0; i < 1040; ++i) toks[i] = 50000 * (rep + 1) + static_cast<int32_t>(i);
+        auto t0 = std::chrono::steady_clock::now();
+        TEST_ASSERT(mgr->capture_prompt_snapshot(*slot, stream, toks.data(), 1040).ok(),
+                    "capture_prompt_snapshot(1040) failed");
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        max_1040_ms = std::max(max_1040_ms, ms);
+        min_1040_ms = std::min(min_1040_ms, ms);
+        last_1040 = std::move(toks);
+        mgr->release_slot(static_cast<uint32_t>(20 + rep));
+    }
+
+    // 2. Verify warm prefix-cache hit on the most recent 1040-token prompt (+20 continuation tokens)!
+    std::vector<int32_t> cont = last_1040;
+    for (int i = 0; i < 20; ++i) cont.push_back(999000 + i);
+    SequenceKVState* slot2 = nullptr;
+    TEST_ASSERT(mgr->acquire_slot(99, &slot2).ok(), "acquire_slot(99) failed");
+    PrefixMatch match{};
+    TEST_ASSERT(mgr->lookup_and_restore(*slot2, stream, cont.data(),
+                                        static_cast<uint32_t>(cont.size()), &match).ok(),
+                "lookup_and_restore(cont) failed");
+    TEST_ASSERT(match.matched_tokens == 1040 && match.from_ram && match.has_leaf_snapshot,
+                "Warm prefix-cache hit after slab recycling must match exact 1040 tokens");
+    TEST_ASSERT(static_cast<const uint32_t*>(slot2->swa_kv_rings.host_ptr)[0] == (0x13579BDFu ^ 4u),
+                "Restored SWA ring data after slab recycling mismatch");
+
+    mgr->release_slot(99);
+    std::printf("  -> PASS (5x128-tok snap: min=%.2fms max=%.2fms; 5x1040-tok snap: min=%.2fms max=%.2fms; "
+                "warm 1040-tok hit exact, pool_free=%zu)\n",
+                min_128_ms, max_128_ms, min_1040_ms, max_1040_ms, AlignedBuffer::pooled_entry_count());
+}
+
 } // namespace
 
 int main() {
@@ -1032,7 +1114,8 @@ int main() {
     test_ssd_store_nocache_and_throughput(ssd_dir);
     test_two_tier_radix_and_cow(ssd_dir);
     test_scheduler_16_streams();
+    test_v010_snapshot_slab_pool_and_speed();
 
-    std::printf("=== ALL 7 `test_cache` SUITES PASSED CLEANLY ===\n");
+    std::printf("=== ALL 8 `test_cache` SUITES PASSED CLEANLY ===\n");
     return 0;
 }
