@@ -419,6 +419,18 @@ private:
     MetalPipeline pl_attn_fused_nax_;
     MetalPipeline pl_attn_single_nax_q16_;
     MetalPipeline pl_attn_fused_nax_q16_;
+    MetalPipeline pl_attn_single_nax_q16_v2_;
+    MetalPipeline pl_attn_fused_nax_q16_v2_;
+    MetalPipeline pl_lin_nvfp4_msplit64_;
+    MetalPipeline pl_swiglu_nvfp4_msplit64_;
+    MetalPipeline pl_pcn_ss_nvfp4_msplit64_;
+    MetalPipeline pl_ln_kp_int8_direct16_;
+    MetalPipeline pl_final_norm_pack_dual_;
+    MetalPipeline pl_top16_fused_remap_;
+    MetalPipeline pl_concat_fc_int8_;
+    MetalPipeline pl_ingest_kv_all5_nvfp4_;
+    bool          has_attn_q16_v2_    = false;
+    bool          has_nvfp4_msplit64_ = false;
     MetalPipeline pl_attn_comb_batch_;
     MetalPipeline pl_quant_fp8_int4_g64_;
     MetalPipeline pl_quant_fp8_int4_g128_h_;
@@ -462,6 +474,9 @@ private:
 
     MetalBuffer   ingest_kv_w_;        // [5 * 2 * kv_dim, H] packed K/V projections across 5 layers
     MetalBuffer   ingest_kv_sc_;       // scales for ingest_kv_w_
+    MetalBuffer   ingest_kv_nvfp4_w_;  // [5 * 2 * kv_dim, H/2] packed NVFP4 K/V for 1-dispatch ingest
+    MetalBuffer   ingest_kv_nvfp4_sc_; // [5 * 2 * kv_dim, H/16] E4M3 scales for ingest_kv_nvfp4_w_
+    float         ingest_kv_nvfp4_sc2_[10]{};
     bool          has_packed_ingest_kv_ = false;
     bool          ingest_kv_is_int8_    = false;
     bool          has_int8_m64_         = false;
@@ -473,6 +488,10 @@ private:
     MetalPipeline pl_unembed_fp8_nax_m32_;
     MetalPipeline pl_unembed_fp8_nax_m48_;
     MetalPipeline pl_unembed_fp8_nax_m64_;
+    MetalPipeline pl_unembed_fp8_nax_direct_m16_;
+    MetalPipeline pl_unembed_fp8_nax_direct_m32_;
+    MetalPipeline pl_unembed_fp8_nax_direct_m64_;
+    bool          has_fp8_nax_direct_ = false;
     MetalPipeline pl_unembed_fp8_simt_;
     MetalPipeline pl_unembed_nvfp4_nax_;
     MetalPipeline pl_unembed_nvfp4_simt_m4_;
@@ -504,6 +523,9 @@ private:
     MetalBuffer scratch_o_out_;        // [kMaxBlockRows, H] BF16
     MetalBuffer scratch_mlp_mid_;      // [kMaxBlockRows, 6912] BF16
     MetalBuffer scratch_h_final_;      // [kMaxBlockRows, H] BF16
+    MetalBuffer scratch_h_final_half_; // [kMaxBlockRows, H] FP16 (range-guarded 2^k scaled for direct FP8 NAX!)
+    MetalBuffer scratch_h_final_scales_; // [kMaxBlockRows] F32 row scales for scratch_h_final_half_
+    bool        h_final_half_ready_ = false;
     MetalBuffer scratch_sel_proj_;     // [kMaxBlockRows, 256] F32
     MetalBuffer scratch_base_logits_;  // [kMaxBlockRows, kVocabSizeReal] F32 (handles exact/FP8/NVFP4)
     MetalBuffer scratch_s1_ids_;       // [kMaxBlockRows, kTop16Chunks * 16] I32
