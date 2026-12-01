@@ -6125,7 +6125,7 @@ void InklingEngine::step_batched_spec_decode(std::vector<ActiveSequence>& active
         }
         if (const char* mb = std::getenv("DYNAMO_BATCH_SPEC_MAX_B")) {
             const uint32_t v = static_cast<uint32_t>(std::strtoul(mb, nullptr, 10));
-            if (v > 8u) return 48u;
+            if (v > 8u) return 64u;
             if (v > 4u) return 32u;
         }
         return 8u;
@@ -6137,15 +6137,15 @@ void InklingEngine::step_batched_spec_decode(std::vector<ActiveSequence>& active
         return -1;
     }();
 
-    // v0.6.0 default DFlash2 row caps (with mr2/mr3/mr4/mr6_g3_batch & R<=64 pipeline):
+    // v0.6.0 default DFlash2 row caps (with mr2/mr3/mr4/mr6_g3_batch, R<=64 pipeline & direct-gather NAX):
     //   B=2..4  -> 24 (B=4 -> K<=5, B=3 -> K<=7, B=2 -> K<=7..11)
     //   B=5..8  -> 32 (K<=3..5, R<=32)
-    //   B=9..16 -> 48 (B=16 -> K=2, R=48; DYNAMO_BATCH_ROW_CAP=64 or DYNAMO_BATCH_K=3 enables R=64)
+    //   B=9..16 -> 64 (B=16 -> K<=3, R<=64; ABBA +23.3% on turbo-v5, +14.1% on EXL3 vs cap=48)
     uint32_t dflash_row_cap = kBatchRowCap;
     if (!kRowCapEnv && graph_->has_dflash()) {
         if (B <= 4u)      dflash_row_cap = 24u;
         else if (B <= 8u) dflash_row_cap = 32u;
-        else              dflash_row_cap = 48u;
+        else              dflash_row_cap = 64u;
     }
     uint32_t per_stream_cap = 0u;
     if (B >= 2u && B <= 16u) {

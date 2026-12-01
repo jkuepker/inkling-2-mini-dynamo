@@ -1181,18 +1181,24 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
         const bool w13_k3 = (p.w13.quant_kind == QuantKind::EXL3_MCG_K3);
         const bool w2_k3  = (p.w2.quant_kind  == QuantKind::EXL3_MCG_K3);
 
-        // A. Grouped Prefill NAX (`T >= 65`, or `R = 53..64` Auto `NaxM32`, or explicit NAX mode):
-        //    Empirical M5 Max ABBA: `R = 33..52` -> `Union64W4` (0-bit-diff, +4-12% on Unif, ties B16K2);
-        //    `R = 53..64` -> `NaxM32` (`1.20x` faster than Union64W4, `1.25x` faster than NaxM64)!
+        // A. Grouped Prefill NAX (`T >= 65`, or `R >= kExl3NaxMinR` Auto `NaxM32`, or explicit NAX mode):
+        //    Empirical M5 Max live ABBA: `R <= 24` -> `Union32W4` (`c=4` max speed), `R >= 25` -> `NaxM32` (`+14.1%` on `c=16` @ `R<=64`)!
+        static const uint32_t kExl3NaxMinR = []() -> uint32_t {
+            if (const char* s = std::getenv("DYNAMO_EXL3_NAX_MIN_R")) return uint32_t(std::strtoul(s, nullptr, 10));
+            return 25u;
+        }();
         const bool is_r64_exl3       = (p.num_rows >= 33u && p.num_rows <= 64u);
         const bool exl3_r64_union64  = is_r64_exl3 &&
-            ((r64_moe_mode_ == R64MoeMode::Auto && p.num_rows <= 52u) ||
+            ((r64_moe_mode_ == R64MoeMode::Auto && p.num_rows < kExl3NaxMinR) ||
              r64_moe_mode_ == R64MoeMode::Union64R4 ||
              r64_moe_mode_ == R64MoeMode::Union64R8 ||
              r64_moe_mode_ == R64MoeMode::Union64W4 ||
              r64_moe_mode_ == R64MoeMode::Union64W8);
+        const bool exl3_r32_auto_nax = (p.num_rows >= kExl3NaxMinR && p.num_rows <= 32u &&
+                                        r32_moe_mode_ == R32MoeMode::Auto);
         const bool exl3_use_nax = !p.exact_rows &&
             ((p.num_rows >= 33u && !exl3_r64_union64) ||
+             exl3_r32_auto_nax ||
              (r32_moe_mode_ == R32MoeMode::NaxM32 && p.num_rows >= 17u));
         if (exl3_use_nax && has_ypair_space && is_aligned16(mid_view)) {
             const uint32_t P = p.num_rows * K;
@@ -1426,10 +1432,15 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
         return;
     }
 
-    // A. Large-batch / Prefill (`T >= 33` unless Union64 selected for R=33..64, or `T >= 17` when NAX mode selected for R=17..32 ABBA):
-    //    Empirical M5 Max ABBA for R=33..64:
-    //      - NVFP4: direct-gather `BM=64, BN=64` NAX (`NaxDgM64`/`NaxF16M64`) wins ALL R=48/64 cases by 1.14x-1.63x!
+    // A. Large-batch / Prefill (`T >= 33` unless Union64 selected for R=33..64, or `R >= kNvF16MinR` Auto NVFP4 NAX):
+    //    Empirical M5 Max real-traffic profiling:
+    //      - NVFP4: direct-gather `BM=64, BN=64` half NAX (`NaxF16M64`, `rel_l2 ~ 2e-8`) beats `Union32` by ~2.9x
+    //        at `R=17..32` (`17 ms` vs `49 ms`) and wins ALL `R=33..64` cases! Keep `R <= 16` & `exact_rows` on Union.
     //      - MXFP8: `R <= 52` -> `Union64W4` (0-bit-diff, wins B16K2 & Unif by up to 1.18x); `R = 53..64` -> `NaxM32` (`1.22x` vs Union64)!
+    static const uint32_t kNvF16MinR = []() -> uint32_t {
+        if (const char* s = std::getenv("DYNAMO_NV_F16_MIN_R")) return uint32_t(std::strtoul(s, nullptr, 10));
+        return 17u;
+    }();
     const bool is_r64_range = (p.num_rows >= 33u && p.num_rows <= 64u);
     const bool r64_wants_union64 = is_r64_range &&
         ((is_mx && r64_moe_mode_ == R64MoeMode::Auto && p.num_rows <= 52u) ||
@@ -1437,12 +1448,16 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
          r64_moe_mode_ == R64MoeMode::Union64R8 ||
          r64_moe_mode_ == R64MoeMode::Union64W4 ||
          r64_moe_mode_ == R64MoeMode::Union64W8);
+    const bool nv_auto_f16_r = (!is_mx && allow_fast_nv_nax_ && allow_nv_f16_moe_ &&
+                                (H & 63u) == 0u && (I & 63u) == 0u && is_aligned16(p.mlp_in) &&
+                                p.num_rows >= kNvF16MinR && p.num_rows <= 32u &&
+                                r32_moe_mode_ == R32MoeMode::Auto);
     const bool r32_wants_nax = (p.num_rows >= 17u && p.num_rows <= 32u) &&
         (r32_moe_mode_ == R32MoeMode::NaxM16 ||
          r32_moe_mode_ == R32MoeMode::NaxM32 ||
          r32_moe_mode_ == R32MoeMode::NaxFastM32 ||
          (is_mx && r32_moe_mode_ == R32MoeMode::MxF16M32));
-    if (!p.exact_rows && ((p.num_rows >= 33u && !r64_wants_union64) || r32_wants_nax) && has_ypair_space && is_aligned16(mid_view)) {
+    if (!p.exact_rows && ((p.num_rows >= 33u && !r64_wants_union64) || r32_wants_nax || nv_auto_f16_r) && has_ypair_space && is_aligned16(mid_view)) {
         const uint32_t P = p.num_rows * K;
         const uint64_t pairs_bytes = ((uint64_t(P) * sizeof(int32_t)) + 15ULL) & ~15ULL;
         const uint64_t meta_bytes  = uint64_t(E + 1u) * sizeof(int32_t) * 2ULL;
@@ -1488,7 +1503,8 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
             }();
 
             const bool force_nv_f16 = (!is_mx && dg_nv_ok &&
-                                       ((is_r64_range && (r64_moe_mode_ == R64MoeMode::NaxF16M64 ||
+                                       (nv_auto_f16_r ||
+                                        (is_r64_range && (r64_moe_mode_ == R64MoeMode::NaxF16M64 ||
                                                           r64_moe_mode_ == R64MoeMode::Auto)) ||
                                         prefill_moe_mode_ == PrefillMoeMode::F16M64 ||
                                         prefill_moe_mode_ == PrefillMoeMode::F16M96 ||
