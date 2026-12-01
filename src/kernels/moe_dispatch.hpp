@@ -107,15 +107,18 @@ public:
         F16M128       = 5,
         MxF16M96      = 6,
         MxF16M128     = 7,
+        Bf16M128Swz   = 8,  // v0.11.0: BF16 BM=128 BN=64 BK=64 DB XOR-swz64 (bit-exact vs Bf16M128!)
+        MxDgM128      = 9,  // v0.11.0: Direct-gather BM=128 BN=64 BK=64 DB XOR-swz64 MXFP8 (0 gather_x, 192d!)
     };
     enum class Nvfp4DenseMode : int {
-        Auto         = 0,
-        Legacy64     = 1,
-        Pipe64x64K32 = 2,
-        DqBf64x64    = 3,
-        DqBf128x64   = 4,
-        DqBf64x128   = 5,
-        DqBf128x128  = 6,
+        Auto            = 0,
+        Legacy64        = 1,
+        Pipe64x64K32    = 2,
+        DqBf64x64       = 3,
+        DqBf128x64      = 4,
+        DqBf64x128      = 5,
+        DqBf128x128     = 6,
+        SplitDqBf128x128 = 7, // v0.11.0: fused w_main+w_r+w_sink+w_kvt concurrent dequant + 1-disp 128x128 BF16 NAX!
     };
     enum class ExactDenseMode : int {
         Auto   = 0,
@@ -130,9 +133,10 @@ public:
         ZtgForceW4   = 4,
     };
     enum class Exl3PrefillMode : int {
-        Auto    = 0,
-        M64     = 1,
-        M64Fast = 2,
+        Auto          = 0,
+        M64           = 1,
+        M64Fast       = 2,
+        M128N64K64    = 3, // v0.11.0: 8-SG BM=128 BN=64 BK=64 (16KiB DB swz64, 2 TGs/core, 0-bit-diff vs M64Fast!)
     };
     enum class Exl3BatchMode : int {
         Auto         = 0,
@@ -152,8 +156,9 @@ public:
         Half128x64  = 5, // v0.9.0: zero-padded static-slice half x fp8_e4m3 (BM=128, BN=64, 8 SG + swz)
         M64Bn32     = 6, // v0.10.0: 1-dispatch 4-SG BM=64 BN=32 BK=64 M-split (0 casts, 16 SGs/core!)
         M32_4sg     = 7, // v0.10.0: 1-dispatch 4-SG BM=32 BN=32 BK=64 2M x 2K-split (0 casts, 16 SGs/core!)
-        DqBf128x64  = 8, // v0.10.0: FP8->BF16 dequant + zero-TG 128x64 BF16 NAX (exact smode=3!)
-        DqBf128x128 = 9, // v0.10.0: FP8->BF16 dequant + zero-TG 128x128 BF16 NAX (exact smode=3!)
+        DqBf128x64       = 8,  // v0.10.0: FP8->BF16 dequant + zero-TG 128x64 BF16 NAX (exact smode=3!)
+        DqBf128x128      = 9,  // v0.10.0: FP8->BF16 dequant + zero-TG 128x128 BF16 NAX (exact smode=3!)
+        SplitDqBf128x128 = 10, // v0.11.0: 1-disp split FP8->BF16 dequant + 1-disp 128x128 BF16 NAX (2 disp/layer!)
     };
     enum class P12DenseMode : int {
         Auto        = 0,
@@ -182,6 +187,8 @@ public:
         LegacyM64H = 4,
         M64R4v2    = 5, // v0.8.0: BM=64, BN=64, 4 SG, lean exact-FP32 lg8/lg4 REG_CUT=4 + vec stores
         M64R6v3    = 6, // v0.9.0: single-dispatch exact-FP32 LUT reg-GEMV (RC=6) + LUT-decode BK=64 NAX!
+        M64R6v4    = 7, // v0.11.0: fused prep (exact gx_hi) + RC=6 anti-FTZ LUT reg-GEMV + XOR-swz64 BK=64 DB LUT NAX (0-bit-diff vs M64R6v3)!
+        UnionForce = 8, // Force Union path for paired ABBA comparison
     };
     enum class R1MoeMode : int {
         Auto     = 0,
@@ -303,6 +310,9 @@ private:
     MetalPipeline p_exl3_nax_dn_k2_m64_,   p_exl3_nax_dn_k3_m64_;
     MetalPipeline p_exl3_nax_gu_k2_m64f_,   p_exl3_nax_gu_k3_m64f_;
     MetalPipeline p_exl3_nax_dn_k2_m64f_,   p_exl3_nax_dn_k3_m64f_;
+    MetalPipeline p_exl3_nax_gu_k2_m128n64k64_, p_exl3_nax_gu_k3_m128n64k64_;
+    MetalPipeline p_exl3_nax_dn_k2_m128n64k64_, p_exl3_nax_dn_k3_m128n64k64_;
+    MetalPipeline p_exl3_gu_had128_situ_, p_exl3_combine_had128_;
     MetalPipeline p_exl3_nax_gu_k2_m64fhr4_, p_exl3_nax_gu_k3_m64fhr4_;
     MetalPipeline p_exl3_nax_dn_k2_m64fhr4_, p_exl3_nax_dn_k3_m64fhr4_;
 
@@ -359,9 +369,11 @@ private:
     MetalPipeline p_nax_half_fp8_sc_bf16_64_, p_nax_half_fp8_sc_bf16_32_;
     MetalPipeline p_nax_half_fp8_sc_f32_64_,  p_nax_half_fp8_sc_f32_32_;
     MetalPipeline p_nax_half_fp8_sc_bf16_16x32_, p_nax_half_fp8_sc_bf16_64x32_;
+    MetalPipeline p_nax_half_fp8_sc_bf16_128x64_;
     MetalPipeline p_nax_inproj_uni_half_fp8_;
     MetalPipeline p_nax_inproj_main_half_fp8_;
     MetalPipeline p_nax_inproj_main_half_fp8_64x32_, p_nax_inproj_main_half_fp8_128x64_;
+    MetalPipeline p_nax_dequant_fp8_split_bf16_, p_nax_inproj_split_dq_bf_128x128_;
     MetalPipeline p_nax_kv_taps_half_fp8_64_;
     // v0.10.0 Goldmine 1: 4-SG BM=64/32 BN=32 NVFP4/FP8 & 4-SG Lossless P12 NAX pipelines
     MetalPipeline p_nax_nvfp4_bf16_m64_bn32_, p_nax_nvfp4_f32_m64_bn32_;
@@ -388,6 +400,11 @@ private:
     MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_, p_nax_mx_moe_gu_f16_96_, p_nax_mx_moe_gu_f16_128_;
     MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_, p_nax_mx_moe_dn_f16_96_, p_nax_mx_moe_dn_f16_128_;
     MetalPipeline p_nax_mx_moe_gu_f16_64hr4_, p_nax_mx_moe_dn_f16_64hr4_;
+    // v0.11.0 Target 1 & Target 2: Fused prep + M64R6v4 + BM=128 NVFP4/MXFP8 Direct-Gather Prefill MoE
+    MetalPipeline p_nax_moe_prep_split_f16_;
+    MetalPipeline p_nax_nv_moe_gu_f16_64r6v4_, p_nax_nv_moe_dn_f16_64r6v4_;
+    MetalPipeline p_nax_nv_moe_gu_128_swz_,    p_nax_nv_moe_dn_128_swz_;
+    MetalPipeline p_nax_mx_moe_gu_dg_128_,     p_nax_mx_moe_dn_dg_128_;
 
     // Exact FP8 HeadScreen pipelines (`lm_head_screen.metal` & `dense_proj.metal`)
     MetalPipeline p_screen_fp8_gemv_;
