@@ -12857,8 +12857,8 @@ kernel void dsb_packed_scatter_rows(
     }
 }
 
-// 14d. Boundary fixup for packed `MixRouteFused` (<= 48 rows, 288T/row).
-//      Base visits: fixes `out_attn_conv`, `out_mlp_in`, `out_expert_ids`, `out_expert_wts` IN ONE DISPATCH!
+// 14d. Boundary fixup for packed `MixRouteFused` (<= 48 rows, 192T/row = exact 6-SG match to `ink_mix_route_part_vec`!).
+//      Base visits: fixes `out_attn_conv`, `out_mlp_in` (0-bit-diff!) and writes compact `out_fix_x0[k]` for NAX router fixup.
 //      Looped visits: fixes `out_attn_conv` and writes compact `[M_fix]` `dest`/`pair`/`msg` for loop blend!
 kernel void dsb_packed_fix_mix_route(
     device const ushort* attn_proj      [[buffer(0)]],
@@ -12870,10 +12870,10 @@ kernel void dsb_packed_fix_mix_route(
     device const float*  msg_mlp        [[buffer(6)]],
     device ushort*       out_attn_conv  [[buffer(7)]],
     device ushort*       out_mlp_in     [[buffer(8)]],
-    device uchar*        b9             [[buffer(9)]],  // base: router_w (ushort), looped: out_dest_f32 (float)
-    device uchar*        b10            [[buffer(10)]], // base: router_bias (float), looped: out_pair (ushort)
-    device uchar*        b11            [[buffer(11)]], // base: out_expert_ids (int), looped: out_fix_msg (float)
-    device float*        out_expert_wts [[buffer(12)]], // base only
+    device uchar*        b9             [[buffer(9)]],  // looped: out_dest_f32 (float), base: unused
+    device uchar*        b10            [[buffer(10)]], // looped: out_pair (ushort), base: unused
+    device uchar*        b11            [[buffer(11)]], // looped: out_fix_msg (float), base: unused
+    device ushort*       out_fix_x0     [[buffer(12)]], // base: compact [M_fix, D] bf16 for NAX router
     device ushort* r0  [[buffer(13)]], device ushort* r1  [[buffer(14)]],
     device ushort* r2  [[buffer(15)]], device ushort* r3  [[buffer(16)]],
     device ushort* r4  [[buffer(17)]], device ushort* r5  [[buffer(18)]],
@@ -12895,119 +12895,106 @@ kernel void dsb_packed_fix_mix_route(
     const uint meta      = p.fix_meta[k];
     const uint ring_idx  = meta & 0xFu;
     const uint local_idx = (meta >> 4u) & 0xFu;
-    const uint D = p.D, D4 = D >> 2u, B_tot = p.total_rows, nthr = nsg * 32u;
+    const uint D = p.D, D4 = D >> 2u, B_tot = p.total_rows;
     const bool is_first  = (p.flags & 1u) != 0u;
     const bool is_looped = (p.flags & 2u) != 0u;
     const uint NS = p.N_blocks + (is_first ? 2u : 1u);
     device ushort* ring = dsb_select_ring(ring_idx, r0, r1, r2, r3, r4, r5, r6, r7,
                                           r8, r9, r10, r11, r12, r13, r14, r15);
 
-    threadgroup union {
-        float part[12 * 16];
-        float rpart[9 * 128];
-    } sm;
-    threadgroup float red[32];
+    threadgroup float part[16 * 8];
+    threadgroup float red[8];
 
-    float4 conv_f4[2];
+    // Step 1: Exact 192T (6-SG, j=0..2, stride 192) sconv + load partial & mlp_query (0-bit twin of `ink_mix_route_part_vec`!)
+    float4 conv_v[3], src_a[3], qv[3];
+    const float4 v_cscale = float4(p.cscale);
     _Pragma("clang loop unroll(full)")
-    for (uint j = 0u; j < 2u; ++j) {
-        const uint v = tid + j * nthr;
-        const uint c = v << 2u;
-        float4 conv_v = float4(0.0f);
-        if (v < D4) {
+    for (uint j = 0u; j < 3u; ++j) {
+        const uint c4 = tid + j * 192u;
+        const uint c  = c4 << 2u;
+        if (c4 < D4) {
             const uint2 cur_u2 = dsb_ld_u2(attn_proj + ulong(g_row) * D + c);
             const float4 cur_f = dsb_u2_to_f4(cur_u2);
-            float4 acc = float4(0.0f);
+            float4 acc = dsb_u2_to_f4(dsb_ld_u2(attn_sconv_w + c)) * cur_f;
             _Pragma("clang loop unroll(full)")
-            for (uint l = 0u; l < 4u; ++l) {
+            for (uint l = 1u; l < 4u; ++l) {
                 const long q = pp - long(l);
-                float4 xv = float4(0.0f);
-                if (l == 0u) {
-                    xv = cur_f;
-                } else if (l <= local_idx) {
-                    xv = dsb_u2_to_f4(dsb_ld_u2(attn_proj + ulong(g_row - l) * D + c));
+                if (l <= local_idx) {
+                    const float4 xv = dsb_u2_to_f4(dsb_ld_u2(attn_proj + ulong(g_row - l) * D + c));
+                    acc = fma(dsb_u2_to_f4(dsb_ld_u2(attn_sconv_w + ulong(l) * D + c)), xv, acc);
                 } else if (q >= 0) {
-                    xv = dsb_u2_to_f4(dsb_ld_u2(ring + ulong(uint(q) % p.Rr) * D + c));
+                    const float4 xv = dsb_u2_to_f4(dsb_ld_u2(ring + ulong(uint(q) % p.Rr) * D + c));
+                    acc = fma(dsb_u2_to_f4(dsb_ld_u2(attn_sconv_w + ulong(l) * D + c)), xv, acc);
                 }
-                acc = fma(dsb_u2_to_f4(dsb_ld_u2(attn_sconv_w + ulong(l) * D + c)), xv, acc);
             }
-            conv_v = dsb_rA4((acc + cur_f) * p.cscale);
-            dsb_st_u2(out_attn_conv + ulong(g_row) * D + c, dsb_f4_to_u2(conv_v));
+            const float4 cv = dsb_rA4((acc + cur_f) * v_cscale);
+            conv_v[j] = cv;
+            dsb_st_u2(out_attn_conv + ulong(g_row) * D + c, dsb_f4_to_u2(cv));
+            const float4 pv = dsb_u2_to_f4(dsb_ld_u2(partial + ulong(g_row) * D + c));
+            src_a[j] = is_first ? pv : (pv + cv);
+            qv[j] = *(device const float4*)(mlp_query + c);
+        } else {
+            conv_v[j] = float4(0.0f);
+            src_a[j]  = float4(0.0f);
+            qv[j]     = float4(0.0f);
         }
-        conv_f4[j] = conv_v;
     }
 
-    float4 q_f4[2];
-    uint2  part_u2[2];
-    uint2  blk_u2[4][2];
-    _Pragma("clang loop unroll(full)")
-    for (uint j = 0u; j < 2u; ++j) {
-        const uint v = tid + j * nthr;
-        const uint c = v << 2u;
-        const bool on = v < D4;
-        q_f4[j]    = on ? *(device const float4*)(mlp_query + c) : float4(0.0f);
-        part_u2[j] = on ? dsb_ld_u2(partial + ulong(g_row) * D + c) : uint2(0u);
-    }
+    // Step 2: Exact 6-SG AttnRes reduction over blocks[0..N_blocks-1] + src_a (+ conv_v)
     for (uint n = 0u; n < p.N_blocks; ++n) {
+        device const ushort* src_b = blocks + (ulong(n) * B_tot + g_row) * D;
         float ss = 0.0f, dt = 0.0f;
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 2u; ++j) {
-            const uint v = tid + j * nthr;
-            const uint c = v << 2u;
-            const uint2 bu = (v < D4) ? dsb_ld_u2(blocks + (ulong(n) * B_tot + g_row) * D + c) : uint2(0u);
-            blk_u2[n][j] = bu;
-            const float4 xv = dsb_u2_to_f4(bu);
-            ss += dot(xv, xv);
-            dt += dot(q_f4[j], xv);
+        for (uint j = 0u; j < 3u; ++j) {
+            const uint c4 = tid + j * 192u;
+            if (c4 < D4) {
+                const float4 xv = dsb_u2_to_f4(dsb_ld_u2(src_b + (c4 << 2u)));
+                ss += dot(xv, xv);
+                dt += dot(qv[j], xv);
+            }
         }
         const float s_sq = simd_sum(ss), s_dt = simd_sum(dt);
         if (lane == 0u) {
-            sm.part[n * 16u + sg]        = s_sq;
-            sm.part[(NS + n) * 16u + sg] = s_dt;
+            part[n * 8u + sg]        = s_sq;
+            part[(NS + n) * 8u + sg] = s_dt;
+        }
+    }
+    {
+        float ss = 0.0f, dt = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 3u; ++j) {
+            ss += dot(src_a[j], src_a[j]);
+            dt += dot(qv[j], src_a[j]);
+        }
+        const float s_sq = simd_sum(ss), s_dt = simd_sum(dt);
+        if (lane == 0u) {
+            part[p.N_blocks * 8u + sg]        = s_sq;
+            part[(NS + p.N_blocks) * 8u + sg] = s_dt;
         }
     }
     if (is_first) {
-        float ss0 = 0.0f, dt0 = 0.0f, ss1 = 0.0f, dt1 = 0.0f;
+        float ss = 0.0f, dt = 0.0f;
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 2u; ++j) {
-            const float4 pv = dsb_u2_to_f4(part_u2[j]);
-            const float4 cv = conv_f4[j];
-            ss0 += dot(pv, pv); dt0 += dot(q_f4[j], pv);
-            ss1 += dot(cv, cv); dt1 += dot(q_f4[j], cv);
+        for (uint j = 0u; j < 3u; ++j) {
+            ss += dot(conv_v[j], conv_v[j]);
+            dt += dot(qv[j], conv_v[j]);
         }
-        const float sq0 = simd_sum(ss0), sd0 = simd_sum(dt0);
-        const float sq1 = simd_sum(ss1), sd1 = simd_sum(dt1);
+        const float s_sq = simd_sum(ss), s_dt = simd_sum(dt);
         if (lane == 0u) {
-            const uint n0 = p.N_blocks, n1 = p.N_blocks + 1u;
-            sm.part[n0 * 16u + sg]        = sq0;
-            sm.part[(NS + n0) * 16u + sg] = sd0;
-            sm.part[n1 * 16u + sg]        = sq1;
-            sm.part[(NS + n1) * 16u + sg] = sd1;
-        }
-    } else {
-        float ss0 = 0.0f, dt0 = 0.0f;
-        _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 2u; ++j) {
-            const float4 xv = dsb_u2_to_f4(part_u2[j]) + conv_f4[j];
-            ss0 += dot(xv, xv);
-            dt0 += dot(q_f4[j], xv);
-        }
-        const float sq0 = simd_sum(ss0), sd0 = simd_sum(dt0);
-        if (lane == 0u) {
-            const uint n0 = p.N_blocks;
-            sm.part[n0 * 16u + sg]        = sq0;
-            sm.part[(NS + n0) * 16u + sg] = sd0;
+            const uint n1 = p.N_blocks + 1u;
+            part[n1 * 8u + sg]        = s_sq;
+            part[(NS + n1) * 8u + sg] = s_dt;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sg == 0u && lane < 8u) {
+    if (sg == 0u) {
         const bool ok = lane < NS;
         float sq = 0.0f, dt = 0.0f;
         if (ok) {
             for (uint s = 0u; s < nsg; ++s) {
-                sq += sm.part[lane * 16u + s];
-                dt += sm.part[(NS + lane) * 16u + s];
+                sq += part[lane * 8u + s];
+                dt += part[(NS + lane) * 8u + s];
             }
         }
         const float wn = precise::rsqrt(sq / float(D) + p.src_eps);
@@ -13019,27 +13006,27 @@ kernel void dsb_packed_fix_mix_route(
         float se = ex + simd_shuffle_xor(ex, ushort(1));
         se += simd_shuffle_xor(se, ushort(2));
         se += simd_shuffle_xor(se, ushort(4));
-        red[lane] = ok ? (precise::divide(ex, se) * wn) : 0.0f;
+        if (lane < 8u) red[lane] = ok ? (precise::divide(ex, se) * wn) : 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float coef[6];
-    for (uint n = 0u; n < NS; ++n) coef[n] = red[n];
-
-    float4 mix_f4[2];
-    float ss_mix = 0.0f;
+    // Step 3: Exact mix accumulation order matching `ink_mix_route_part_vec`
+    float4 mix[3];
+    const float ca = red[p.N_blocks];
+    const float cb = is_first ? red[p.N_blocks + 1u] : 0.0f;
     _Pragma("clang loop unroll(full)")
-    for (uint j = 0u; j < 2u; ++j) {
-        float4 a = float4(0.0f);
-        for (uint n = 0u; n < p.N_blocks; ++n) a = fma(float4(coef[n]), dsb_u2_to_f4(blk_u2[n][j]), a);
-        if (is_first) {
-            a = fma(float4(coef[p.N_blocks]),      dsb_u2_to_f4(part_u2[j]), a);
-            a = fma(float4(coef[p.N_blocks + 1u]), conv_f4[j],               a);
-        } else {
-            a = fma(float4(coef[p.N_blocks]), dsb_u2_to_f4(part_u2[j]) + conv_f4[j], a);
+    for (uint j = 0u; j < 3u; ++j) {
+        mix[j] = src_a[j] * ca;
+        if (is_first) mix[j] = fma(float4(cb), conv_v[j], mix[j]);
+    }
+    for (uint n = 0u; n < p.N_blocks; ++n) {
+        const float cn = red[n];
+        device const ushort* src_b = blocks + (ulong(n) * B_tot + g_row) * D;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 3u; ++j) {
+            const uint c4 = tid + j * 192u;
+            if (c4 < D4) mix[j] = fma(float4(cn), dsb_u2_to_f4(dsb_ld_u2(src_b + (c4 << 2u))), mix[j]);
         }
-        mix_f4[j] = a;
-        ss_mix += dot(a, a);
     }
 
     if (is_looped) {
@@ -13047,134 +13034,151 @@ kernel void dsb_packed_fix_mix_route(
         device ushort* out_pair     = reinterpret_cast<device ushort*>(b10);
         device float*  out_fix_msg  = reinterpret_cast<device float*>(b11);
         device const float* mr      = msg_mlp + ulong(g_row) * D;
-        float4 msg_f4[2];
-        float ss_m = 0.0f;
+        float4 msg_f4[3];
+        float ss_mix = 0.0f, ss_m = 0.0f;
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 2u; ++j) {
-            const uint v = tid + j * nthr;
-            const uint c = v << 2u;
+        for (uint j = 0u; j < 3u; ++j) {
+            const uint c4 = tid + j * 192u;
+            const uint c  = c4 << 2u;
             float4 mv = float4(0.0f);
-            if (v < D4) {
-                *(device float4*)(out_dest_f32 + ulong(k) * D + c) = mix_f4[j];
+            if (c4 < D4) {
+                *(device float4*)(out_dest_f32 + ulong(k) * D + c) = mix[j];
                 mv = *(device const float4*)(mr + c);
                 *(device float4*)(out_fix_msg + ulong(k) * D + c) = mv;
+                ss_mix += dot(mix[j], mix[j]);
             }
             msg_f4[j] = mv;
             ss_m += dot(mv, mv);
         }
         const float s0 = simd_sum(ss_mix), s1 = simd_sum(ss_m);
-        if (lane == 0u) { sm.part[sg] = s0; sm.part[16u + sg] = s1; }
+        if (lane == 0u) { part[sg] = s0; part[8u + sg] = s1; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot_d = 0.0f, tot_m = 0.0f;
-        for (uint s = 0u; s < nsg; ++s) { tot_d += sm.part[s]; tot_m += sm.part[16u + s]; }
-        const float wd = precise::rsqrt(tot_d / float(D) + p.src_eps);
-        const float wm = precise::rsqrt(tot_m / float(D) + p.src_eps);
+        for (uint s = 0u; s < nsg; ++s) { tot_d += part[s]; tot_m += part[8u + s]; }
+        const float4 wd = float4(precise::rsqrt(tot_d / float(D) + p.src_eps));
+        const float4 wm = float4(precise::rsqrt(tot_m / float(D) + p.src_eps));
         device ushort* pr = out_pair + ulong(k) * (2u * D);
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 2u; ++j) {
-            const uint v = tid + j * nthr;
-            const uint c = v << 2u;
-            if (v < D4) {
-                dsb_st_u2(pr + c,     dsb_f4_to_u2(mix_f4[j] * wd));
+        for (uint j = 0u; j < 3u; ++j) {
+            const uint c4 = tid + j * 192u;
+            const uint c  = c4 << 2u;
+            if (c4 < D4) {
+                dsb_st_u2(pr + c,     dsb_f4_to_u2(mix[j] * wd));
                 dsb_st_u2(pr + D + c, dsb_f4_to_u2(msg_f4[j] * wm));
             }
         }
     } else {
+        float ss_mix = 0.0f;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < 3u; ++j) ss_mix += dot(mix[j], mix[j]);
         const float s_mix = simd_sum(ss_mix);
-        if (lane == 0u) sm.part[sg] = s_mix;
+        if (lane == 0u) part[sg] = s_mix;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float tot_mix = 0.0f;
-        for (uint s = 0u; s < nsg; ++s) tot_mix += sm.part[s];
-        const float inv_norm = precise::rsqrt(tot_mix / float(D) + p.eps);
+        for (uint s = 0u; s < nsg; ++s) tot_mix += part[s];
+        const float4 inv_norm = float4(precise::rsqrt(tot_mix / float(D) + p.eps));
 
-        float4 m_f4[2];
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 2u; ++j) {
-            const uint v = tid + j * nthr;
-            const uint c = v << 2u;
-            if (v < D4) {
+        for (uint j = 0u; j < 3u; ++j) {
+            const uint c4 = tid + j * 192u;
+            const uint c  = c4 << 2u;
+            if (c4 < D4) {
                 const float4 nw = dsb_u2_to_f4(dsb_ld_u2(mlp_norm_w + c));
-                const uint2  bu = dsb_f4_to_u2(mix_f4[j] * inv_norm * nw);
+                const uint2  bu = dsb_f4_to_u2(mix[j] * inv_norm * nw);
                 dsb_st_u2(out_mlp_in + ulong(g_row) * D + c, bu);
-                m_f4[j] = dsb_u2_to_f4(bu);
-            } else {
-                m_f4[j] = float4(0.0f);
+                dsb_st_u2(out_fix_x0 + ulong(k) * D + c, bu);
             }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // Inline exact router dot + Top-8 + softmax for this boundary row!
-        device const ushort* router_w    = reinterpret_cast<device const ushort*>(b9);
-        device const float*  router_bias = reinterpret_cast<device const float*>(b10);
-        device int*          o_ids       = reinterpret_cast<device int*>(b11) + ulong(g_row) * p.K_top;
-        device float*        o_wts       = out_expert_wts + ulong(g_row) * p.K_top;
-        const uint E = p.E;
-        const uint c0 = tid << 2u;
-        const uint c1 = (tid + nthr) << 2u;
-        const bool ok0 = (tid < D4), ok1 = (tid + nthr < D4);
-        for (uint e = 0u; e < E; ++e) {
-            const ulong ro = ulong(e) * D;
-            float d = 0.0f;
-            if (ok0) d += dot(m_f4[0], dsb_u2_to_f4(dsb_ld_u2(router_w + ro + c0)));
-            if (ok1) d += dot(m_f4[1], dsb_u2_to_f4(dsb_ld_u2(router_w + ro + c1)));
-            const float sd = simd_sum(d);
-            if (lane == 0u) sm.rpart[sg * 128u + e] = sd;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        if (sg == 0u) {
-            const uint NJ = (E + 31u) / 32u;
-            float raw_l[4], sel[4];
-            for (uint j = 0u; j < 4u; ++j) {
-                const uint ee = lane + 32u * j;
-                if (j < NJ && ee < E) {
-                    float lv = 0.0f;
-                    for (uint s = 0u; s < nsg; ++s) lv += sm.rpart[s * 128u + ee];
-                    raw_l[j] = lv;
-                    sel[j]   = dsb_sigmoid_p(lv) + router_bias[ee];
-                } else {
-                    raw_l[j] = 0.0f;
-                    sel[j]   = -INFINITY;
-                }
-            }
-            uint taken_mask = 0u;
-            float pick_logit = 0.0f;
-            for (uint kk = 0u; kk < p.K_top; ++kk) {
-                float bv = -INFINITY, bl = 0.0f;
-                uint  bi = 0xFFFFFFFFu;
-                for (uint j = 0u; j < NJ; ++j) {
-                    const uint ee = lane + 32u * j;
-                    if (ee < E && (taken_mask & (1u << j)) == 0u) {
-                        if (dsb_route_better(sel[j], ee, bv, bi)) {
-                            bv = sel[j]; bl = raw_l[j]; bi = ee;
-                        }
-                    }
-                }
-                for (ushort off = 16; off > 0; off >>= 1) {
-                    const float ov = simd_shuffle_xor(bv, off);
-                    const float ol = simd_shuffle_xor(bl, off);
-                    const uint  oi = simd_shuffle_xor(bi, off);
-                    if (dsb_route_better(ov, oi, bv, bi)) { bv = ov; bl = ol; bi = oi; }
-                }
-                if (bi != 0xFFFFFFFFu && (bi % 32u) == lane) taken_mask |= (1u << (bi / 32u));
-                if (lane == kk) {
-                    pick_logit = bl;
-                    o_ids[kk] = int((bi == 0xFFFFFFFFu) ? 0u : bi);
-                }
-            }
-            const bool active = lane < p.K_top;
-            const float ls = active ? dsb_logsigmoid_p(pick_logit) : -INFINITY;
-            float mx = ls;
-            for (ushort off = 4; off > 0; off >>= 1) mx = max(mx, simd_shuffle_xor(mx, off));
-            const float ex = active ? precise::exp(ls - mx) : 0.0f;
-            float se = ex;
-            for (ushort off = 4; off > 0; off >>= 1) se += simd_shuffle_xor(se, off);
-            if (active) o_wts[lane] = p.route_scale * precise::divide(ex, se);
         }
     }
 }
 
-// 14e. Boundary fixup for packed `ConvNextMixFused` (<= 48 rows, 288T/row).
+// 14d-2. 0-bit-exact NAX Router + Top-8 fixup for <=48 boundary rows (matches `ink_route_nax_topk_fused`!).
+//        Grid: (1, ceil(M_fix / 16), 1), 128T (4 SGs x 16x32). Runs concurrently with `dsb_packed_sconv_ring_write`.
+kernel void dsb_packed_fix_route_nax_topk(
+    device bfloat*       x_fix          [[buffer(0)]],
+    device bfloat*       router_w       [[buffer(1)]],
+    device const float*  router_bias    [[buffer(2)]],
+    device int*          out_expert_ids [[buffer(3)]],
+    device float*        out_expert_wts [[buffer(4)]],
+    constant DsbPackedFixParams& p      [[buffer(5)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+    const int M = int(min(p.M_fix, 48u)), N = int(p.E), K = int(p.D);
+    const int m0 = int(tg.y) * 16;
+    if (m0 >= M) return;
+    const int rows_m = min(16, M - m0);
+    const int n0 = int(sg) * 32;
+
+    alignas(16) threadgroup float logits_tg[16 * 128];
+    if (n0 < N) {
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tA(x_fix, dextents<int, 2>(K, M));
+        tensor<device bfloat, dextents<int, 2>, tensor_inline> tW(router_w, dextents<int, 2>(K, N));
+        array<int, 2> st_c = {1, 128};
+        tensor<threadgroup float, extents<int, 32, 16>, tensor_inline> tC(
+            logits_tg + uint(n0), extents<int, 32, 16>(), st_c);
+        constexpr auto desc = matmul2d_descriptor(16, 32, static_cast<int>(dynamic_extent), false, true, false);
+        matmul2d<desc, execution_simdgroup> op;
+        auto sA = tA.slice(0, m0);
+        auto sW = tW.slice(0, n0);
+        op.run(sA, sW, tC);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint E = p.E;
+    const uint NJ = (E + 31u) / 32u;
+    for (int r = int(sg); r < rows_m; r += 4) {
+        float raw_l[4], sel[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint ee = lane + 32u * j;
+            if (j < NJ && ee < E) {
+                raw_l[j] = logits_tg[uint(r) * 128u + ee];
+                sel[j]   = dsb_sigmoid_p(raw_l[j]) + router_bias[ee];
+            } else {
+                raw_l[j] = 0.0f;
+                sel[j]   = -INFINITY;
+            }
+        }
+        const uint g_row = p.fix_row[uint(m0 + r)];
+        device int*   o_ids = out_expert_ids + ulong(g_row) * p.K_top;
+        device float* o_wts = out_expert_wts + ulong(g_row) * p.K_top;
+        uint taken_mask = 0u;
+        float pick_logit = 0.0f;
+        for (uint kk = 0u; kk < p.K_top; ++kk) {
+            float bv = -INFINITY, bl = 0.0f;
+            uint  bi = 0xFFFFFFFFu;
+            for (uint j = 0u; j < NJ; ++j) {
+                const uint ee = lane + 32u * j;
+                if (ee < E && (taken_mask & (1u << j)) == 0u) {
+                    if (dsb_route_better(sel[j], ee, bv, bi)) {
+                        bv = sel[j]; bl = raw_l[j]; bi = ee;
+                    }
+                }
+            }
+            for (ushort off = 16; off > 0; off >>= 1) {
+                const float ov = simd_shuffle_xor(bv, off);
+                const float ol = simd_shuffle_xor(bl, off);
+                const uint  oi = simd_shuffle_xor(bi, off);
+                if (dsb_route_better(ov, oi, bv, bi)) { bv = ov; bl = ol; bi = oi; }
+            }
+            if (bi != 0xFFFFFFFFu && (bi % 32u) == lane) taken_mask |= (1u << (bi / 32u));
+            if (lane == kk) {
+                pick_logit = bl;
+                o_ids[kk] = int((bi == 0xFFFFFFFFu) ? 0u : bi);
+            }
+        }
+        const bool active = lane < p.K_top;
+        const float ls = active ? dsb_logsigmoid_p(pick_logit) : -INFINITY;
+        float mx = ls;
+        for (ushort off = 4; off > 0; off >>= 1) mx = max(mx, simd_shuffle_xor(mx, off));
+        const float ex = active ? precise::exp(ls - mx) : 0.0f;
+        float se = ex;
+        for (ushort off = 4; off > 0; off >>= 1) se += simd_shuffle_xor(se, off);
+        if (active) o_wts[lane] = p.route_scale * precise::divide(ex, se);
+    }
+}
+
+// 14e. Boundary fixup for packed `ConvNextMixFused` (<= 48 rows, 192T/row = exact 6-SG match to `ink_conv_next_mix_vec`!).
 //      Reads pre-saved `saved_partial[k]` and untouched real `conv_ring_mlp[stream_b]`,
 //      overwrites `partial[g_row]` IN-PLACE, and computes next-visit `x_q/k/v` (or compact `dest`/`pair`/`msg`).
 kernel void dsb_packed_fix_conv_next_mix(
@@ -13212,32 +13216,30 @@ kernel void dsb_packed_fix_conv_next_mix(
     const uint meta      = p.fix_meta[k];
     const uint ring_idx  = meta & 0xFu;
     const uint local_idx = (meta >> 4u) & 0xFu;
-    const uint D = p.D, D4 = D >> 2u, B_tot = p.total_rows, M = p.M_fix, nthr = nsg * 32u;
+    const uint D = p.D, D4 = D >> 2u, B_tot = p.total_rows, M = p.M_fix;
     const bool is_first  = (p.flags & 1u) != 0u;
     const bool next_loop = (p.flags & 2u) != 0u;
     device ushort* ring  = dsb_select_ring(ring_idx, r0, r1, r2, r3, r4, r5, r6, r7,
                                            r8, r9, r10, r11, r12, r13, r14, r15);
 
-    threadgroup float part[24 * 16];
+    threadgroup float part[24 * 8];
     threadgroup float red[32];
 
-    float4 p_new[2];
+    float4 p_new[3];
     _Pragma("clang loop unroll(full)")
-    for (uint j = 0u; j < 2u; ++j) {
-        const uint v = tid + j * nthr;
-        const uint c = v << 2u;
+    for (uint j = 0u; j < 3u; ++j) {
+        const uint c4 = tid + j * 192u;
+        const uint c  = c4 << 2u;
         float4 pn = float4(0.0f);
-        if (v < D4) {
+        if (c4 < D4) {
             const uint2 cur_u2 = dsb_ld_u2(moe_out + ulong(g_row) * D + c);
             const float4 cur_f = dsb_u2_to_f4(cur_u2);
-            float4 acc = float4(0.0f);
+            float4 acc = dsb_u2_to_f4(dsb_ld_u2(mlp_sconv_w + c)) * cur_f;
             _Pragma("clang loop unroll(full)")
-            for (uint l = 0u; l < 4u; ++l) {
+            for (uint l = 1u; l < 4u; ++l) {
                 const long q = pp - long(l);
                 float4 xv = float4(0.0f);
-                if (l == 0u) {
-                    xv = cur_f;
-                } else if (l <= local_idx) {
+                if (l <= local_idx) {
                     xv = dsb_u2_to_f4(dsb_ld_u2(moe_out + ulong(g_row - l) * D + c));
                 } else if (q >= 0) {
                     xv = dsb_u2_to_f4(dsb_ld_u2(ring + ulong(uint(q) % p.Rr) * D + c));
@@ -13260,53 +13262,54 @@ kernel void dsb_packed_fix_conv_next_mix(
 
     const uint next_nb = p.next_nb;
     const uint NS = next_nb + 1u;
-    uint2 blk_u2[4][2];
-    for (uint n = 0u; n < next_nb; ++n) {
-        float ss = 0.0f;
+    device const float4* q0p = (device const float4*)(next_attn_q);
+    device const float4* q1p = (device const float4*)(next_attn_q + D);
+    device const float4* q2p = (device const float4*)(next_attn_q + 2u * D);
+
+    for (uint n = 0u; n < NS; ++n) {
+        device const ushort* src_b = (n < next_nb) ? (blocks + (ulong(n) * B_tot + g_row) * D) : nullptr;
+        float ss = 0.0f, dt0 = 0.0f, dt1 = 0.0f, dt2 = 0.0f;
         _Pragma("clang loop unroll(full)")
-        for (uint j = 0u; j < 2u; ++j) {
-            const uint v = tid + j * nthr;
-            const uint c = v << 2u;
-            const uint2 bu = (v < D4) ? dsb_ld_u2(blocks + (ulong(n) * B_tot + g_row) * D + c) : uint2(0u);
-            blk_u2[n][j] = bu;
-            const float4 x = dsb_u2_to_f4(bu);
-            ss += dot(x, x);
+        for (uint j = 0u; j < 3u; ++j) {
+            const uint c4 = tid + j * 192u;
+            if (c4 < D4) {
+                const float4 x = (n < next_nb) ? dsb_u2_to_f4(dsb_ld_u2(src_b + (c4 << 2u))) : p_new[j];
+                ss += dot(x, x);
+                dt0 += dot(q0p[c4], x);
+                if (p.Q > 1u) {
+                    dt1 += dot(q1p[c4], x);
+                    dt2 += dot(q2p[c4], x);
+                }
+            }
         }
-        const float s = simd_sum(ss);
-        if (lane == 0u) part[n * 16u + sg] = s;
-    }
-    {
-        const float s = simd_sum(dot(p_new[0], p_new[0]) + dot(p_new[1], p_new[1]));
-        if (lane == 0u) part[next_nb * 16u + sg] = s;
-    }
-    for (uint q = 0u; q < p.Q; ++q) {
-        device const float* qr = next_attn_q + ulong(q) * D;
-        const float4 q0 = (tid < D4)        ? *(device const float4*)(qr + (tid << 2u))          : float4(0.0f);
-        const float4 q1 = (tid + nthr < D4) ? *(device const float4*)(qr + ((tid + nthr) << 2u)) : float4(0.0f);
-        for (uint n = 0u; n < next_nb; ++n) {
-            const float dt = dot(q0, dsb_u2_to_f4(blk_u2[n][0])) + dot(q1, dsb_u2_to_f4(blk_u2[n][1]));
-            const float s = simd_sum(dt);
-            if (lane == 0u) part[(NS + q * NS + n) * 16u + sg] = s;
+        const float s_ss = simd_sum(ss);
+        const float s_d0 = simd_sum(dt0);
+        if (lane == 0u) {
+            part[n * 8u + sg]        = s_ss;
+            part[(NS + n) * 8u + sg] = s_d0;
         }
-        {
-            const float dt = dot(q0, p_new[0]) + dot(q1, p_new[1]);
-            const float s = simd_sum(dt);
-            if (lane == 0u) part[(NS + q * NS + next_nb) * 16u + sg] = s;
+        if (p.Q > 1u) {
+            const float s_d1 = simd_sum(dt1);
+            const float s_d2 = simd_sum(dt2);
+            if (lane == 0u) {
+                part[(2u * NS + n) * 8u + sg] = s_d1;
+                part[(3u * NS + n) * 8u + sg] = s_d2;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (sg == 0u) {
-        const uint q = lane / 8u;
-        const uint n = lane % 8u;
+        const uint q = lane >> 3u;
+        const uint n = lane & 7u;
         const bool ok = (q < p.Q) && (n < NS);
         float sq = 0.0f, dt = 0.0f;
         if (n < NS) {
-            for (uint s = 0u; s < nsg; ++s) sq += part[n * 16u + s];
+            for (uint s = 0u; s < nsg; ++s) sq += part[n * 8u + s];
         }
         if (ok) {
             const uint jd = NS + q * NS + n;
-            for (uint s = 0u; s < nsg; ++s) dt += part[jd * 16u + s];
+            for (uint s = 0u; s < nsg; ++s) dt += part[jd * 8u + s];
         }
         const float wn = precise::rsqrt(sq / float(D) + p.src_eps);
         const float l = ok ? (dt * wn) : -INFINITY;
@@ -13326,67 +13329,75 @@ kernel void dsb_packed_fix_conv_next_mix(
         device float*       out_dest_f32  = reinterpret_cast<device float*>(b8);
         device ushort*      out_pair      = reinterpret_cast<device ushort*>(b9);
         device float*       out_fix_msgs  = reinterpret_cast<device float*>(b10);
-        float4 dest0[2];
+        float4 dest0[3];
         float ss_d_arr[3] = {0.0f, 0.0f, 0.0f};
         for (uint q = 0u; q < p.Q; ++q) {
-            float coef[6];
-            for (uint n = 0u; n < NS; ++n) coef[n] = red[q * 8u + n];
+            float4 mq[3];
+            const float c_last = red[q * 8u + next_nb];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 3u; ++j) mq[j] = p_new[j] * c_last;
+            for (uint n = 0u; n < next_nb; ++n) {
+                const float cn = red[q * 8u + n];
+                device const ushort* src_b = blocks + (ulong(n) * B_tot + g_row) * D;
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0u; j < 3u; ++j) {
+                    const uint c4 = tid + j * 192u;
+                    if (c4 < D4) mq[j] = fma(float4(cn), dsb_u2_to_f4(dsb_ld_u2(src_b + (c4 << 2u))), mq[j]);
+                }
+            }
             float ssd = 0.0f;
             _Pragma("clang loop unroll(full)")
-            for (uint j = 0u; j < 2u; ++j) {
-                const uint v = tid + j * nthr;
-                const uint c = v << 2u;
-                float4 acc = float4(0.0f);
-                for (uint n = 0u; n < next_nb; ++n) acc = fma(float4(coef[n]), dsb_u2_to_f4(blk_u2[n][j]), acc);
-                acc = fma(float4(coef[next_nb]), p_new[j], acc);
-                if (q == 0u) dest0[j] = acc;
-                if (v < D4) {
-                    *(device float4*)(out_dest_f32 + (ulong(q) * M + k) * D + c) = acc;
-                    ssd += dot(acc, acc);
+            for (uint j = 0u; j < 3u; ++j) {
+                const uint c4 = tid + j * 192u;
+                const uint c  = c4 << 2u;
+                if (q == 0u) dest0[j] = mq[j];
+                if (c4 < D4) {
+                    *(device float4*)(out_dest_f32 + (ulong(q) * M + k) * D + c) = mq[j];
+                    ssd += dot(mq[j], mq[j]);
                 }
             }
             ss_d_arr[q] = ssd;
         }
-        float4 msg_c[3][2];
+        float4 msg_c[3][3];
         const float sd0_sg = (p.Q == 1u) ? simd_sum(ss_d_arr[0]) : 0.0f;
         for (uint s = 0u; s < 3u; ++s) {
             const uint ds = (p.Q == 1u) ? 0u : s;
             device const float* mr = next_msgs_qkv + (ulong(s) * B_tot + g_row) * D;
             float ssm = 0.0f;
             _Pragma("clang loop unroll(full)")
-            for (uint j = 0u; j < 2u; ++j) {
-                const uint v = tid + j * nthr;
-                const uint c = v << 2u;
-                const float4 mv = (v < D4) ? *(device const float4*)(mr + c) : float4(0.0f);
-                if (v < D4) *(device float4*)(out_fix_msgs + (ulong(s) * M + k) * D + c) = mv;
+            for (uint j = 0u; j < 3u; ++j) {
+                const uint c4 = tid + j * 192u;
+                const uint c  = c4 << 2u;
+                const float4 mv = (c4 < D4) ? *(device const float4*)(mr + c) : float4(0.0f);
+                if (c4 < D4) *(device float4*)(out_fix_msgs + (ulong(s) * M + k) * D + c) = mv;
                 msg_c[s][j] = mv;
                 ssm += dot(mv, mv);
             }
             const float sd_sg = (p.Q == 1u) ? sd0_sg : simd_sum(ss_d_arr[ds]);
             const float sm_sg = simd_sum(ssm);
             if (lane == 0u) {
-                part[(2u * s + 0u) * 16u + sg] = sd_sg;
-                part[(2u * s + 1u) * 16u + sg] = sm_sg;
+                part[(2u * s + 0u) * 8u + sg] = sd_sg;
+                part[(2u * s + 1u) * 8u + sg] = sm_sg;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u && lane < 6u) {
             float tot = 0.0f;
-            for (uint q = 0u; q < nsg; ++q) tot += part[lane * 16u + q];
+            for (uint q = 0u; q < nsg; ++q) tot += part[lane * 8u + q];
             red[lane] = tot;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint s = 0u; s < 3u; ++s) {
             const uint ds = (p.Q == 1u) ? 0u : s;
-            const float wd = precise::rsqrt(red[2u * s + 0u] / float(D) + p.src_eps);
-            const float wm = precise::rsqrt(red[2u * s + 1u] / float(D) + p.src_eps);
+            const float4 wd = float4(precise::rsqrt(red[2u * s + 0u] / float(D) + p.src_eps));
+            const float4 wm = float4(precise::rsqrt(red[2u * s + 1u] / float(D) + p.src_eps));
             device const float* dr = (ds == 0u) ? nullptr : (out_dest_f32 + (ulong(ds) * M + k) * D);
             device ushort* pr = out_pair + (ulong(s) * M + k) * (2u * D);
             _Pragma("clang loop unroll(full)")
-            for (uint j = 0u; j < 2u; ++j) {
-                const uint v = tid + j * nthr;
-                const uint c = v << 2u;
-                if (v < D4) {
+            for (uint j = 0u; j < 3u; ++j) {
+                const uint c4 = tid + j * 192u;
+                const uint c  = c4 << 2u;
+                if (c4 < D4) {
                     const float4 dv = (ds == 0u) ? dest0[j] : *(device const float4*)(dr + c);
                     dsb_st_u2(pr + c,     dsb_f4_to_u2(dv * wd));
                     dsb_st_u2(pr + D + c, dsb_f4_to_u2(msg_c[s][j] * wm));
@@ -13399,31 +13410,35 @@ kernel void dsb_packed_fix_conv_next_mix(
         device const ushort* nw2 = reinterpret_cast<device const ushort*>(b9);
         device ushort* out_xq    = reinterpret_cast<device ushort*>(b10);
         for (uint q = 0u; q < p.Q; ++q) {
-            float coef[6];
-            for (uint n = 0u; n < NS; ++n) coef[n] = red[q * 8u + n];
-            float4 mq[2];
+            float4 mq[3];
+            const float c_last = red[q * 8u + next_nb];
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 3u; ++j) mq[j] = p_new[j] * c_last;
+            for (uint n = 0u; n < next_nb; ++n) {
+                const float cn = red[q * 8u + n];
+                device const ushort* src_b = blocks + (ulong(n) * B_tot + g_row) * D;
+                _Pragma("clang loop unroll(full)")
+                for (uint j = 0u; j < 3u; ++j) {
+                    const uint c4 = tid + j * 192u;
+                    if (c4 < D4) mq[j] = fma(float4(cn), dsb_u2_to_f4(dsb_ld_u2(src_b + (c4 << 2u))), mq[j]);
+                }
+            }
             float ssq = 0.0f;
             _Pragma("clang loop unroll(full)")
-            for (uint j = 0u; j < 2u; ++j) {
-                float4 acc = float4(0.0f);
-                for (uint n = 0u; n < next_nb; ++n) acc = fma(float4(coef[n]), dsb_u2_to_f4(blk_u2[n][j]), acc);
-                acc = fma(float4(coef[next_nb]), p_new[j], acc);
-                mq[j] = acc;
-                ssq += dot(acc, acc);
-            }
+            for (uint j = 0u; j < 3u; ++j) ssq += dot(mq[j], mq[j]);
             const float s_sg = simd_sum(ssq);
             if (lane == 0u) part[sg] = s_sg;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             float tot = 0.0f;
             for (uint s = 0u; s < nsg; ++s) tot += part[s];
-            const float inv = precise::rsqrt(tot / float(D) + p.eps);
+            const float4 inv = float4(precise::rsqrt(tot / float(D) + p.eps));
             device const ushort* nw = (q == 0u) ? nw0 : ((q == 1u) ? nw1 : nw2);
             device ushort* ox       = (q == 0u) ? out_xq : ((q == 1u) ? out_xk : out_xv);
             _Pragma("clang loop unroll(full)")
-            for (uint j = 0u; j < 2u; ++j) {
-                const uint v = tid + j * nthr;
-                const uint c = v << 2u;
-                if (v < D4) {
+            for (uint j = 0u; j < 3u; ++j) {
+                const uint c4 = tid + j * 192u;
+                const uint c  = c4 << 2u;
+                if (c4 < D4) {
                     const float4 wv = dsb_u2_to_f4(dsb_ld_u2(nw + c));
                     dsb_st_u2(ox + ulong(g_row) * D + c, dsb_f4_to_u2(mq[j] * inv * wv));
                 }

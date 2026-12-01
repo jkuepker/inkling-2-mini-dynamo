@@ -473,6 +473,7 @@ private:
     MetalPipeline pl_packed_save_rows_;
     MetalPipeline pl_packed_scatter_rows_;
     MetalPipeline pl_packed_fix_mix_route_;
+    MetalPipeline pl_packed_fix_route_nax_topk_;
     MetalPipeline pl_packed_fix_conv_next_mix_;
     MetalPipeline pl_v010_loop_norm_route_bn16_sk_z_;
     MetalPipeline pl_v010_msg_pre_norm_288_;

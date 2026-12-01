@@ -571,6 +571,7 @@ Status InklingGraph::init() {
                 device_.get_pipeline("dsb_packed_save_rows", &pl_packed_save_rows_).ok() &&
                 device_.get_pipeline("dsb_packed_scatter_rows", &pl_packed_scatter_rows_).ok() &&
                 device_.get_pipeline("dsb_packed_fix_mix_route", &pl_packed_fix_mix_route_).ok() &&
+                device_.get_pipeline("dsb_packed_fix_route_nax_topk", &pl_packed_fix_route_nax_topk_).ok() &&
                 device_.get_pipeline("dsb_packed_fix_conv_next_mix", &pl_packed_fix_conv_next_mix_).ok() &&
                 device_.alloc_private(19ULL * d_hidden * sizeof(uint16_t), 128ULL, &packed_dummy_conv_ring_).ok() &&
                 device_.alloc_private(48ULL * d_hidden * sizeof(uint16_t), 128ULL, &packed_saved_partial_).ok() &&
@@ -2807,20 +2808,28 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
                 fbufs[6]  = pk_safe(msg_mlp);
                 fbufs[7]  = scratch_attn_conv_;
                 fbufs[8]  = scratch_mlp_in_;
-                fbufs[9]  = ve.is_looped ? batch_dest_buf_.view() : lw.router_w;
-                fbufs[10] = ve.is_looped ? batch_pair_buf_.view() : lw.router_bias;
-                fbufs[11] = ve.is_looped ? packed_fix_msg_.view() : scratch_expert_ids_;
-                fbufs[12] = ve.is_looped ? batch_dummy_.view()    : scratch_expert_wts_;
+                fbufs[9]  = ve.is_looped ? batch_dest_buf_.view() : batch_dummy_.view();
+                fbufs[10] = ve.is_looped ? batch_pair_buf_.view() : batch_dummy_.view();
+                fbufs[11] = ve.is_looped ? packed_fix_msg_.view() : batch_dummy_.view();
+                fbufs[12] = ve.is_looped ? batch_dummy_.view()    : packed_fix_x0_.view();
                 for (uint32_t b = 0u; b < 16u; ++b) fbufs[13u + b] = rw_bufs[1u + b];
                 stream_.dispatch_threadgroups(pl_packed_fix_mix_route_, fp.M_fix, 1u, 1u,
-                                              288u, 1u, 1u, fbufs, 29u, &fp, sizeof(fp));
+                                              192u, 1u, 1u, fbufs, 29u, &fp, sizeof(fp));
                 stream_.stage_barrier(StageBarrier::DispatchToDispatch);
 
-                // Safe to update real conv rings now (fix_mix_route already read them); runs concurrently with loop fix!
+                // Safe to update real conv rings now (fix_mix_route already read them); runs concurrently with NAX router / loop fix!
                 stream_.dispatch_threadgroups(pl_packed_sconv_ring_write_, kPackedConvRr, num_streams, 1u,
                                               288u, 1u, 1u, rw_bufs, 17u, &rwp, sizeof(rwp));
 
-                if (ve.is_looped) {
+                if (!ve.is_looped) {
+                    const BufferView rtbufs[5] = {
+                        packed_fix_x0_.view(), lw.router_w, lw.router_bias,
+                        scratch_expert_ids_, scratch_expert_wts_,
+                    };
+                    stream_.dispatch_threadgroups(pl_packed_fix_route_nax_topk_,
+                                                  1u, (fp.M_fix + 15u) / 16u, 1u,
+                                                  128u, 1u, 1u, rtbufs, 5u, &fp, sizeof(fp));
+                } else {
                     const BufferView ox1[1] = { packed_fix_x0_.view() };
                     const BufferView nw1[1] = { lw.mlp_norm };
                     encode_packed_fix_loop_and_opt_route(
@@ -2992,7 +3001,7 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
                 fbufs[12] = pk_safe(cm.out_x_v);
                 for (uint32_t b = 0u; b < 16u; ++b) fbufs[13u + b] = rw_bufs[1u + b];
                 stream_.dispatch_threadgroups(pl_packed_fix_conv_next_mix_, fp.M_fix, 1u, 1u,
-                                              288u, 1u, 1u, fbufs, 29u, &fp, sizeof(fp));
+                                              192u, 1u, 1u, fbufs, 29u, &fp, sizeof(fp));
                 stream_.stage_barrier(StageBarrier::DispatchToDispatch);
 
                 stream_.dispatch_threadgroups(pl_packed_sconv_ring_write_, kPackedConvRr, num_streams, 1u,
