@@ -8894,7 +8894,27 @@ inline void mr_wht_g3_batch_nax_body(
                         q_wht3[m] = IS_VQ4_ONLY ? float4(q_wht_tg4[qi][lane])
                                                 : (float4(q_wht_tg4[qi][lane]) + float4(q_wht_tg4[Q_LO_OFF + qi][lane]));
                         rv4_3[m]  = float4(*(threadgroup bfloat4*)(&r_tg[qi][lane_seg * 4u]));
-                        q_bf3[m]  = (has_hot && uses_wht) ? wht128_sg(q_wht3[m], lane) : q_wht3[m];
+                        if constexpr (IS_VQ4_ONLY) {
+                            if (has_hot) {
+                                const uint h = h0 + m;
+                                const float4 qs4 = ld_bf4(q_b + ulong(rr) * (p.H * D) + h * D + d4) *
+                                                   ld_bf4(q_l2_scale + h * D + d4);
+                                const float q_mul = min(precise::divide(p.qk_clip, precise::sqrt(simd_sum(dot(qs4, qs4))) + p.src_eps), 1.0f);
+                                bfloat4 q_fin = bfloat4(qs4 * q_mul);
+                                if (is_full && p.tau_floor > 0u) {
+                                    const float ratio = precise::divide(float(pos_r + 1u), float(p.tau_floor));
+                                    if (ratio > 1.0f) {
+                                        const float tau = 1.0f + p.tau_alpha * precise::log(ratio);
+                                        q_fin = bfloat4(float4(q_fin) * tau);
+                                    }
+                                }
+                                q_bf3[m] = float4(q_fin);
+                            } else {
+                                q_bf3[m] = q_wht3[m];
+                            }
+                        } else {
+                            q_bf3[m]  = (has_hot && uses_wht) ? wht128_sg(q_wht3[m], lane) : q_wht3[m];
+                        }
                     }
                     for (uint bi = lsg; bi < n_blk_tot; bi += grp_sz) {
                         uint rem = bi;
@@ -9035,7 +9055,25 @@ inline void mr_wht_g3_batch_nax_body(
                 const uint rr = qi / G;
                 const float4 q_wht = IS_VQ4_ONLY ? float4(q_wht_tg4[qi][lane])
                                                  : (float4(q_wht_tg4[qi][lane]) + float4(q_wht_tg4[Q_LO_OFF + qi][lane]));
-                const float4 q_bf  = uses_wht ? wht128_sg(q_wht, lane) : q_wht;
+                float4 q_bf;
+                if constexpr (IS_VQ4_ONLY) {
+                    const uint h = h0 + (qi - rr * G);
+                    const uint pos_r = pos0 + rr;
+                    const float4 qs4 = ld_bf4(q_b + ulong(rr) * (p.H * D) + h * D + d4) *
+                                       ld_bf4(q_l2_scale + h * D + d4);
+                    const float q_mul = min(precise::divide(p.qk_clip, precise::sqrt(simd_sum(dot(qs4, qs4))) + p.src_eps), 1.0f);
+                    bfloat4 q_fin = bfloat4(qs4 * q_mul);
+                    if (is_full && p.tau_floor > 0u) {
+                        const float ratio = precise::divide(float(pos_r + 1u), float(p.tau_floor));
+                        if (ratio > 1.0f) {
+                            const float tau = 1.0f + p.tau_alpha * precise::log(ratio);
+                            q_fin = bfloat4(float4(q_fin) * tau);
+                        }
+                    }
+                    q_bf = float4(q_fin);
+                } else {
+                    q_bf = uses_wht ? wht128_sg(q_wht, lane) : q_wht;
+                }
 
                 float part[8];
                 #pragma unroll
@@ -11002,7 +11040,23 @@ inline void mr_whtq4_nax_body(
                     const uint qi = rr * G + m;
                     q_wht3[m] = float4(q_wht_tg4[qi][lane]);
                     rv4_3[m]  = float4(*(threadgroup bfloat4*)(&r_tg[qi][lane_seg * 4u]));
-                    q_bf3[m]  = need_q_bf ? wht128_sg(q_wht3[m], lane) : q_wht3[m];
+                    if (need_q_bf) {
+                        const uint h = h0 + m;
+                        const float4 qs4 = ld_bf4(q_raw + ulong(r_cur) * p.nq_stride + h * D + d4) *
+                                           ld_bf4(q_l2_scale + h * D + d4);
+                        const float q_mul = min(precise::divide(p.qk_clip, precise::sqrt(simd_sum(dot(qs4, qs4))) + p.src_eps), 1.0f);
+                        bfloat4 q_fin = bfloat4(qs4 * q_mul);
+                        if (is_full && p.tau_floor > 0u) {
+                            const float ratio = precise::divide(float(pr + 1u), float(p.tau_floor));
+                            if (ratio > 1.0f) {
+                                const float tau = 1.0f + p.tau_alpha * precise::log(ratio);
+                                q_fin = bfloat4(float4(q_fin) * tau);
+                            }
+                        }
+                        q_bf3[m] = float4(q_fin);
+                    } else {
+                        q_bf3[m] = q_wht3[m];
+                    }
                 }
 
                 float  ms[3]     = {-1e30f, -1e30f, -1e30f};
