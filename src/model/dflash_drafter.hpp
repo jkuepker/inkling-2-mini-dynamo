@@ -310,14 +310,17 @@ private:
     DFlashWeightPrec mlp_prec_     = DFlashWeightPrec::INT8;
     bool             use_embed_norm_ = true;
     uint32_t         max_seqs_     = 16;
-    float            step_tau_     = 0.65f;
-    float            cum_cut_      = 0.32f;
-    float            b4_step_tau_  = 0.45f;
-    float            b4_cum_cut_   = 0.35f;
-    uint32_t         min_draft_k_  = 1u;
+    float            step_tau_      = 0.65f;
+    float            cum_cut_       = 0.32f;
+    float            b4_step_tau_   = 0.50f; // v0.8.0 cross-validated winner for B=2..4 (F_{s-1}-measurable)
+    float            b4_cum_cut_    = 0.35f;
+    float            b16_step_tau_  = 0.50f; // v0.8.0 cross-validated winner for B=5..16 (F_{s-1}-measurable)
+    float            b16_cum_cut_   = 0.35f;
+    uint32_t         min_draft_k_   = 1u;
+    bool             batch_policy_legacy_ = false;
     bool             min_k_env_set_ = false;
-    bool             tau_env_set_  = false;
-    bool             cut_env_set_  = false;
+    bool             tau_env_set_   = false;
+    bool             cut_env_set_   = false;
 
     // Weights
     MetalBuffer fc_w_;            // [H, 4*H] INT8 or BF16
@@ -429,8 +432,22 @@ private:
     MetalPipeline pl_top16_fused_remap_;
     MetalPipeline pl_concat_fc_int8_;
     MetalPipeline pl_ingest_kv_all5_nvfp4_;
+    MetalPipeline pl_build_ln1_kp0_int8_h16_;
+    MetalPipeline pl_ln_kp_int8_direct16_half_;
+    MetalPipeline pl_lin_nvfp4_h16_;
+    MetalPipeline pl_lin_nvfp4_h64_;
+    MetalPipeline pl_attn_single_nax_q16_v2_half_;
+    MetalPipeline pl_attn_fused_nax_q16_v2_half_;
+    MetalPipeline pl_swiglu_nvfp4_h16_;
+    MetalPipeline pl_swiglu_nvfp4_h64_;
+    MetalPipeline pl_pcn_ss_nvfp4_h16_;
+    MetalPipeline pl_pcn_ss_nvfp4_h64_bn16_;
+    MetalPipeline pl_rmsnorm_to_half_;
+    MetalPipeline pl_ingest_kv_proj_nvfp4_all5_h16_;
+    MetalPipeline pl_top16_remap_cand_fused_;
     bool          has_attn_q16_v2_    = false;
     bool          has_nvfp4_msplit64_ = false;
+    bool          has_v080_fp16_body_ = false;
     MetalPipeline pl_attn_comb_batch_;
     MetalPipeline pl_quant_fp8_int4_g64_;
     MetalPipeline pl_quant_fp8_int4_g128_h_;
