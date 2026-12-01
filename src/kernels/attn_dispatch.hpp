@@ -286,6 +286,10 @@ public:
     // Exposes pre-allocated dummy/scratch views for testing and diagnostics.
     BufferView dummy_view() const noexcept { return dummy_buf_.view(); }
 
+    // v0.6.0 optimization toggle (default true; allows exact within-process paired ABBA tests vs v0.5.0).
+    void set_v060_opt_enabled(bool en) noexcept { v060_opt_ = en; }
+    bool v060_opt_enabled() const noexcept { return v060_opt_; }
+
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
         return v.valid() ? v : dummy_buf_.view();
@@ -349,6 +353,17 @@ private:
                                const QuantWeightView* down, const QuantWeightView* gain,
                                const QuantWeightView* forget, const BufferView* norm_w, const BufferView* out_x,
                                bool pair_already_built = false, const BufferView& pre_pair_buf = BufferView{});
+    void encode_loop_blend_nax_direct(MetalCommandStream& s, uint64_t& off, uint32_t S, uint32_t Sd, uint32_t T,
+                                      const BufferView& dest_f32, const BufferView& msgs, const BufferView& wd_buf,
+                                      const QuantWeightView* down, const QuantWeightView* gain,
+                                      const QuantWeightView* forget, const BufferView* norm_w,
+                                      const BufferView* out_x,
+                                      bool route_after = false,
+                                      const attn_abi::RouterNormParams* rp_rt_base = nullptr,
+                                      const BufferView& router_w = BufferView{},
+                                      const BufferView& router_bias = BufferView{},
+                                      const BufferView& out_ids = BufferView{},
+                                      const BufferView& out_wts = BufferView{});
     void encode_route_par(MetalCommandStream& s, uint32_t slot, const attn_abi::RouterNormParams& rp, uint32_t rows,
                           const BufferView& mlp_in, const BufferView& router_w, const BufferView& router_bias,
                           const BufferView& ids, const BufferView& wts, const BufferView& union_table,
@@ -361,11 +376,13 @@ private:
     MetalPipeline pso_sconv_static_;
     MetalPipeline pso_sconv_dyn_;
     MetalPipeline pso_sconv_ring_write_;
+    MetalPipeline pso_sconv_ring_write_vec_;
 
     // attnres_blend.metal
     MetalPipeline pso_attnres_mix_;
     MetalPipeline pso_visit_prep_norm_;
     MetalPipeline pso_loop_msg_pre_;
+    MetalPipeline pso_loop_msg_pre_vec_;
     MetalPipeline pso_loop_blend_pair_;
     MetalPipeline pso_loop_blend_down_;
     MetalPipeline pso_loop_blend_gate_norm_;
@@ -374,13 +391,20 @@ private:
     MetalPipeline pso_loop_prep_down_fused_;
     MetalPipeline pso_loop_prep_all_m1_;
     MetalPipeline pso_loop_attnres_pair_;
+    MetalPipeline pso_loop_attnres_pair_vec_;
     MetalPipeline pso_loop_down_par_;
     MetalPipeline pso_loop_gf_par_;
+    MetalPipeline pso_loop_gf_par_l2_;
+    MetalPipeline pso_loop_norm_from_y_ss_;
     MetalPipeline pso_loop_down_nax_;
     MetalPipeline pso_loop_down_nax_bm16_;
+    MetalPipeline pso_loop_down_nax_direct_;
+    MetalPipeline pso_loop_down_nax_direct_bm16_;
     MetalPipeline pso_loop_gf_y_nax_;
     MetalPipeline pso_loop_gf_y_nax_bm16_;
+    MetalPipeline pso_loop_gf_y_nax_v3_;
     MetalPipeline pso_loop_norm_y_;
+    MetalPipeline pso_loop_norm_y_vec_;
     MetalPipeline pso_visit_prep_inproj_fused_;
     MetalPipeline pso_visit_prep_inproj_split_fused_;
     MetalPipeline pso_visit_inproj_m1_[4];
@@ -400,6 +424,7 @@ private:
     MetalPipeline pso_in_proj_split_nax_half_;
     MetalPipeline pso_in_proj_split_nax_half_bm16_;
     MetalPipeline pso_conv_next_mix_fused_;
+    MetalPipeline pso_conv_next_mix_vec_;
 
     // router_norm.metal
     MetalPipeline pso_wo_postnorm_route_fused_;
@@ -425,11 +450,13 @@ private:
     MetalPipeline pso_wo_nax_half_bm64_;
     MetalPipeline pso_wo_nax_half_bm16_;
     MetalPipeline pso_mix_route_part_;
+    MetalPipeline pso_mix_route_part_vec_;
     MetalPipeline pso_route_f32_;
     MetalPipeline pso_route_union_from_ids_;
     MetalPipeline pso_route_nax_logits_;
     MetalPipeline pso_route_nax_logits_bm16_;
     MetalPipeline pso_route_topk_from_logits_;
+    MetalPipeline pso_route_nax_topk_fused_;
     MetalPipeline pso_route_par_;
 
     // attn_decode.metal
@@ -468,14 +495,21 @@ private:
 
     // attn_prefill_nax.metal
     MetalPipeline pso_prefill_prologue_;
+    MetalPipeline pso_prefill_prologue_v2_;
     MetalPipeline pso_prefill_kv_stage_;
     MetalPipeline pso_prefill_kv_write_;
     MetalPipeline pso_prefill_nax_s6_;
     MetalPipeline pso_prefill_nax_s12_;
+    MetalPipeline pso_prefill_nax_s6_direct_;
+    MetalPipeline pso_prefill_nax_s12_direct_;
     MetalPipeline pso_prefill_splitk_comb_;
     MetalPipeline pso_prefill_int8_prep_k_;
     MetalPipeline pso_prefill_int8_prep_q_;
     MetalPipeline pso_prefill_int8_nax_;
+    MetalPipeline pso_prefill_int8_nax_direct_;
+    MetalPipeline pso_prefill_int8_nax_s6_direct_;
+
+    bool v060_opt_ = true;
 };
 
 } // namespace dynamo

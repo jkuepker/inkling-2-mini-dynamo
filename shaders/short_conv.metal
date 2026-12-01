@@ -210,3 +210,18 @@ kernel void ink_sconv_ring_write(device const ushort* x    [[buffer(0)]],
     const uint row = (p.pos0 + t) % p.Rr;
     ring[ulong(row) * p.C + c] = x[ulong(t) * p.C + c];
 }
+
+// Vectorized 64-bit (`uint2` = 4 BF16) deferred ring write for prefill (`C % 4 == 0`).
+kernel void ink_sconv_ring_write_vec(device const ushort* x    [[buffer(0)]],
+                                     device ushort*       ring [[buffer(1)]],
+                                     constant sc_util::ShortConvParams& p [[buffer(2)]],
+                                     uint gid [[thread_position_in_grid]]) {
+    const uint t_start = (p.T > p.Rr) ? (p.T - p.Rr) : 0u;
+    const uint nrows = p.T - t_start;
+    const uint c4_tot = p.C >> 2u;
+    if (gid >= nrows * c4_tot) return;
+    const uint t = t_start + gid / c4_tot;
+    const uint c4 = gid % c4_tot;
+    const uint row = (p.pos0 + t) % p.Rr;
+    ((device uint2*)(ring + ulong(row) * p.C))[c4] = ((device const uint2*)(x + ulong(t) * p.C))[c4];
+}
