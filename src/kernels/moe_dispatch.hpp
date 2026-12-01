@@ -133,11 +133,36 @@ public:
         M64Fast = 2,
     };
     enum class Exl3BatchMode : int {
+        Auto      = 0,
+        Legacy    = 1,
+        UnionOpt  = 2, // 8-SG + opt w2 + had128_vec + w4 split (0-bit-diff R=2..64!)
+        M64fHybR4 = 3, // BM=64, NSG=8, BK=32, REG_CUT=4 (0x1B60 half2 FMA — v0.8.0 winner!)
+        M64fPure  = 4, // BM=64, NSG=8, BK=32, REG_CUT=0 (pure DB NAX!)
+    };
+    enum class Fp8DenseMode : int {
         Auto       = 0,
-        Legacy     = 1,
-        UnionOpt   = 2, // 8-SG + opt w2 + had128_vec + w4 split (0-bit-diff R=2..64!)
-        M64fHybR4  = 3, // BM=64, NSG=8, BK=32, REG_CUT=4 (0x1B60 half2 FMA — Goldmine 1 winner!)
-        M64fPure   = 4, // BM=64, NSG=8, BK=32, REG_CUT=0 (pure DB NAX!)
+        Legacy     = 1, // v0.8.0 schedule
+        Half16x32  = 2, // v0.9.0: zero-padded static-slice half x fp8_e4m3 (BM=16, BN=32, 2 SG)
+        Half64x32  = 3, // v0.9.0: zero-padded static-slice half x fp8_e4m3 (BM=64, BN=32, 4 SG)
+        Half64x64  = 4, // v0.9.0: zero-padded static-slice half x fp8_e4m3 (BM=64, BN=64, 4 SG + swz)
+        Half128x64 = 5, // v0.9.0: zero-padded static-slice half x fp8_e4m3 (BM=128, BN=64, 8 SG + swz)
+    };
+    enum class P12DenseMode : int {
+        Auto        = 0,
+        Legacy      = 1, // v0.8.0 schedule
+        M16         = 2, // v0.9.0: coalesced 8-lane/row + monotonic escape BM=16 BN=32 P12 NAX
+        M32v2       = 3, // v0.9.0: coalesced 8-lane/row + monotonic escape BM=32 BN=32 P12 NAX
+        DqBf64x64   = 4, // v0.9.0: lossless P12->BF16 dequant + zero-TG 64x64 BF16 NAX
+        DqBf128x64  = 5, // v0.9.0: lossless P12->BF16 dequant + zero-TG 128x64 BF16 NAX
+        DqBf64x128  = 6, // v0.9.0: lossless P12->BF16 dequant + zero-TG 64x128 BF16 NAX
+        DqBf128x128 = 7, // v0.9.0: lossless P12->BF16 dequant + zero-TG 128x128 BF16 NAX
+    };
+    enum class MxBatchMode : int {
+        Auto       = 0,
+        Legacy     = 1, // v0.8.0 schedule (Union32/64 <=52, NaxM32 53..64)
+        HybR4      = 2, // v0.9.0: single-dispatch BM=64 MXFP8 Hyb (Q-spec FP32 reg-GEMV RC=4 + HW FP8 NAX!)
+        UnionOpt   = 3, // v0.9.0: 0-bit-diff 4 KiB hoisted-unpack + 1-step-prefetch Union/Union32 (R=2..32!)
+        UnionOptW4 = 4, // v0.9.0: UnionOpt + w4 union split on R=2..32 (0-bit-diff!)
     };
     enum class NvF16BatchMode : int {
         Auto       = 0,
@@ -145,7 +170,8 @@ public:
         LegacyM16  = 2,
         LegacyM32  = 3,
         LegacyM64H = 4,
-        M64R4v2    = 5, // BM=64, BN=64, 4 SG, lean exact-FP32 lg8/lg4 REG_CUT=4 + vec stores (Goldmine 2 winner!)
+        M64R4v2    = 5, // v0.8.0: BM=64, BN=64, 4 SG, lean exact-FP32 lg8/lg4 REG_CUT=4 + vec stores
+        M64R6v3    = 6, // v0.9.0: single-dispatch exact-FP32 LUT reg-GEMV (RC=6) + LUT-decode BK=64 NAX!
     };
     enum class R1MoeMode : int {
         Auto     = 0,
@@ -162,6 +188,9 @@ public:
     void set_r8_moe_mode(R8MoeMode mode) { r8_moe_mode_ = mode; }
     void set_exl3_prefill_mode(Exl3PrefillMode mode) { exl3_prefill_mode_ = mode; }
     void set_exl3_batch_mode(Exl3BatchMode mode) { exl3_batch_mode_ = mode; }
+    void set_fp8_dense_mode(Fp8DenseMode mode) { fp8_dense_mode_ = mode; }
+    void set_p12_dense_mode(P12DenseMode mode) { p12_dense_mode_ = mode; }
+    void set_mx_batch_mode(MxBatchMode mode) { mx_batch_mode_ = mode; }
     void set_nv_f16_batch_mode(NvF16BatchMode mode) { nv_f16_batch_mode_ = mode; }
     void set_r1_moe_mode(R1MoeMode mode) { r1_moe_mode_ = mode; }
     void set_allow_dense_half_fp8(bool allow) { allow_dense_half_fp8_ = allow; }
@@ -225,6 +254,8 @@ private:
     MetalPipeline p_mx_w2_union_;
     MetalPipeline p_mx_w13_union32_r4_, p_mx_w13_union32_r8_;
     MetalPipeline p_mx_w2_union32_r4_,  p_mx_w2_union32_r8_;
+    MetalPipeline p_mx_w13_union_opt_r4_,   p_mx_w2_union_opt_r4_;
+    MetalPipeline p_mx_w13_union32_opt_r4_, p_mx_w2_union32_opt_r4_;
     MetalPipeline p_mx_w13_union64_r4_, p_mx_w13_union64_r8_;
     MetalPipeline p_mx_w2_union64_r4_,  p_mx_w2_union64_r8_;
     MetalPipeline p_mx_w2_tail_mr_;
@@ -265,7 +296,7 @@ private:
     MetalPipeline p_exl3_nax_dn_k2_m64fhr4_, p_exl3_nax_dn_k3_m64fhr4_;
 
     // Dense GEMV pipelines (`dense_proj.metal`)
-    MetalPipeline p_dense_apply_gate_exact_;
+    MetalPipeline p_dense_apply_gate_exact_, p_dense_apply_gate_exact_2d_;
     MetalPipeline p_dense_bf16_bf16_m1_, p_dense_bf16_bf16_m4_, p_dense_bf16_bf16_m8_;
     MetalPipeline p_dense_bf16_f32_m1_,  p_dense_bf16_f32_m4_,  p_dense_bf16_f32_m8_;
     MetalPipeline p_dense_p12_bf16_m1_,  p_dense_p12_bf16_m4_,  p_dense_p12_bf16_m8_;
@@ -299,40 +330,44 @@ private:
     MetalPipeline p_nax_p12_bf16_,       p_nax_p12_f32_;
     MetalPipeline p_nax_fp8_bf16_,       p_nax_fp8_f32_;
     MetalPipeline p_nax_nvfp4_bf16_,     p_nax_nvfp4_f32_;
-    MetalPipeline p_nax_nvfp4_bf16_m16_, p_nax_fp8_bf16_m16_;
-    MetalPipeline p_nax_nvfp4_bf16_m32_, p_nax_fp8_bf16_m32_, p_nax_p12_bf16_m32_;
-    MetalPipeline p_nax_nvfp4_f32_m32_,  p_nax_fp8_f32_m32_,  p_nax_p12_f32_m32_;
+    MetalPipeline p_nax_nvfp4_bf16_m16_, p_nax_fp8_bf16_m16_, p_nax_p12_bf16_m16_;
+    MetalPipeline p_nax_nvfp4_bf16_m32_, p_nax_fp8_bf16_m32_, p_nax_p12_bf16_m32_, p_nax_p12_bf16_m32_v2_;
+    MetalPipeline p_nax_nvfp4_f32_m32_,  p_nax_fp8_f32_m32_,  p_nax_p12_f32_m32_,  p_nax_p12_f32_m32_v2_;
     MetalPipeline p_nax_inproj_uni_bf16_, p_nax_inproj_uni_bf16_32_;
-    MetalPipeline p_nax_inproj_uni_p12_,  p_nax_inproj_uni_p12_m32_;
+    MetalPipeline p_nax_inproj_uni_p12_,  p_nax_inproj_uni_p12_m16_, p_nax_inproj_uni_p12_m32_, p_nax_inproj_uni_p12_m32_v2_;
     MetalPipeline p_nax_inproj_uni_fp8_,  p_nax_inproj_uni_fp8_m32_;
     MetalPipeline p_nax_inproj_main_fp8_;
     MetalPipeline p_nax_inproj_main_nv_;
     MetalPipeline p_nax_inproj_main_nv_m16_, p_nax_inproj_main_fp8_m16_;
     MetalPipeline p_nax_inproj_main_nv_m32_, p_nax_inproj_main_fp8_m32_;
     MetalPipeline p_nax_cast_bf16_half_;
-    MetalPipeline p_nax_apply_gate_bf16_;
-    MetalPipeline p_nax_cast_half_rowscale_;
+    MetalPipeline p_nax_apply_gate_bf16_, p_nax_apply_gate_bf16_2d_;
+    MetalPipeline p_nax_cast_half_rowscale_, p_nax_cast_half_rowscale_1sg_;
     MetalPipeline p_nax_half_fp8_bf16_,  p_nax_half_fp8_f32_;
     MetalPipeline p_nax_half_fp8_sc_bf16_64_, p_nax_half_fp8_sc_bf16_32_;
     MetalPipeline p_nax_half_fp8_sc_f32_64_,  p_nax_half_fp8_sc_f32_32_;
+    MetalPipeline p_nax_half_fp8_sc_bf16_16x32_, p_nax_half_fp8_sc_bf16_64x32_;
     MetalPipeline p_nax_inproj_uni_half_fp8_;
     MetalPipeline p_nax_inproj_main_half_fp8_;
+    MetalPipeline p_nax_inproj_main_half_fp8_64x32_, p_nax_inproj_main_half_fp8_128x64_;
+    MetalPipeline p_nax_kv_taps_half_fp8_64_;
     // v0.7.0 High-throughput NVFP4_G16 dense NAX pipelines (`shaders/nax_gemm.metal` §9)
     MetalPipeline p_nax_nv_pipe_bf_64x64k32_, p_nax_nv_pipe_f32_64x64k32_;
     MetalPipeline p_nax_inproj_main_nv_pipe_bf_64x64k32_, p_nax_inproj_uni_nv_pipe_bf_64x64k32_;
-    MetalPipeline p_nax_dequant_nv_bf16_;
+    MetalPipeline p_nax_dequant_nv_bf16_, p_nax_dequant_p12_bf16_;
     MetalPipeline p_nax_dq_bf_64x64_, p_nax_dq_f32_64x64_, p_nax_dq_bf_128x64_, p_nax_dq_f32_128x64_;
     MetalPipeline p_nax_dq_bf_64x128_, p_nax_dq_f32_64x128_, p_nax_dq_bf_128x128_, p_nax_dq_f32_128x128_;
     MetalPipeline p_nax_inproj_main_dq_bf_64x64_, p_nax_inproj_main_dq_bf_128x64_, p_nax_inproj_main_dq_bf_64x128_, p_nax_inproj_main_dq_bf_128x128_;
     MetalPipeline p_nax_inproj_uni_dq_bf_64x64_, p_nax_inproj_uni_dq_bf_128x64_, p_nax_inproj_uni_dq_bf_64x128_, p_nax_inproj_uni_dq_bf_128x128_;
     MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_fast32_, p_nax_nv_moe_gu_64_, p_nax_nv_moe_gu_dg64_, p_nax_nv_moe_gu_96_, p_nax_nv_moe_gu_128_;
     MetalPipeline p_nax_nv_moe_gu_f16_16_, p_nax_nv_moe_gu_f16_32_, p_nax_nv_moe_gu_f16_64_, p_nax_nv_moe_gu_f16_64h_, p_nax_nv_moe_gu_f16_96_, p_nax_nv_moe_gu_f16_128_;
-    MetalPipeline p_nax_nv_moe_gu_f16_64r4v2_;
+    MetalPipeline p_nax_nv_moe_gu_f16_64r4v2_, p_nax_nv_moe_gu_f16_64r6v3_;
     MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_fast32_, p_nax_nv_moe_dn_64_, p_nax_nv_moe_dn_dg64_, p_nax_nv_moe_dn_96_, p_nax_nv_moe_dn_128_;
     MetalPipeline p_nax_nv_moe_dn_f16_16_, p_nax_nv_moe_dn_f16_32_, p_nax_nv_moe_dn_f16_64_, p_nax_nv_moe_dn_f16_64h_, p_nax_nv_moe_dn_f16_96_, p_nax_nv_moe_dn_f16_128_;
-    MetalPipeline p_nax_nv_moe_dn_f16_64r4v2_;
+    MetalPipeline p_nax_nv_moe_dn_f16_64r4v2_, p_nax_nv_moe_dn_f16_64r6v3_;
     MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_, p_nax_mx_moe_gu_f16_96_, p_nax_mx_moe_gu_f16_128_;
     MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_, p_nax_mx_moe_dn_f16_96_, p_nax_mx_moe_dn_f16_128_;
+    MetalPipeline p_nax_mx_moe_gu_f16_64hr4_, p_nax_mx_moe_dn_f16_64hr4_;
 
     // Exact FP8 HeadScreen pipelines (`lm_head_screen.metal` & `dense_proj.metal`)
     MetalPipeline p_screen_fp8_gemv_;
@@ -375,6 +410,9 @@ private:
     R8MoeMode       r8_moe_mode_       = R8MoeMode::Auto;
     Exl3PrefillMode exl3_prefill_mode_ = Exl3PrefillMode::Auto;
     Exl3BatchMode   exl3_batch_mode_   = Exl3BatchMode::Auto;
+    Fp8DenseMode    fp8_dense_mode_    = Fp8DenseMode::Auto;
+    P12DenseMode    p12_dense_mode_    = P12DenseMode::Auto;
+    MxBatchMode     mx_batch_mode_     = MxBatchMode::Auto;
     NvF16BatchMode  nv_f16_batch_mode_ = NvF16BatchMode::Auto;
     R1MoeMode       r1_moe_mode_       = R1MoeMode::Auto;
 };

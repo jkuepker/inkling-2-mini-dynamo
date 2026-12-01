@@ -77,6 +77,57 @@ kernel void ink_dense_apply_gate_bf16_exact(device const ushort* X    [[buffer(0
     }
 }
 
+// 2D-parallelized IEEE-exact (`-fno-fast-math`, 0-bit-diff vs `load_x_gated8`!) pre-pass (`grid_x=ceil_div(k8,32), grid_y=M, tg_x=32`):
+kernel void ink_dense_apply_gate_bf16_exact_2d(device const ushort* X [[buffer(0)]],
+                                               device const ushort* G [[buffer(1)]],
+                                               device ushort*       Y [[buffer(2)]],
+                                               constant uint4&      p [[buffer(3)]], // .x=M, .y=K, .z=flags(bit1:x_a16, bit3:g_a16)
+                                               uint2 tg   [[threadgroup_position_in_grid]],
+                                               uint  lane [[thread_index_in_simdgroup]]) {
+    const uint m  = tg.y;
+    const uint K  = p.y;
+    const uint k8 = K >> 3;
+    const uint c  = tg.x * 32u + lane;
+    if (m >= p.x || c >= k8) return;
+    const bool x_a16 = (p.z & 2u) != 0u;
+    const bool g_a16 = (p.z & 8u) != 0u;
+    device const ushort* xr = X + ulong(m) * K;
+    device const ushort* gr = G + ulong(m) * K;
+    ((device uint4*)(Y + ulong(m) * K))[c] = load_x_gated8(xr, gr, c, x_a16, g_a16, true);
+}
+
+inline uint4 p12_load_chunk_mono(thread const P12Row& w, uint c, thread uint& esc_pos) {
+    uint4 v = p12_chunk(w, c);
+    if (__builtin_expect(esc_pos < w.ns, 0)) {
+        uint ep = esc_pos;
+        while (ep < w.ns) {
+            const uint ent = w.side[ep];
+            const uint col = ent >> 16;
+            const uint ch  = col >> 3;
+            if (ch < c) { ++ep; continue; }
+            if (ch > c) break;
+            const uint j  = (col >> 1) & 3u;
+            const uint sh = (col & 1u) * 16u;
+            v[j] = (v[j] & ~(0xFFFFu << sh)) | ((ent & 0xFFFFu) << sh);
+            ++ep;
+        }
+        esc_pos = ep;
+    }
+    return v;
+}
+
+inline float bf_dot8_f4(float4 w0, float4 w1, float4 x0, float4 x1) {
+    float a = w0.x * x0.x;
+    a = fma(w0.y, x0.y, a);
+    a = fma(w0.z, x0.z, a);
+    a = fma(w0.w, x0.w, a);
+    a = fma(w1.x, x1.x, a);
+    a = fma(w1.y, x1.y, a);
+    a = fma(w1.z, x1.z, a);
+    a = fma(w1.w, x1.w, a);
+    return a;
+}
+
 inline float bf_dot8_decoded(float4 w0, float4 w1, uint4 x) {
     float a = w0.x * bf_lo(x.x);
     a = fma(w0.y, bf_hi(x.x), a);
@@ -127,8 +178,10 @@ inline void dense_rows32_bf16_p12(device const uchar* w_bytes,
     }
 
     float acc[P][MB];
+    uint  esc_pos[P];
     _Pragma("clang loop unroll(full)")
     for (int q = 0; q < P; ++q) {
+        esc_pos[q] = 0u;
         _Pragma("clang loop unroll(full)")
         for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
     }
@@ -148,7 +201,7 @@ inline void dense_rows32_bf16_p12(device const uchar* w_bytes,
             for (int q = 0; q < P; ++q) {
                 _Pragma("clang loop unroll(full)")
                 for (uint u = 0u; u < U; ++u) {
-                    const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], c + 32u * u)
+                    const uint4 wv = IS_P12 ? p12_load_chunk_mono(pr[q], c + 32u * u, esc_pos[q])
                                             : bf_load8(wr_bf16[q] + (c + 32u * u) * 8u, w_a16);
                     acc[q][0] += bf_dot8(wv, xv[u]);
                 }
@@ -158,7 +211,7 @@ inline void dense_rows32_bf16_p12(device const uchar* w_bytes,
             const uint4 xv = load_x_gated8(X, G, c, x_a16, g_a16, fuse_gate);
             _Pragma("clang loop unroll(full)")
             for (int q = 0; q < P; ++q) {
-                const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], c)
+                const uint4 wv = IS_P12 ? p12_load_chunk_mono(pr[q], c, esc_pos[q])
                                         : bf_load8(wr_bf16[q] + c * 8u, w_a16);
                 acc[q][0] += bf_dot8(wv, xv);
             }
@@ -168,7 +221,7 @@ inline void dense_rows32_bf16_p12(device const uchar* w_bytes,
             float4 w0[P], w1[P];
             _Pragma("clang loop unroll(full)")
             for (int q = 0; q < P; ++q) {
-                const uint4 wv = IS_P12 ? p12_load_chunk(pr[q], c)
+                const uint4 wv = IS_P12 ? p12_load_chunk_mono(pr[q], c, esc_pos[q])
                                         : bf_load8(wr_bf16[q] + c * 8u, w_a16);
                 w0[q] = float4(bf_lo(wv.x), bf_hi(wv.x), bf_lo(wv.y), bf_hi(wv.y));
                 w1[q] = float4(bf_lo(wv.z), bf_hi(wv.z), bf_lo(wv.w), bf_hi(wv.w));
@@ -178,9 +231,11 @@ inline void dense_rows32_bf16_p12(device const uchar* w_bytes,
                 if (uint(m) < m_valid) {
                     const uint4 xv = load_x_gated8(X + ulong(m) * K, G ? (G + ulong(m) * K) : nullptr,
                                                    c, x_a16, g_a16, fuse_gate);
+                    const float4 x0 = float4(bf_lo(xv.x), bf_hi(xv.x), bf_lo(xv.y), bf_hi(xv.y));
+                    const float4 x1 = float4(bf_lo(xv.z), bf_hi(xv.z), bf_lo(xv.w), bf_hi(xv.w));
                     _Pragma("clang loop unroll(full)")
                     for (int q = 0; q < P; ++q) {
-                        acc[q][m] += bf_dot8_decoded(w0[q], w1[q], xv);
+                        acc[q][m] += bf_dot8_f4(w0[q], w1[q], x0, x1);
                     }
                 }
             }
@@ -226,6 +281,18 @@ inline float fp8_dot8_decoded(float2 a0, float2 b0, float2 a1, float2 b1, uint4 
     a = fma(b1.x, bf_hi(x.z), a);
     a = fma(a1.y, bf_lo(x.w), a);
     a = fma(b1.y, bf_hi(x.w), a);
+    return a;
+}
+
+inline float fp8_dot8_f4(float2 a0, float2 b0, float2 a1, float2 b1, float4 x0, float4 x1) {
+    float a = a0.x * x0.x;
+    a = fma(b0.x, x0.y, a);
+    a = fma(a0.y, x0.z, a);
+    a = fma(b0.y, x0.w, a);
+    a = fma(a1.x, x1.x, a);
+    a = fma(b1.x, x1.y, a);
+    a = fma(a1.y, x1.z, a);
+    a = fma(b1.y, x1.w, a);
     return a;
 }
 
@@ -309,9 +376,11 @@ inline void dense_rows32_fp8(device const uchar* w_fp8,
                 if (uint(m) < m_valid) {
                     const uint4 xv = load_x_gated8(X + ulong(m) * K, G ? (G + ulong(m) * K) : nullptr,
                                                    c, x_a16, g_a16, fuse_gate);
+                    const float4 x0 = float4(bf_lo(xv.x), bf_hi(xv.x), bf_lo(xv.y), bf_hi(xv.y));
+                    const float4 x1 = float4(bf_lo(xv.z), bf_hi(xv.z), bf_lo(xv.w), bf_hi(xv.w));
                     _Pragma("clang loop unroll(full)")
                     for (int q = 0; q < P; ++q) {
-                        acc[q][m] += fp8_dot8_decoded(a0[q], b0[q], a1[q], b1[q], xv);
+                        acc[q][m] += fp8_dot8_f4(a0[q], b0[q], a1[q], b1[q], x0, x1);
                     }
                 }
             }
