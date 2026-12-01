@@ -63,6 +63,10 @@ public:
         NaxM32     = 5,
         NaxFastM32 = 6,
         MxF16M32   = 7,
+        NaxF16M16  = 8,
+        NaxF16M32  = 9,
+        NaxF16M64  = 10,
+        NaxF16M64H = 11,
     };
     enum class R32DenseMode : int {
         Auto    = 0,
@@ -82,6 +86,9 @@ public:
         MxF16M32   = 9,
         MxF16M64   = 10,
         NaxDgM64   = 11,
+        NaxF16M16  = 12,
+        NaxF16M32  = 13,
+        NaxF16M64H = 14,
     };
     enum class R64DenseMode : int {
         Auto    = 0,
@@ -99,11 +106,41 @@ public:
         MxF16M96  = 6,
         MxF16M128 = 7,
     };
+    enum class Nvfp4DenseMode : int {
+        Auto         = 0,
+        Legacy64     = 1,
+        Pipe64x64K32 = 2,
+        DqBf64x64    = 3,
+        DqBf128x64   = 4,
+        DqBf64x128   = 5,
+        DqBf128x128  = 6,
+    };
+    enum class ExactDenseMode : int {
+        Auto   = 0,
+        Legacy = 1,
+        Fast   = 2,
+    };
+    enum class R8MoeMode : int {
+        Auto         = 0,
+        Legacy       = 1,
+        ZtgAutoSplit = 2,
+        ZtgNoSplit   = 3,
+        ZtgForceW4   = 4,
+    };
+    enum class Exl3PrefillMode : int {
+        Auto    = 0,
+        M64     = 1,
+        M64Fast = 2,
+    };
     void set_r32_moe_mode(R32MoeMode mode) { r32_moe_mode_ = mode; }
     void set_r32_dense_mode(R32DenseMode mode) { r32_dense_mode_ = mode; }
     void set_r64_moe_mode(R64MoeMode mode) { r64_moe_mode_ = mode; }
     void set_r64_dense_mode(R64DenseMode mode) { r64_dense_mode_ = mode; }
     void set_prefill_moe_mode(PrefillMoeMode mode) { prefill_moe_mode_ = mode; }
+    void set_nvfp4_dense_mode(Nvfp4DenseMode mode) { nvfp4_dense_mode_ = mode; }
+    void set_exact_dense_mode(ExactDenseMode mode) { exact_dense_mode_ = mode; }
+    void set_r8_moe_mode(R8MoeMode mode) { r8_moe_mode_ = mode; }
+    void set_exl3_prefill_mode(Exl3PrefillMode mode) { exl3_prefill_mode_ = mode; }
     void set_allow_dense_half_fp8(bool allow) { allow_dense_half_fp8_ = allow; }
     bool allow_dense_half_fp8() const { return allow_dense_half_fp8_; }
 
@@ -145,6 +182,8 @@ private:
     MetalPipeline p_nv_w2_union_r4_;
     MetalPipeline p_nv_w2_union_r8_;
     MetalPipeline p_nv_w2_union_;
+    MetalPipeline p_nv_w13_union_ztg_r4_, p_nv_w13_union_ztg_r8_;
+    MetalPipeline p_nv_w2_union_ztg_r4_,  p_nv_w2_union_ztg_r8_;
     MetalPipeline p_nv_w13_union32_r4_, p_nv_w13_union32_r8_;
     MetalPipeline p_nv_w2_union32_r4_,  p_nv_w2_union32_r8_;
     MetalPipeline p_nv_w13_union64_r4_, p_nv_w13_union64_r8_;
@@ -171,8 +210,8 @@ private:
     MetalPipeline p_mx_nax_gu_f16_32_, p_mx_nax_gu_f16_64_;
     MetalPipeline p_mx_nax_dn_f16_32_, p_mx_nax_dn_f16_64_;
 
-    // EXL3 2.5 bpw single-codebook `mcg` MoE pipelines (`exl3_moe.metal`)
-    MetalPipeline p_exl3_had128_in_dual_;
+    // EXL3 2.5 bpw single-codebook `mcg` MoE pipelines (`exl3_moe.metal` + fast prefill in `nax_gemm.metal`)
+    MetalPipeline p_exl3_had128_in_dual_, p_exl3_had128_in_dual_fast_;
     MetalPipeline p_exl3_w13_r1_k2_,         p_exl3_w13_r1_k3_;
     MetalPipeline p_exl3_w2_r1_k2_,          p_exl3_w2_r1_k3_;
     MetalPipeline p_exl3_w13_union_k2_r4_,   p_exl3_w13_union_k2_r8_;
@@ -191,22 +230,25 @@ private:
     MetalPipeline p_exl3_nax_dn_k2_,       p_exl3_nax_dn_k3_;
     MetalPipeline p_exl3_nax_gu_k2_m64_,   p_exl3_nax_gu_k3_m64_;
     MetalPipeline p_exl3_nax_dn_k2_m64_,   p_exl3_nax_dn_k3_m64_;
+    MetalPipeline p_exl3_nax_gu_k2_m64f_,  p_exl3_nax_gu_k3_m64f_;
+    MetalPipeline p_exl3_nax_dn_k2_m64f_,  p_exl3_nax_dn_k3_m64f_;
 
     // Dense GEMV pipelines (`dense_proj.metal`)
-    MetalPipeline p_dense_bf16_bf16_m1_, p_dense_bf16_bf16_m8_;
-    MetalPipeline p_dense_bf16_f32_m1_,  p_dense_bf16_f32_m8_;
-    MetalPipeline p_dense_p12_bf16_m1_,  p_dense_p12_bf16_m8_;
-    MetalPipeline p_dense_p12_f32_m1_,   p_dense_p12_f32_m8_;
-    MetalPipeline p_dense_fp8_bf16_m1_,  p_dense_fp8_bf16_m8_;
-    MetalPipeline p_dense_fp8_f32_m1_,   p_dense_fp8_f32_m8_;
-    MetalPipeline p_dense_nvfp4_bf16_m1_,p_dense_nvfp4_bf16_m8_;
-    MetalPipeline p_dense_nvfp4_f32_m1_, p_dense_nvfp4_f32_m8_;
+    MetalPipeline p_dense_apply_gate_exact_;
+    MetalPipeline p_dense_bf16_bf16_m1_, p_dense_bf16_bf16_m4_, p_dense_bf16_bf16_m8_;
+    MetalPipeline p_dense_bf16_f32_m1_,  p_dense_bf16_f32_m4_,  p_dense_bf16_f32_m8_;
+    MetalPipeline p_dense_p12_bf16_m1_,  p_dense_p12_bf16_m4_,  p_dense_p12_bf16_m8_;
+    MetalPipeline p_dense_p12_f32_m1_,   p_dense_p12_f32_m4_,   p_dense_p12_f32_m8_;
+    MetalPipeline p_dense_fp8_bf16_m1_,  p_dense_fp8_bf16_m4_,  p_dense_fp8_bf16_m8_, p_dense_fp8_bf16_m8_leg_;
+    MetalPipeline p_dense_fp8_f32_m1_,   p_dense_fp8_f32_m4_,   p_dense_fp8_f32_m8_;
+    MetalPipeline p_dense_nvfp4_bf16_m1_,p_dense_nvfp4_bf16_m4_,p_dense_nvfp4_bf16_m8_, p_dense_nvfp4_bf16_m8_leg_;
+    MetalPipeline p_dense_nvfp4_f32_m1_, p_dense_nvfp4_f32_m4_, p_dense_nvfp4_f32_m8_;
 
-    MetalPipeline p_inproj_uni_bf16_m1_, p_inproj_uni_bf16_m8_;
-    MetalPipeline p_inproj_uni_p12_m1_,  p_inproj_uni_p12_m8_;
-    MetalPipeline p_inproj_uni_fp8_m1_,  p_inproj_uni_fp8_m8_;
-    MetalPipeline p_inproj_main_fp8_m1_, p_inproj_main_fp8_m8_;
-    MetalPipeline p_inproj_main_nv_m1_,  p_inproj_main_nv_m8_;
+    MetalPipeline p_inproj_uni_bf16_m1_, p_inproj_uni_bf16_m4_, p_inproj_uni_bf16_m8_;
+    MetalPipeline p_inproj_uni_p12_m1_,  p_inproj_uni_p12_m4_,  p_inproj_uni_p12_m8_;
+    MetalPipeline p_inproj_uni_fp8_m1_,  p_inproj_uni_fp8_m4_,  p_inproj_uni_fp8_m8_;
+    MetalPipeline p_inproj_main_fp8_m1_, p_inproj_main_fp8_m4_, p_inproj_main_fp8_m8_, p_inproj_main_fp8_m8_leg_;
+    MetalPipeline p_inproj_main_nv_m1_,  p_inproj_main_nv_m4_,  p_inproj_main_nv_m8_,  p_inproj_main_nv_m8_leg_;
     MetalPipeline p_kv_taps_bf16_m1_,    p_kv_taps_bf16_m8_;
     MetalPipeline p_kv_taps_p12_m1_,     p_kv_taps_p12_m8_;
     MetalPipeline p_kv_taps_fp8_m1_,     p_kv_taps_fp8_m8_;
@@ -244,10 +286,18 @@ private:
     MetalPipeline p_nax_half_fp8_sc_f32_64_,  p_nax_half_fp8_sc_f32_32_;
     MetalPipeline p_nax_inproj_uni_half_fp8_;
     MetalPipeline p_nax_inproj_main_half_fp8_;
+    // v0.7.0 High-throughput NVFP4_G16 dense NAX pipelines (`shaders/nax_gemm.metal` §9)
+    MetalPipeline p_nax_nv_pipe_bf_64x64k32_, p_nax_nv_pipe_f32_64x64k32_;
+    MetalPipeline p_nax_inproj_main_nv_pipe_bf_64x64k32_, p_nax_inproj_uni_nv_pipe_bf_64x64k32_;
+    MetalPipeline p_nax_dequant_nv_bf16_;
+    MetalPipeline p_nax_dq_bf_64x64_, p_nax_dq_f32_64x64_, p_nax_dq_bf_128x64_, p_nax_dq_f32_128x64_;
+    MetalPipeline p_nax_dq_bf_64x128_, p_nax_dq_f32_64x128_, p_nax_dq_bf_128x128_, p_nax_dq_f32_128x128_;
+    MetalPipeline p_nax_inproj_main_dq_bf_64x64_, p_nax_inproj_main_dq_bf_128x64_, p_nax_inproj_main_dq_bf_64x128_, p_nax_inproj_main_dq_bf_128x128_;
+    MetalPipeline p_nax_inproj_uni_dq_bf_64x64_, p_nax_inproj_uni_dq_bf_128x64_, p_nax_inproj_uni_dq_bf_64x128_, p_nax_inproj_uni_dq_bf_128x128_;
     MetalPipeline p_nax_nv_moe_gu_32_, p_nax_nv_moe_gu_fast32_, p_nax_nv_moe_gu_64_, p_nax_nv_moe_gu_dg64_, p_nax_nv_moe_gu_96_, p_nax_nv_moe_gu_128_;
-    MetalPipeline p_nax_nv_moe_gu_f16_64_, p_nax_nv_moe_gu_f16_96_, p_nax_nv_moe_gu_f16_128_;
+    MetalPipeline p_nax_nv_moe_gu_f16_16_, p_nax_nv_moe_gu_f16_32_, p_nax_nv_moe_gu_f16_64_, p_nax_nv_moe_gu_f16_64h_, p_nax_nv_moe_gu_f16_96_, p_nax_nv_moe_gu_f16_128_;
     MetalPipeline p_nax_nv_moe_dn_32_, p_nax_nv_moe_dn_fast32_, p_nax_nv_moe_dn_64_, p_nax_nv_moe_dn_dg64_, p_nax_nv_moe_dn_96_, p_nax_nv_moe_dn_128_;
-    MetalPipeline p_nax_nv_moe_dn_f16_64_, p_nax_nv_moe_dn_f16_96_, p_nax_nv_moe_dn_f16_128_;
+    MetalPipeline p_nax_nv_moe_dn_f16_16_, p_nax_nv_moe_dn_f16_32_, p_nax_nv_moe_dn_f16_64_, p_nax_nv_moe_dn_f16_64h_, p_nax_nv_moe_dn_f16_96_, p_nax_nv_moe_dn_f16_128_;
     MetalPipeline p_nax_mx_moe_gu_f16_32_, p_nax_mx_moe_gu_f16_64_, p_nax_mx_moe_gu_f16_96_, p_nax_mx_moe_gu_f16_128_;
     MetalPipeline p_nax_mx_moe_dn_f16_32_, p_nax_mx_moe_dn_f16_64_, p_nax_mx_moe_dn_f16_96_, p_nax_mx_moe_dn_f16_128_;
 
@@ -287,6 +337,10 @@ private:
     R64MoeMode     r64_moe_mode_     = R64MoeMode::Auto;
     R64DenseMode   r64_dense_mode_   = R64DenseMode::Auto;
     PrefillMoeMode prefill_moe_mode_ = PrefillMoeMode::Auto;
+    Nvfp4DenseMode nvfp4_dense_mode_ = Nvfp4DenseMode::Auto;
+    ExactDenseMode  exact_dense_mode_  = ExactDenseMode::Auto;
+    R8MoeMode       r8_moe_mode_       = R8MoeMode::Auto;
+    Exl3PrefillMode exl3_prefill_mode_ = Exl3PrefillMode::Auto;
 };
 
 } // namespace dynamo
