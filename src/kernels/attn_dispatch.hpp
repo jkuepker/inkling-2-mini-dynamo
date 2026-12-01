@@ -366,6 +366,15 @@ public:
         v080_chunk_pre_ = chunk_pre;
         v080_fuse_norm_route_ = fuse_norm_route;
     }
+    void set_v090_prefill_opt_enabled(bool en) noexcept { v090_prefill_opt_ = en; }
+    bool v090_prefill_opt_enabled() const noexcept { return v090_prefill_opt_; }
+    void set_v090_prefill_cfg(int down_mode) noexcept {
+        v090_down_mode_ = down_mode;
+    }
+    void set_v090_r4_loop_opt_enabled(bool en) noexcept { v090_r4_loop_opt_ = en; }
+    bool v090_r4_loop_opt_enabled() const noexcept { return v090_r4_loop_opt_; }
+    void set_v090_attn_opt_enabled(bool en) noexcept { v090_attn_opt_ = en; }
+    bool v090_attn_opt_enabled() const noexcept { return v090_attn_opt_; }
 
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
@@ -506,6 +515,8 @@ private:
     MetalPipeline pso_visit_prep_inproj_split_fused_;
     MetalPipeline pso_visit_inproj_m1_[4];
     MetalPipeline pso_visit_inproj_split_m1_[4];
+    MetalPipeline pso_visit_inproj_m2_[4];
+    MetalPipeline pso_visit_inproj_split_m2_[4];
     MetalPipeline pso_in_proj_simt_;
     MetalPipeline pso_in_proj_split_simt_;
     MetalPipeline pso_in_proj_m1_[4];
@@ -593,6 +604,10 @@ private:
     MetalPipeline pso_decode_mr3_wht_g3_batch_;
     MetalPipeline pso_decode_mr4_wht_g3_batch_;
     MetalPipeline pso_decode_mr6_wht_g3_batch_;
+    MetalPipeline pso_decode_mr2_wht_g3_batch_v090_;
+    MetalPipeline pso_decode_mr3_wht_g3_batch_v090_;
+    MetalPipeline pso_decode_mr4_wht_g3_batch_v090_;
+    MetalPipeline pso_decode_mr6_wht_g3_batch_v090_;
     MetalPipeline pso_tree_commit_compact_;
 
     bool     tree_active_       = false;
@@ -636,6 +651,14 @@ private:
     MetalPipeline pso_vp_dequant_nvfp4_to_bf16_;
     MetalPipeline pso_vp_inproj_main_dq_bf_128x128_;
     MetalPipeline pso_vp_inproj_aux_nax_;
+    // v0.9.0 Goldmine 1 & 3 prefill fusion / quantized prefill attention (attn_prefill_nax.metal)
+    MetalPipeline pso_loop_down_nax_direct_v4_;
+    MetalPipeline pso_loop_down_nax_direct_v4_s2_;
+    MetalPipeline pso_vp_dequant_fp8_to_bf16_;
+    MetalPipeline pso_vp_dequant_p12_to_bf16_;
+    MetalPipeline pso_vp_inproj_unified_dq_bf_128x128_;
+    MetalPipeline pso_prefill_prologue_swa_bf16_quant_;
+    MetalPipeline pso_prefill_v_hist_stage_;
 
     bool v060_opt_ = true;
     bool v070_prefill_opt_ = true;
@@ -652,6 +675,10 @@ private:
     uint32_t v080_chunk_s1_         = 4096u;
     bool     v080_chunk_pre_        = true;
     bool     v080_fuse_norm_route_  = true;
+    bool     v090_prefill_opt_      = true;
+    int      v090_down_mode_        = -1;    // -1=auto (v4_s2 for S=1, v4 for S>1), 0=v3, 1=v4, 2=v4_s2
+    bool     v090_r4_loop_opt_      = true;
+    bool     v090_attn_opt_         = true;
 };
 
 } // namespace dynamo
