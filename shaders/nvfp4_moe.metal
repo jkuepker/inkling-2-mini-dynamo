@@ -569,30 +569,44 @@ kernel void ink_moe_group_pairs(device const int*        expert_ids [[buffer(0)]
                                 uint nt   [[threads_per_threadgroup]],
                                 uint sg   [[simdgroup_index_in_threadgroup]],
                                 uint lane [[thread_index_in_simdgroup]]) {
-    threadgroup atomic_uint cnt[128];
-    threadgroup uint s_sg_o[4];
-    threadgroup uint s_sg_t[4];
+    threadgroup atomic_uint sg_cnt[8][128];
+    threadgroup uint        sg_off[8][128];
+    threadgroup uint        s_sg_o[4];
+    threadgroup uint        s_sg_t[4];
 
-    const uint E  = min(p.num_experts, 128u);
-    const uint P  = p.num_rows * p.topk;
-    const uint TM = p.tile_m;
+    const uint E    = min(p.num_experts, 128u);
+    const uint P    = p.num_rows * p.topk;
+    const uint TM   = p.tile_m;
+    const uint n_sg = min(max(nt >> 5, 1u), 8u);
 
-    if (tid < 128u) {
-        atomic_store_explicit(&cnt[tid], 0u, memory_order_relaxed);
+    for (uint idx = tid; idx < n_sg * 128u; idx += nt) {
+        atomic_store_explicit(&sg_cnt[idx >> 7][idx & 127u], 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < P; i += nt) {
+    // Contiguous per-simdgroup slices [i_start, i_end): histogram counts are commutative (deterministic),
+    // and wave-ordered scatter below preserves strictly-increasing pair index `i` per expert (bit-exact!).
+    const uint i_start = (sg < n_sg) ? uint((ulong(sg) * P) / n_sg) : P;
+    const uint i_end   = (sg < n_sg) ? uint((ulong(sg + 1u) * P) / n_sg) : P;
+    for (uint i = i_start + lane; i < i_end; i += 32u) {
         const int id = expert_ids[i];
         if (id >= 0 && uint(id) < E) {
-            atomic_fetch_add_explicit(&cnt[uint(id)], 1u, memory_order_relaxed);
+            atomic_fetch_add_explicit(&sg_cnt[sg][uint(id)], 1u, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint c = 0u, nt_e = 0u, pre_o = 0u, pre_t = 0u;
+    uint sg_pre[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     if (tid < 128u) {
-        c     = (tid < E) ? atomic_load_explicit(&cnt[tid], memory_order_relaxed) : 0u;
+        if (tid < E) {
+            uint run = 0u;
+            for (uint s = 0u; s < n_sg; ++s) {
+                sg_pre[s] = run;
+                run += atomic_load_explicit(&sg_cnt[s][tid], memory_order_relaxed);
+            }
+            c = run;
+        }
         nt_e  = (c + TM - 1u) / TM;
         pre_o = simd_prefix_exclusive_sum(c);
         const uint tot_o = simd_sum(c);
@@ -618,7 +632,9 @@ kernel void ink_moe_group_pairs(device const int*        expert_ids [[buffer(0)]
         if (tid < E) {
             off[tid]   = int(o_e);
             tiles[tid] = int(t_e);
-            atomic_store_explicit(&cnt[tid], o_e, memory_order_relaxed);
+            for (uint s = 0u; s < n_sg; ++s) {
+                sg_off[s][tid] = o_e + sg_pre[s];
+            }
             for (uint lt = 0u; lt < nt_e; ++lt) {
                 const uint ti = t_e + lt;
                 if (ti < p.max_tiles) {
@@ -645,12 +661,30 @@ kernel void ink_moe_group_pairs(device const int*        expert_ids [[buffer(0)]
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint i = tid; i < P; i += nt) {
-        const int id = expert_ids[i];
-        if (id >= 0 && uint(id) < E) {
-            const uint dst = atomic_fetch_add_explicit(&cnt[uint(id)], 1u, memory_order_relaxed);
-            pairs[dst]  = int(i);
-            inv_perm[i] = int(dst);
+    if (sg < n_sg) {
+        for (uint base = i_start; base < i_end; base += 32u) {
+            const uint i      = base + lane;
+            const int  id_raw = (i < i_end) ? expert_ids[i] : -1;
+            const int  id     = (id_raw >= 0 && uint(id_raw) < E) ? id_raw : -1;
+            uint my_rank = 0u, tot = 0u;
+            _Pragma("clang loop unroll(full)")
+            for (uint j = 0u; j < 32u; ++j) {
+                const int  other = simd_shuffle(id, j);
+                const bool eq    = (id >= 0) && (other == id);
+                my_rank += uint(eq && (j < lane));
+                tot     += uint(eq);
+            }
+            const uint dst_base = (id >= 0) ? sg_off[sg][uint(id)] : 0u;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (id >= 0) {
+                const uint dst = dst_base + my_rank;
+                pairs[dst]  = int(i);
+                inv_perm[i] = int(dst);
+                if (my_rank + 1u == tot) {
+                    sg_off[sg][uint(id)] = dst_base + tot;
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

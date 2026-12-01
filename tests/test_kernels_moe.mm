@@ -7591,8 +7591,24 @@ void bench_v070_nvfp4_moe_r17_64_abba(DevT& dev, StreamT& s, MoeDispatcher& disp
                 }
                 const double rel = std::sqrt(num / std::max(den, 1e-30));
                 const double rel_m64 = std::sqrt(m64_num / std::max(m64_den, 1e-30));
-                std::printf("[CHECK NV_F16_M%02d R=%2u] rel_l2=%.2e vs_m64=%.2e nans=%d oob=%d\n", bm_t, R, rel, rel_m64, nans, oob);
-                CHECK_G0(nans == 0 && oob == 0 && rel < 5e-4 && rel_m64 < 1e-4, "NVFP4 MoE f16_m%d R=%u fail!", bm_t, R);
+                // Verify 100% bit-exact determinism across 5 back-to-back runs (catches non-deterministic pair scatter!)
+                std::vector<uint16_t> det_snap(size_t(R) * D, 0u);
+                std::memcpy(det_snap.data(), tp, size_t(R) * D * 2);
+                int det_diffs = 0;
+                for (int rep = 0; rep < 4; ++rep) {
+                    run_sync(s, [&] {
+                        MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids.view(0, size_t(R)*K*4), bwts.view(0, size_t(R)*K*4),
+                                            qw13, qw2, bu.view(), bmid.view(), BufferView{}, btst.view(0, size_t(R)*D*2), R, false};
+                        disp.encode_moe(s, d);
+                    });
+                    for (size_t i = 0; i < size_t(R) * D; ++i) {
+                        if (tp[i] != det_snap[i]) ++det_diffs;
+                    }
+                }
+                std::printf("[CHECK NV_F16_M%02d R=%2u] rel_l2=%.2e vs_m64=%.2e nans=%d oob=%d det_diffs=%d\n",
+                            bm_t, R, rel, rel_m64, nans, oob, det_diffs);
+                CHECK_G0(nans == 0 && oob == 0 && det_diffs == 0 && rel < 5e-4 && rel_m64 < 1e-4,
+                         "NVFP4 MoE f16_m%d R=%u fail (det_diffs=%d)!", bm_t, R, det_diffs);
             }
         }
         disp.set_r32_moe_mode(MoeDispatcher::R32MoeMode::Auto);
