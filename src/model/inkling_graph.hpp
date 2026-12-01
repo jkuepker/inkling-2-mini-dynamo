@@ -195,7 +195,8 @@ public:
                            int32_t* out_next_token,
                            bool* out_eos,
                            ForwardTraceStats* out_trace = nullptr,
-                           bool capture_dspark_taps = true);
+                           bool capture_dspark_taps = true,
+                           std::function<void()> on_gpu_in_flight = nullptr);
 
     // (c) K+1 Speculative verify step using `open_verify` / `commit_open` zero-rollback cursor
     // and mandatory softcap-30 sampler / rejection verification.
@@ -211,7 +212,8 @@ public:
                                 SpecStepOutcome* out_outcome,
                                 ForwardTraceStats* out_trace = nullptr,
                                 bool defer_dspark_ingest = false,
-                                bool capture_dspark_taps = true);
+                                bool capture_dspark_taps = true,
+                                std::function<void()> on_gpu_in_flight = nullptr);
 
     // (d) Continuous batched decode across `B <= max_num_seqs` active sequences (1 token each).
     Status run_batched_decode_step(SequenceKVState* const* slots,
@@ -271,7 +273,8 @@ public:
                             bool ignore_eos,
                             int32_t* out_draft_ids,
                             float* out_draft_probs,
-                            uint32_t* out_draft_k);
+                            uint32_t* out_draft_k,
+                            std::function<void()> on_gpu_in_flight = nullptr);
 
     // Phase 10 Adaptive Multi-Branch DFlash2 Tree Drafting & Lossless Tree Verification.
     Status run_dflash_draft_tree(SequenceKVState& slot,
@@ -285,7 +288,8 @@ public:
                                  DFlashTreePlan* out_plan,
                                  int32_t* out_trunk_ids,
                                  float* out_trunk_probs,
-                                 uint32_t* out_trunk_k);
+                                 uint32_t* out_trunk_k,
+                                 std::function<void()> on_gpu_in_flight = nullptr);
 
     Status run_tree_verify_step(SequenceKVState& slot,
                                 const DFlashTreePlan& plan,
@@ -296,7 +300,8 @@ public:
                                 SpecStepOutcome* out_outcome,
                                 ForwardTraceStats* out_trace = nullptr,
                                 bool defer_dspark_ingest = false,
-                                bool capture_dspark_taps = true);
+                                bool capture_dspark_taps = true,
+                                std::function<void()> on_gpu_in_flight = nullptr);
 
     Status run_batched_dflash_draft(SequenceKVState* const* slots,
                                     const int32_t* anchor_tokens,
@@ -485,8 +490,33 @@ private:
     MetalPipeline pl_v010_loop_down_nax_sk_split_m64_;
     MetalPipeline pl_v010_loop_gf_y_nax_bn64_direct_bf16_m16_;
     MetalPipeline pl_v010_loop_gf_y_nax_bn64_direct_bf16_m32_;
+    MetalPipeline pl_v011_pk_loop_msg_coeffs_;
+    MetalPipeline pl_v011_pk_visit_prep_u_;
+    MetalPipeline pl_v011_pk_mix_route_part_;
+    MetalPipeline pl_v011_pk_conv_next_mix_;
+    MetalPipeline pl_v011_pk_ctrl_down_dequant_;
+    MetalPipeline pl_v011_pk_loop_down_implicit_;
+    MetalPipeline pl_v011_pk_loop_gf_y_implicit_;
+    MetalPipeline pl_v011_pk_loop_gf_y_implicit_bf16_;
+    MetalPipeline pl_v011_pk_loop_norm_y_half_;
+    MetalPipeline pl_v011_pk_route_nax_topk_;
+    MetalPipeline pl_v011_pk_loop_norm_route_nax_topk_;
+    MetalPipeline pl_v011_p12_decode_bf16_;
+    MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m16_;
+    MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m32_;
+    MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m64_;
+    MetalBuffer   ctrl_bf16_buf_;
+    struct CachedCtrlViews {
+        QuantWeightView down;
+        QuantWeightView gain;
+        QuantWeightView forget;
+    };
+    std::array<std::array<CachedCtrlViews, 4>, 16> ctrl_bf16_cache_{};
     bool          has_batch_pipelines_        = false;
     bool          has_packed_fix_pipelines_   = false;
+    bool          has_v011_packed_opt_        = false;
+    bool          has_batch_v011_opt_         = false;
+    bool          has_ctrl_bf16_cache_        = false;
     bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;
     bool          has_batch_route_split_      = false;
@@ -627,6 +657,11 @@ public:
     ServerInfo              server_info() const override;
 
     InklingGraph& graph() noexcept { return *graph_; }
+
+    // v0.11.0: Clamp marginal Suffix proposals (draft_k in {8,9,10}) down to kDsparkMaxDraft (7, R=8 macro)
+    // to eliminate the R=9..11 verify cliff; preserve >=11 for long verbatim suffix runs.
+    // Rollback: DYNAMO_NO_V011_SUFFIX_R8_CLAMP=1.
+    static uint32_t clamp_suffix_draft_k(uint32_t draft_k) noexcept;
 
 private:
     struct QueuedRequest {
