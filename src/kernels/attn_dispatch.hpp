@@ -271,7 +271,64 @@ struct alignas(16) BatchAttnWhtStreamDesc {
 };
 static_assert(sizeof(BatchAttnWhtStreamDesc) == 96);
 
+// v0.12.0 Packed Multi-Stream Prefill Attention GPU stream descriptor (128 B, 16-byte aligned).
+struct alignas(16) BatchPrefillStreamDesc {
+    uint64_t conv_ring_k; // 0
+    uint64_t conv_ring_v; // 8
+    uint64_t kv_cache_k;  // 16
+    uint64_t kv_cache_v;  // 24
+    uint64_t kv_scales_k; // 32
+    uint64_t kv_scales_v; // 40
+    uint64_t kv_hot_bf16; // 48
+    uint64_t page_table;  // 56
+    uint32_t pos0;        // 64
+    uint32_t row_off;     // 68
+    uint32_t num_tokens;  // 72
+    uint32_t t_pad;       // 76: (num_tokens + 31) & ~31
+    uint32_t q_off_tok;   // 80: cumulative token offset into packed q_proc/r_proc
+    uint32_t kv_off_tok;  // 84: cumulative token offset into packed k_proc/v_proc
+    uint32_t n_kv_stage;  // 88: (pos0 - kbase) + t_pad
+    uint32_t kbase;       // 92: lo_vis & ~31
+    uint32_t lo_vis;      // 96
+    uint32_t flags;       // 100: bit0=fuse_kv_pro (pos0==0), bit1=has_hot_bf16
+    uint32_t pad[6];      // 104..127
+};
+static_assert(sizeof(BatchPrefillStreamDesc) == 128);
+
 } // namespace attn_abi
+
+struct BatchPrefillStreamInput {
+    BufferView conv_ring_k;
+    BufferView conv_ring_v;
+    BufferView kv_cache_k;
+    BufferView kv_cache_v;
+    BufferView kv_scales_k;
+    BufferView kv_scales_v;
+    BufferView kv_hot_bf16;
+    BufferView page_table;
+    uint32_t   pos0       = 0;
+    uint32_t   row_off    = 0;
+    uint32_t   num_tokens = 0;
+};
+
+struct BatchAttnPrefillDispatch {
+    BufferView q_raw, r_raw, gate, sink, k_raw, v_raw;
+    BufferView k_taps, v_taps;           // Full visits only
+    BufferView q_l2_scale, rel_l2_scale; // [24,128], [24,16] BF16
+    BufferView rel_proj_t;               // [1024, 16] BF16
+    BufferView k_sconv_w, v_sconv_w;     // [4, 1024] BF16
+    BufferView out_gated;                // [total_rows, 3072] BF16
+    BufferView scratch;                  // Optional caller workspace (falls back to internal ring)
+    const BatchPrefillStreamInput* streams = nullptr;
+    uint32_t   num_streams    = 0;
+    uint32_t   visit_idx      = 0;
+    uint32_t   ring_capacity  = kSlidingWindow + kRingMargin; // 1040
+    uint32_t   page_tokens    = kDefaultGlobalPageTokens;     // 256
+    KVDtype    kv_dtype       = KVDtype::BF16;
+    bool       is_full_visit  = false;
+    bool       int8_qk        = false;
+    bool       rel_on_the_fly = true;
+};
 
 struct BatchAttnDecodeDispatch {
     BufferView q_raw, r_raw, gate, sink, k_raw, v_raw;
@@ -330,6 +387,8 @@ public:
     void encode_attn_decode_batch(MetalCommandStream& s, const BatchAttnDecodeDispatch& p);
     bool supports_batch_attn_decode(KVDtype kv_dtype, uint32_t max_rcnt) const noexcept;
     void encode_attn_prefill_nax(MetalCommandStream& s, const AttnPrefillNaxDispatch& p);
+    bool supports_batch_attn_prefill(const BatchAttnPrefillDispatch& p) const noexcept;
+    void encode_attn_prefill_nax_batch(MetalCommandStream& s, const BatchAttnPrefillDispatch& p);
     void encode_wo_postnorm_route(MetalCommandStream& s, const WoPostNormRouteDispatch& p);
     void encode_loop_msg_pre(MetalCommandStream& s, const LoopMsgPreDispatch& p);
     void encode_mix_route_fused(MetalCommandStream& s, const MixRouteFusedDispatch& p);
@@ -408,6 +467,22 @@ public:
     void set_v011_prefill_opt_enabled(bool en) noexcept { v011_prefill_opt_ = en; }
     bool v011_prefill_opt_enabled() const noexcept { return v011_prefill_opt_; }
 
+    // v0.12.0 optimization toggles (default enabled; paired ABBA vs v0.11.0 + env rollback).
+    void set_v012_batch_attn_opt_enabled(bool en) noexcept { v012_batch_attn_opt_ = en; }
+    bool v012_batch_attn_opt_enabled() const noexcept { return v012_batch_attn_opt_; }
+    void set_v012_batch_cfg(uint32_t bf16_mode, uint32_t wht_mode) noexcept {
+        v012_batch_bf16_mode_ = bf16_mode;
+        v012_batch_wht_mode_  = wht_mode;
+    }
+    void set_v012_packed_prefill_opt_enabled(bool en) noexcept { v012_packed_prefill_opt_ = en; }
+    bool v012_packed_prefill_opt_enabled() const noexcept { return v012_packed_prefill_opt_; }
+    void set_v012_wht_single_opt_enabled(bool en) noexcept { v012_wht_single_opt_ = en; }
+    bool v012_wht_single_opt_enabled() const noexcept { return v012_wht_single_opt_; }
+    void set_v012_prefill_chunk_opt_enabled(bool en) noexcept { v012_prefill_chunk_opt_ = en; }
+    bool v012_prefill_chunk_opt_enabled() const noexcept { return v012_prefill_chunk_opt_; }
+    void set_v012_r8_loop_opt_enabled(bool en) noexcept { v012_r8_loop_opt_ = en; }
+    bool v012_r8_loop_opt_enabled() const noexcept { return v012_r8_loop_opt_; }
+
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
         return v.valid() ? v : dummy_buf_.view();
@@ -449,6 +524,8 @@ private:
     MetalBuffer  attn_ctr_buf_;     // [64 slots, 4096 B] self-resetting atomic counters
     MetalBuffer  route_logits_buf_; // [64 slots, 16, 128] f32 router logits for ink_route_par
     MetalBuffer  split_kv_buf_;     // Lazy multi-slot ring for 32K-64K split_ml/split_acc (zero scratch_buf_ aliasing!)
+    MetalBuffer  batch_pf_meta_buf_; // [512 slots, 24 KiB] GPU descriptors + q_tile_map for packed multi-stream prefill
+    uint32_t     batch_pf_meta_cursor_ = 0;
     static uint64_t loop_par_need(uint32_t S, uint32_t R);
     static uint64_t loop_nax_need(uint32_t S, uint32_t T);
     bool loop_par_ok(uint32_t S, uint32_t R, const QuantWeightView* down, const QuantWeightView* gain,
@@ -554,9 +631,11 @@ private:
     MetalPipeline pso_in_proj_m1_[4];
     MetalPipeline pso_in_proj_m4_[4];
     MetalPipeline pso_in_proj_m8_[4];
+    MetalPipeline pso_in_proj_m8_v12_[4];
     MetalPipeline pso_in_proj_split_m1_[4];
     MetalPipeline pso_in_proj_split_m4_[4];
     MetalPipeline pso_in_proj_split_m8_[4];
+    MetalPipeline pso_in_proj_split_m8_v12_[4];
     MetalPipeline pso_cast_bf16_to_half_guarded_;
     MetalPipeline pso_in_proj_nax_;
     MetalPipeline pso_in_proj_nax_bm16_;
@@ -572,6 +651,8 @@ private:
     MetalPipeline pso_wo_postnorm_m1_gated_;
     MetalPipeline pso_wo_postnorm_m4_[4];
     MetalPipeline pso_wo_postnorm_m8_[4];
+    MetalPipeline pso_wo_postnorm_m4_nogate_[4];
+    MetalPipeline pso_wo_postnorm_m8_nogate_[4];
     MetalPipeline pso_wo_route_base_m1_[4];
     MetalPipeline pso_wo_route_base_m4_[4];
     MetalPipeline pso_wo_route_base_m8_[4];
@@ -582,6 +663,7 @@ private:
     MetalPipeline pso_loop_gf_norm_route_;
     MetalPipeline pso_mlp_norm_route_m1_;
     MetalPipeline pso_norm_route_from_y_m1_;
+    MetalPipeline pso_norm_route_from_y_mr_;
     MetalPipeline pso_norm_route_from_h_m1_;
     MetalPipeline pso_mlp_loop_norm_route_m1_;
     MetalPipeline pso_mlp_attnres_norm_par_;
@@ -654,6 +736,13 @@ private:
     MetalPipeline pso_decode_mr3_whtq4_g3_batch_sk_;
     MetalPipeline pso_decode_mr4_whtq4_g3_batch_sk_;
     MetalPipeline pso_decode_mr6_whtq4_g3_batch_sk_;
+    // v0.12.0 Target 1: 4-warp / 2-warp PV128 & PV64 BF16 + Direct-Strided Hot-NAX WHT-Q4 Batch NAX
+    // slot: 0=mr1, 1=mr2, 2=mr3, 3=mr4, 4=mr6
+    MetalPipeline pso_decode_bf16_batch_v12_[5];
+    MetalPipeline pso_decode_bf16_batch_v12_w8_[5]; // w4 PV64 + skip_plo
+    MetalPipeline pso_decode_bf16_batch_v12_w2_[5]; // w2 (64T) PV64 + skip_plo
+    MetalPipeline pso_decode_whtq4_batch_v12_[5];
+    MetalPipeline pso_decode_whtq4_batch_v12_w8_[5];
     MetalPipeline pso_decode_mr2_wht_g3_batch_simt_;
     MetalPipeline pso_decode_mr3_wht_g3_batch_simt_;
     MetalPipeline pso_decode_mr4_wht_g3_batch_simt_;
@@ -664,8 +753,8 @@ private:
     MetalPipeline pso_decode_mr6_wht_g3_batch_v090_;
     MetalPipeline pso_decode_mr_wht_nax_;
     MetalPipeline pso_decode_mr_wht_nax_tree_;
-    // [mode: 0=w4c128, 1=w8c256, 2=w4c512, 3=w4c1024][slot: 0=mr1, 1=mr2, 2=mr4, 3=mr8, 4=mr16, 5=tree]
-    MetalPipeline pso_decode_whtq4_nax_[4][6];
+    // [mode: 0=w4c128, 1=w8c256, 2=w4c512, 3=w4c1024][slot: 0=mr1, 1=mr2, 2=mr4, 3=mr8, 4=mr16, 5=tree, 6=mr5]
+    MetalPipeline pso_decode_whtq4_nax_[4][8];
     MetalPipeline pso_tree_commit_compact_;
 
     bool     tree_active_       = false;
@@ -731,6 +820,11 @@ private:
     MetalPipeline pso_vp_inproj_main_dq_bf_128x128_v11_;
     MetalPipeline pso_vp_inproj_aux_dq_bf_;
     MetalPipeline pso_loop_down_nax_direct_v5_;
+    // v0.12.0 Target 2: Packed Multi-Stream Prefill Attention (384 -> 96 dispatches)
+    MetalPipeline pso_prefill_prologue_batch_v12_;
+    MetalPipeline pso_prefill_swa_batch_v12_;
+    MetalPipeline pso_prefill_full_batch_v12_;
+    MetalPipeline pso_prefill_kv_write_batch_v12_;
 
     bool v060_opt_ = true;
     bool v070_prefill_opt_ = true;
@@ -767,6 +861,13 @@ private:
     uint32_t v011_wht_swa_mode_         = 0u;    // 0=w4c128 (auto default), 1=w8c256, 4=auto
     uint32_t v011_wht_full_mode_        = 4u;    // 4=auto (<2048 w8c256, [2048,8192) w4c512, >=8192 w4c1024)
     bool     v011_prefill_opt_          = true;
+    bool     v012_batch_attn_opt_       = true;
+    uint32_t v012_batch_bf16_mode_      = 0u;    // 0=auto, 1=w4_pv128, 2=w4_pv64, 3=w2_pv64
+    uint32_t v012_batch_wht_mode_       = 0u;    // 0=auto, 1=force w4 (128T), 2=force w8 (256T)
+    bool     v012_packed_prefill_opt_   = true;
+    bool     v012_wht_single_opt_       = true;
+    bool     v012_prefill_chunk_opt_    = true;
+    bool     v012_r8_loop_opt_          = true;
 };
 
 } // namespace dynamo
