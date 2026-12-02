@@ -783,6 +783,11 @@ Status InklingGraph::init() {
                 device_.get_pipeline("dsb_v014_loop_gf_y_nax_bn64_dual_m16", &pl_v014_loop_gf_y_nax_bn64_dual_m16_).ok()) {
                 has_v014_batch_opt_ = true;
             }
+            if (has_v014_batch_opt_ &&
+                device_.get_pipeline("dsb_v015_conv_next_mix_slim_u4", &pl_v015_conv_next_mix_slim_u4_).ok() &&
+                device_.get_pipeline("dsb_v015_loop_norm_288_f32_u4", &pl_v015_loop_norm_288_f32_u4_).ok()) {
+                has_v015_batch_opt_ = true;
+            }
             batch_conv_attn_views_.resize(nv * 16u);
             batch_conv_mlp_views_.resize(nv * 16u);
             const uint64_t desc_bytes = static_cast<uint64_t>(nv) * 16ULL * 64ULL;
@@ -1141,10 +1146,13 @@ Status InklingGraph::encode_forward_48_visits(SequenceKVState& slot,
     static const bool kR8Route64Tg     = (std::getenv("DYNAMO_R8_ROUTE_64TG") != nullptr);
     const bool r8_exact_ok = use_macro && has_batch_pipelines_ && has_r8_exact_opt_ && batch_weights_supported_ &&
                              exact_rows && !use_tree_topo && (num_tokens >= 7u) && (num_tokens <= 8u);
-    // Live M5 Max ABBA: `wo_route_base` R=5..8 wins up to -0.46ms (0 bit diffs vs R=1!) by reading router_w 1x vs 8x;
-    // `inproj_loop` and `wo_route_loop` stay on Lane 1's 1-dispatch macro path (opt-in via `DYNAMO_FAST_R8_ALL=1`).
+    // v0.15.0: Wire R=7..8 base visits to Lane 2's fused `encode_wo_postnorm_route` (96d -> 72d/48d,
+    // strict 0-bit-diff vs R=1!). Rollback via `DYNAMO_NO_V015_R8_WO_ROUTE=1`.
+    const char* no_v015_r8_wo_env = std::getenv("DYNAMO_NO_V015_R8_WO_ROUTE");
+    const bool  no_v015_r8_wo     = (no_v015_r8_wo_env != nullptr && no_v015_r8_wo_env[0] != '\0' &&
+                                     std::strcmp(no_v015_r8_wo_env, "0") != 0);
     const bool fast_r8_inproj  = r8_exact_ok && kFastR8All && !kNoFastR8Loop;
-    const bool fast_r8_wo_base = r8_exact_ok && !kNoFastR8Loop && !kNoFastR8WoRoute;
+    const bool fast_r8_wo_base = r8_exact_ok && !kNoFastR8Loop && !kNoFastR8WoRoute && no_v015_r8_wo;
     const bool fast_r8_wo_loop = r8_exact_ok && kFastR8All && !kNoFastR8Loop;
 
     // Zero atomic TG barrier counter once for macro-fused Launch 3
@@ -2067,14 +2075,19 @@ void InklingGraph::encode_commit_dspark_taps(SequenceKVState& slot,
 
 void InklingGraph::flush_pending_dspark_taps_in_frame(SequenceKVState* /*active_slot*/) noexcept {
     if (pending_taps_.empty()) return;
+    const char* no_v015_ing_env = std::getenv("DYNAMO_NO_V015_BATCH_INGEST");
+    const bool  no_v015_ing     = (no_v015_ing_env != nullptr && no_v015_ing_env[0] != '\0' &&
+                                   std::strcmp(no_v015_ing_env, "0") != 0);
     if (use_dflash_ && pending_taps_.size() >= 2u && comp_kernels_ != nullptr &&
         comp_kernels_->dflash().has_batch_ingest()) {
+        const uint32_t max_batch_rows = (!no_v015_ing && comp_kernels_->dflash().has_large_batch_ingest())
+            ? DFlash2Drafter::kMaxLargeIngestRows : 64u;
         DFlashBatchedIngestDispatch bdi{};
         for (int i = 0; i < 4; ++i) bdi.tap_bufs[i] = tap_bufs_[i];
         uint32_t total_commit = 0u;
         for (const auto& pt : pending_taps_) {
             if (pt.slot == nullptr || pt.num_commit == 0u) continue;
-            if (bdi.num_streams < 16u && (total_commit + pt.num_commit) <= 64u) {
+            if (bdi.num_streams < 16u && (total_commit + pt.num_commit) <= max_batch_rows) {
                 const uint32_t idx = bdi.num_streams++;
                 bdi.slot_idxs[idx]   = pt.slot->seq_id;
                 bdi.pos0[idx]        = pt.pos0;
@@ -2087,7 +2100,16 @@ void InklingGraph::flush_pending_dspark_taps_in_frame(SequenceKVState* /*active_
                     bdi.num_streams = 0u;
                     total_commit    = 0u;
                 }
-                encode_commit_dspark_taps(*pt.slot, pt.pos0, pt.num_commit, pt.tap_row_offset);
+                if (pt.num_commit <= max_batch_rows) {
+                    bdi.num_streams    = 1u;
+                    bdi.slot_idxs[0]   = pt.slot->seq_id;
+                    bdi.pos0[0]        = pt.pos0;
+                    bdi.num_commit[0]  = pt.num_commit;
+                    bdi.tap_row_off[0] = pt.tap_row_offset;
+                    total_commit       = pt.num_commit;
+                } else {
+                    encode_commit_dspark_taps(*pt.slot, pt.pos0, pt.num_commit, pt.tap_row_offset);
+                }
             }
         }
         if (bdi.num_streams > 0u) {
@@ -4023,6 +4045,14 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
             }
         }
     }
+    const char* no_v015_pk_ing_env = std::getenv("DYNAMO_NO_V015_BATCH_INGEST");
+    const bool  v015_pk_batch_ing  = !(no_v015_pk_ing_env != nullptr && no_v015_pk_ing_env[0] != '\0' &&
+                                       std::strcmp(no_v015_pk_ing_env, "0") != 0) &&
+                                     use_dflash_ && comp_kernels_ != nullptr &&
+                                     comp_kernels_->dflash().has_large_batch_ingest();
+    DFlashBatchedIngestDispatch imm_bdi{};
+    for (int i = 0; i < 4; ++i) imm_bdi.tap_bufs[i] = tap_bufs_[i];
+    uint32_t imm_total = 0u;
     for (uint32_t b = 0u; b < num_streams; ++b) {
         if (export_dspark_flags && export_dspark_flags[b] && has_drafter() &&
             (cfg_.spec.mode == SpecMode::DSpark || cfg_.spec.mode == SpecMode::Cascade)) {
@@ -4033,11 +4063,27 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
                 const uint32_t ing_len = (positions[b] + chunk_lens[b]) - ing_pos;
                 if (all_dspark_last) {
                     defer_pk_taps.push_back({slots[b], ing_pos, ing_len, row_offsets[b] + ing_off});
+                } else if (v015_pk_batch_ing && imm_bdi.num_streams < 16u &&
+                           (imm_total + ing_len) <= DFlash2Drafter::kMaxLargeIngestRows) {
+                    const uint32_t idx = imm_bdi.num_streams++;
+                    imm_bdi.slot_idxs[idx]   = slots[b]->seq_id;
+                    imm_bdi.pos0[idx]        = ing_pos;
+                    imm_bdi.num_commit[idx]  = ing_len;
+                    imm_bdi.tap_row_off[idx] = row_offsets[b] + ing_off;
+                    imm_total               += ing_len;
                 } else {
+                    if (imm_bdi.num_streams > 0u) {
+                        comp_kernels_->dflash().encode_ingest_batch(stream_, imm_bdi);
+                        imm_bdi.num_streams = 0u;
+                        imm_total           = 0u;
+                    }
                     encode_commit_dspark_taps(*slots[b], ing_pos, ing_len, row_offsets[b] + ing_off);
                 }
             }
         }
+    }
+    if (imm_bdi.num_streams > 0u) {
+        comp_kernels_->dflash().encode_ingest_batch(stream_, imm_bdi);
     }
 
     std::array<uint32_t, 16> fin_bs{};
@@ -5021,6 +5067,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
     const char* no_v014_b_env = std::getenv("DYNAMO_NO_V014_BATCH_OPT");
     const bool no_v014_batch  = (no_v014_b_env != nullptr && no_v014_b_env[0] != '\0' &&
                                  std::strcmp(no_v014_b_env, "0") != 0);
+    bool v015_r17_lnorm_u4    = false;
 
     auto encode_batch_loop_blend = [&](uint32_t S, uint32_t Sd,
                                        const BufferView& dest_f32, const BufferView& msgs,
@@ -5138,7 +5185,9 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                     nw(0), nw(1), nw(2),
                     ox(0), ox(1), ox(2),
                 };
-                const MetalPipeline& pl_nm = use_half_y ? pl_batch_loop_norm_288_half_ : pl_batch_loop_norm_288_;
+                const MetalPipeline& pl_nm = (!use_half_y && v015_r17_lnorm_u4)
+                    ? pl_v015_loop_norm_288_f32_u4_
+                    : (use_half_y ? pl_batch_loop_norm_288_half_ : pl_batch_loop_norm_288_);
                 stream_.dispatch_threadgroups(pl_nm, total_rows, S, 1u, 288u, 1u, 1u, nb, 8u, &lp, sizeof(lp));
                 stream_.stage_barrier(StageBarrier::DispatchToDispatch);
             }
@@ -5448,6 +5497,13 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
     const bool use_v014_batch = use_v013_batch_init && use_v010_core && !no_v014_batch &&
                                 has_v014_batch_opt_ && (total_rows > 4u) && (total_rows <= 64u) &&
                                 ((D % 64u) == 0u);
+    const char* no_v015_batch_env = std::getenv("DYNAMO_NO_V015_BATCH_OPT");
+    const bool  no_v015_batch     = (no_v015_batch_env != nullptr && no_v015_batch_env[0] != '\0' &&
+                                     std::strcmp(no_v015_batch_env, "0") != 0);
+    const bool use_v015_batch     = use_v014_batch && !no_v015_batch && has_v015_batch_opt_;
+    const bool v015_r17_cm_u4     = use_v015_batch && (total_rows > 16u) && (D == 2304u);
+    v015_r17_lnorm_u4             = use_v015_batch && (total_rows > 16u) && (D == 2304u);
+
     const bool v014_aux_opt   = use_v014_batch;
     const bool v014_base_opt  = use_v014_batch && (total_rows <= 16u);
     const bool v014_small_gt  = use_v014_batch && (total_rows <= 16u);
@@ -5461,6 +5517,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
         auto qg = [&](uint32_t i) -> BufferView { return safe_bv(gain[std::min(i, S - 1u)].data); };
         auto qf = [&](uint32_t i) -> BufferView { return safe_bv(forget[std::min(i, S - 1u)].data); };
         const uint32_t gx_gf = (D + 63u) / 64u;
+        const uint32_t gz_gf = (total_rows + 15u) / 16u;
         if (out_ntx) *out_ntx = gx_gf;
         DsbLoopParams lp{};
         lp.B = total_rows; lp.D = D; lp.S = S; lp.Sd = Sd; lp.G = mcfg.dims.gate_rank;
@@ -5472,7 +5529,8 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             qg(0), qf(0), qg(1), qf(1), qg(2), qf(2),
             batch_y_ws_.view(), batch_ss_ws_.view(),
         };
-        stream_.dispatch_threadgroups(pl_v013_loop_gf_y_bf16_h_m16_, gx_gf, S, 1u, 128u, 1u, 1u, gb, 11u, &lp, sizeof(lp));
+        const MetalPipeline& pl_gf = pl_v013_loop_gf_y_bf16_h_m16_;
+        stream_.dispatch_threadgroups(pl_gf, gx_gf, S, gz_gf, 128u, 1u, 1u, gb, 11u, &lp, sizeof(lp));
         stream_.stage_barrier(StageBarrier::DispatchToDispatch);
         if (run_norm) {
             auto nw = [&](uint32_t i) -> BufferView { return safe_bv(norm_w[std::min(i, S - 1u)]); };
@@ -5558,10 +5616,10 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                 has_taps ? safe_bv(lw.kv_taps.scales) : batch_dummy_.view(),
                 scratch_r_, scratch_sink_, scratch_k_taps_, scratch_v_taps_,
             };
-            const uint32_t gx = has_taps ? 30u : 26u;
-            const bool use_aux_v012     = use_v012_batch && (total_rows <= 16u) && ((D % 384u) == 0u);
-            const bool use_aux_v014_m32 = v014_aux_opt && (total_rows > 16u) && (total_rows <= 64u) && ((D % 192u) == 0u);
-            const uint32_t gy_aux       = use_aux_v014_m32 ? ((total_rows + 31u) / 32u) : 1u;
+            const bool use_aux_v012       = use_v012_batch && (total_rows <= 16u) && ((D % 384u) == 0u);
+            const bool use_aux_v014_m32   = v014_aux_opt && (total_rows > 16u) && (total_rows <= 64u) && ((D % 192u) == 0u);
+            const uint32_t gx_aux         = has_taps ? 30u : 26u;
+            const uint32_t gy_aux         = use_aux_v014_m32 ? ((total_rows + 31u) / 32u) : 1u;
             const MetalPipeline& pl_aux = use_aux_v012
                 ? pl_v012_inproj_aux_fp8_nax_direct_m16_
                 : (use_aux_v014_m32
@@ -5569,7 +5627,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                     : ((total_rows <= 16u) ? pl_batch_inproj_aux_fp8_nax_m16_
                                            : ((total_rows <= 32u) ? pl_batch_inproj_aux_fp8_nax_m32_
                                                                   : pl_batch_inproj_aux_fp8_nax_m64_)));
-            stream_.dispatch_threadgroups(pl_aux, gx, gy_aux, 1u,
+            stream_.dispatch_threadgroups(pl_aux, gx_aux, gy_aux, 1u,
                                           128u, 1u, 1u, auxb, 13u, &ap, sizeof(ap));
         }
         (void)ve;
@@ -5747,10 +5805,11 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                     lw.is_full_layer ? lw.v_norm : lw.attn_norm,
                 };
                 BufferView out_x[3] = {scratch_x_q_, scratch_x_k_, scratch_x_v_};
+                const BufferView h_msg_qkv = v013_precomp
+                    ? batch_h_msg_buf_.view(static_cast<uint64_t>(core_off) * 4ULL * batch_h_msg_slot_bytes, 3ULL * batch_h_msg_slot_bytes)
+                    : BufferView{};
                 if (v013_fuse_down || v014_small_gt) {
                     const uint32_t bm_u = v013_fuse_down ? v013_bm_down : 1u;
-                    const BufferView h_msg_qkv = batch_h_msg_buf_.view(
-                        static_cast<uint64_t>(core_off) * 4ULL * batch_h_msg_slot_bytes, 3ULL * batch_h_msg_slot_bytes);
                     const BufferView vpd[10] = {
                         blocks_buf_,
                         restart_copy_in_prep ? prelude_partial_buf_ : cur_partial,
@@ -6100,7 +6159,8 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             const bool v013_want_base_1disp = use_v013_batch && !ve.is_looped && (rp.E == 128u) && (rp.K_top == 8u);
             const bool v014_want_base_1disp = v014_base_opt  && !ve.is_looped && (rp.E == 128u) && (rp.K_top == 8u);
             if ((use_v013_batch && (ve.is_looped || v013_want_base_1disp)) ||
-                (v014_small_gt && ve.is_looped) || v014_want_base_1disp) {
+                (v014_small_gt && ve.is_looped) ||
+                v014_want_base_1disp) {
                 if (ve.is_looped) {
                     const QuantWeightView& qd_mlp = pick_ctrl_down(core_off, 3u, lw);
                     const QuantWeightView& qg_mlp = pick_ctrl_gain(core_off, 3u, lw);
@@ -6178,7 +6238,8 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                     batch_dest_buf_.view(), batch_pair_buf_.view(),
                     batch_conv_attn_ptrs_.view(static_cast<uint64_t>(vi) * 256ULL, 256ULL),
                 };
-                stream_.dispatch_threadgroups(pl_v010_mix_route_part_slim_, total_rows, 1u, 1u, 288u, 1u, 1u,
+                stream_.dispatch_threadgroups(pl_v010_mix_route_part_slim_,
+                                              total_rows, 1u, 1u, 288u, 1u, 1u,
                                               mrs, 11u, &vp, sizeof(vp));
             } else {
                 BufferView mrb[27];
@@ -6558,7 +6619,6 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                     nlw.is_full_layer ? nlw.v_norm : nlw.attn_norm,
                 };
                 BufferView out_x[3] = {scratch_x_q_, scratch_x_k_, scratch_x_v_};
-                const uint32_t bm_u = v013_fuse_down ? v013_bm_down : 1u;
                 const BufferView next_partial = alt_partial();
                 const BufferView cm13[16] = {
                     cmb[0], cmb[1], cmb[2], cmb[3], cur_partial, next_partial,
@@ -6570,6 +6630,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                     want_inline_tap_p ? tap_bufs_[next_tap_slot] : batch_dummy_.view(),
                     batch_conv_mlp_ptrs_.view(static_cast<uint64_t>(vi) * 256ULL, 256ULL),
                 };
+                const uint32_t bm_u = v013_fuse_down ? v013_bm_down : 1u;
                 const MetalPipeline& pl_cm13 = (bm_u == 1u) ? pl_v013_batch_conv_next_mix_down_m1_
                                                             : pl_v013_batch_conv_next_mix_down_m2_;
                 stream_.dispatch_threadgroups(pl_cm13, (total_rows + bm_u - 1u) / bm_u,
@@ -6597,7 +6658,8 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                                       : (want_inline_tap_fin ? tap_bufs_[3] : batch_dummy_.view()),
                     batch_conv_mlp_ptrs_.view(static_cast<uint64_t>(vi) * 256ULL, 256ULL),
                 };
-                stream_.dispatch_threadgroups(pl_v010_conv_next_mix_slim_, total_rows, 1u, 1u, 288u, 1u, 1u,
+                stream_.dispatch_threadgroups(v015_r17_cm_u4 ? pl_v015_conv_next_mix_slim_u4_ : pl_v010_conv_next_mix_slim_,
+                                              total_rows, 1u, 1u, 288u, 1u, 1u,
                                               cms, 15u, &cp, sizeof(cp));
             } else if (use_v090_prep) {
                 const bool want_inline_pre = !is_last && mcfg.visits[vi + 1u].is_prelude_save;
@@ -8545,16 +8607,31 @@ void InklingEngine::step_solo_decode(std::vector<ActiveSequence>& active,
     const char* no_v014_http_env = std::getenv("DYNAMO_NO_V014_HTTP_FAST");
     const bool v014_http_fast    = !(no_v014_http_env != nullptr && no_v014_http_env[0] != '\0' &&
                                      std::strcmp(no_v014_http_env, "0") != 0);
+    const char* no_v015_http_env = std::getenv("DYNAMO_NO_V015_HTTP_FAST");
+    const bool v015_http_fast    = v014_http_fast &&
+                                   !(no_v015_http_env != nullptr && no_v015_http_env[0] != '\0' &&
+                                     std::strcmp(no_v015_http_env, "0") != 0);
+    uint32_t fast_ttft_min_prompt = 1536u;
+    if (const char* min_p_env = std::getenv("DYNAMO_V015_FAST_TTFT_MIN_PROMPT")) {
+        if (min_p_env[0] != '\0') {
+            fast_ttft_min_prompt = static_cast<uint32_t>(std::strtoul(min_p_env, nullptr, 10));
+        }
+    }
+    const uint32_t uncached_prompt =
+        (seq.prompt_len > seq.rm.cached_tokens) ? (seq.prompt_len - seq.rm.cached_tokens) : 0u;
+    const bool allow_fast_ttft_r2 = v014_http_fast && (!v015_http_fast || uncached_prompt >= fast_ttft_min_prompt);
     bool fast_ttft_step = false;
 
     if (spec_active && rem_tokens > 1u && rem_ctx > 2u) {
-        // v0.14.0 Fast First-Visible-Token (`!DYNAMO_NO_V014_HTTP_FAST`):
+        // v0.14.0/v0.15.0 Fast First-Visible-Token (`!DYNAMO_NO_V014_HTTP_FAST`, thresholded in v0.15.0):
         // Chat prompts end on `<|end_message|>` (no generation prompt), so prefill emits invisible
-        // `<|message_model|>` (200001). Instead of stalling TTFT ~30 ms behind DFlash2 2048-tok
-        // ingest + K=7 draft + R=8 verify + deferred emit, speculate the 1-token structural opener
-        // (`<|content_thinking|>`) at R=2 (exact 0-bit-diff!), keep DFlash2
-        // ingest + snapshot deferred to Step 2, and emit the first visible token immediately (~14 ms)!
-        if (v014_http_fast && !seq.visible_token_emitted &&
+        // `<|message_model|>` (200001). On long uncached prompts (>= 1536 tokens, e.g. 4K/16K), speculate
+        // `<|content_thinking|>` at R=2 (exact 0-bit-diff!) while keeping DFlash2 ingest + snapshot deferred
+        // past TTFT (~-31 ms TTFT). On short prompts (< 1536 tokens: 128/GSM8K/1K), DFlash2 ingest is tiny
+        // (~1-2 ms with v0.15.0 batched ingest), so running full K=7 draft + R=8 verify at Step 1 WITH
+        // immediate TTFT flush (`need_immediate_ttft = true`) eliminates deferred ingest + extra R=2 step
+        // from `decode_s` (+8..15 tok/s on 128/GSM8K/1K!). Rollback via `DYNAMO_NO_V015_HTTP_FAST=1`.
+        if (allow_fast_ttft_r2 && !seq.visible_token_emitted &&
             seq.rm.completion_tokens == 1u && seq.cur_tok == kTokMsgModel) {
             // Live-verified on Inkling-2-Mini: ALL reasoning_effort levels (including "none") emit
             // `<|message_model|><|content_thinking|>` first! Speculating kTokContentThinking at R=2

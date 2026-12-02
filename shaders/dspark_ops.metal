@@ -19911,3 +19911,306 @@ kernel void dsb_v014_loop_gf_y_nax_bn64_dual_m16(
     }
 }
 
+
+
+// ============================================================================
+// 25. v0.15.0 Fast-Batch `R=17..64` (B=16) Overhead Collapse (Strict 0-Diff!)
+//     - 25a: `dsb_v015_conv_next_mix_slim_u4` (288T 1-pass uint4 + 1-pass Q=3 base/loop, PROVEN -0.33ms R=40 / -0.18ms R=48, diffs=0)
+//     - 25b: `dsb_v015_loop_norm_288_f32_u4` (288T 1-pass uint4 FP32 norm, 0-bit-diff!)
+// ============================================================================
+
+// 25a. 16-Byte `uint4` Single-Pass (`288 * 8 = 2304` exact) + 1-Pass `Q=3` `conv_next_mix_slim_u4` (48 visits, diffs=0).
+kernel void dsb_v015_conv_next_mix_slim_u4(
+    device const ushort*          moe_out       [[buffer(0)]],
+    device const ushort*          mlp_sconv_w   [[buffer(1)]],
+    device const ushort*          attn_out      [[buffer(2)]],
+    device ushort*                blocks        [[buffer(3)]],
+    device ushort*                partial       [[buffer(4)]],
+    device const float*           next_attn_q   [[buffer(5)]],
+    device const ushort*          b6            [[buffer(6)]],
+    device ushort*                b7            [[buffer(7)]],
+    device ushort*                b8            [[buffer(8)]],
+    device ushort*                out_xq        [[buffer(9)]],
+    device ushort*                out_xk        [[buffer(10)]],
+    device ushort*                out_xv        [[buffer(11)]],
+    device ushort*                extra_pre     [[buffer(12)]],
+    device ushort*                extra_tap     [[buffer(13)]],
+    device const DsbConvRingPtrs* ring_ptrs     [[buffer(14)]],
+    constant DsbBatchVisitParams& p             [[buffer(15)]],
+    uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]]) {
+
+    if (t >= min(p.B, 64u)) return;
+    const uint D = p.D, B = p.B, c = tid << 3u;
+    const bool valid = (c + 8u <= D);
+    const long pp = long(p.pos[t]);
+    const bool is_first   = (p.flags & 4u) != 0u;
+    const bool spec_mode  = (p.flags & 256u) != 0u;
+    const bool wr_pre     = (p.flags & 1024u) != 0u;
+    const bool wr_tap_p   = (p.flags & 2048u) != 0u;
+    const bool wr_tap_fin = (p.flags & 4096u) != 0u;
+    const uint ring_idx   = spec_mode ? ((p.spec_stream_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : min(t, 15u);
+    const uint local_idx  = spec_mode ? ((p.spec_local_bits[t >> 3] >> ((t & 7u) * 4u)) & 0xFu) : 0u;
+    device ushort* ring   = ring_ptrs->ring[ring_idx];
+
+    threadgroup float part[24 * 16];
+    threadgroup float red[32];
+
+    float4 pn_lo = float4(0.0f), pn_hi = float4(0.0f);
+    uint4  blk_u4[5];
+    const uint rp_cur = uint(pp) % p.Rr;
+    if (valid) {
+        const ulong idx = ulong(t) * D + c;
+        const uint4 cur_u4 = *reinterpret_cast<device const uint4*>(moe_out + idx);
+        const float4 cur_lo = dsb_u2_to_f4(cur_u4.xy), cur_hi = dsb_u2_to_f4(cur_u4.zw);
+        float4 acc_lo = float4(0.0f), acc_hi = float4(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (uint l = 0u; l < 4u; ++l) {
+            const long q = pp - long(l);
+            float4 xlo = float4(0.0f), xhi = float4(0.0f);
+            if (l == 0u) { xlo = cur_lo; xhi = cur_hi; }
+            else if (l <= local_idx) {
+                const uint4 vu = *reinterpret_cast<device const uint4*>(moe_out + ulong(t - l) * D + c);
+                xlo = dsb_u2_to_f4(vu.xy); xhi = dsb_u2_to_f4(vu.zw);
+            } else if (q >= 0) {
+                const uint4 vu = *reinterpret_cast<device const uint4*>(ring + ulong(uint(q) % p.Rr) * D + c);
+                xlo = dsb_u2_to_f4(vu.xy); xhi = dsb_u2_to_f4(vu.zw);
+            }
+            const uint4 wu = *reinterpret_cast<device const uint4*>(mlp_sconv_w + ulong(l) * D + c);
+            acc_lo = fma(dsb_u2_to_f4(wu.xy), xlo, acc_lo);
+            acc_hi = fma(dsb_u2_to_f4(wu.zw), xhi, acc_hi);
+        }
+        const float4 mc_lo = dsb_rA4((acc_lo + cur_lo) * p.cscale);
+        const float4 mc_hi = dsb_rA4((acc_hi + cur_hi) * p.cscale);
+        const uint4 a_u4   = *reinterpret_cast<device const uint4*>(attn_out + idx);
+        const uint4 po_u4  = *reinterpret_cast<device const uint4*>(partial + idx);
+        if (is_first) {
+            *reinterpret_cast<device uint4*>(blocks + (ulong(p.N_blocks) * B + t) * D + c) = po_u4;
+            if (p.N_blocks < 5u) blk_u4[p.N_blocks] = po_u4;
+            pn_lo = dsb_rA4(dsb_u2_to_f4(a_u4.xy) + mc_lo);
+            pn_hi = dsb_rA4(dsb_u2_to_f4(a_u4.zw) + mc_hi);
+        } else {
+            pn_lo = dsb_rA4((dsb_u2_to_f4(po_u4.xy) + dsb_u2_to_f4(a_u4.xy)) + mc_lo);
+            pn_hi = dsb_rA4((dsb_u2_to_f4(po_u4.zw) + dsb_u2_to_f4(a_u4.zw)) + mc_hi);
+        }
+        const uint4 pn_u4 = uint4(dsb_f4_to_u2(pn_lo), dsb_f4_to_u2(pn_hi));
+        *reinterpret_cast<device uint4*>(partial + idx) = pn_u4;
+        if (wr_pre)   *reinterpret_cast<device uint4*>(extra_pre + idx) = pn_u4;
+        if (wr_tap_p) *reinterpret_cast<device uint4*>(extra_tap + idx) = pn_u4;
+        if ((p.flags & 1u) != 0u) *reinterpret_cast<device uint4*>(ring + ulong(rp_cur) * D + c) = cur_u4;
+    }
+    if (p.Q == 0u) return;
+
+    const uint next_nb = p.next_nb;
+    const uint NS = next_nb + 1u;
+    for (uint n = 0u; n < next_nb; ++n) {
+        const uint4 bu = (is_first && n == p.N_blocks && n < 5u)
+            ? blk_u4[n]
+            : (valid ? *reinterpret_cast<device const uint4*>(blocks + (ulong(n) * B + t) * D + c) : uint4(0u));
+        if (n < 5u) blk_u4[n] = bu;
+        const float4 xlo = dsb_u2_to_f4(bu.xy), xhi = dsb_u2_to_f4(bu.zw);
+        const float s = simd_sum(dot(xlo, xlo) + dot(xhi, xhi));
+        if (lane == 0u) part[n * 16u + sg] = s;
+    }
+    {
+        const float s = simd_sum(dot(pn_lo, pn_lo) + dot(pn_hi, pn_hi));
+        if (lane == 0u) part[next_nb * 16u + sg] = s;
+    }
+    for (uint q = 0u; q < p.Q; ++q) {
+        device const float* qr = next_attn_q + ulong(q) * D;
+        const float4 qlo = valid ? *reinterpret_cast<device const float4*>(qr + c)      : float4(0.0f);
+        const float4 qhi = valid ? *reinterpret_cast<device const float4*>(qr + c + 4u) : float4(0.0f);
+        for (uint n = 0u; n < next_nb; ++n) {
+            const uint4 bu = (n < 5u) ? blk_u4[n] : (valid ? *reinterpret_cast<device const uint4*>(blocks + (ulong(n) * B + t) * D + c) : uint4(0u));
+            const float s = simd_sum(dot(qlo, dsb_u2_to_f4(bu.xy)) + dot(qhi, dsb_u2_to_f4(bu.zw)));
+            if (lane == 0u) part[(NS + q * NS + n) * 16u + sg] = s;
+        }
+        const float sp = simd_sum(dot(qlo, pn_lo) + dot(qhi, pn_hi));
+        if (lane == 0u) part[(NS + q * NS + next_nb) * 16u + sg] = sp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u) {
+        if (lane < 8u) {
+            const bool ok = lane < NS;
+            float sq = 0.0f;
+            if (ok) { for (uint s = 0u; s < nsg; ++s) sq += part[lane * 16u + s]; }
+            red[24u + lane] = ok ? precise::rsqrt(sq / float(D) + p.src_eps) : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint q = 0u; q < p.Q; ++q) {
+            if (lane < 8u) {
+                const bool ok = lane < NS;
+                float dt = 0.0f;
+                if (ok) { for (uint s = 0u; s < nsg; ++s) dt += part[(NS + q * NS + lane) * 16u + s]; }
+                const float wn = red[24u + lane];
+                const float l = ok ? (dt * wn) : -INFINITY;
+                float mx = max(l, simd_shuffle_xor(l, ushort(1)));
+                mx = max(mx, simd_shuffle_xor(mx, ushort(2)));
+                mx = max(mx, simd_shuffle_xor(mx, ushort(4)));
+                const float ex = ok ? precise::exp(l - mx) : 0.0f;
+                float se = ex + simd_shuffle_xor(ex, ushort(1));
+                se += simd_shuffle_xor(se, ushort(2));
+                se += simd_shuffle_xor(se, ushort(4));
+                red[q * 8u + lane] = ok ? (precise::divide(ex, se) * wn) : 0.0f;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool next_is_looped = (p.flags & 128u) != 0u;
+    if (p.Q == 1u) {
+        float4 alo = float4(0.0f), ahi = float4(0.0f);
+        for (uint n = 0u; n < next_nb; ++n) {
+            const float cf = red[n];
+            const uint4 bu = (n < 5u) ? blk_u4[n] : (valid ? *reinterpret_cast<device const uint4*>(blocks + (ulong(n) * B + t) * D + c) : uint4(0u));
+            alo = fma(float4(cf), dsb_u2_to_f4(bu.xy), alo);
+            ahi = fma(float4(cf), dsb_u2_to_f4(bu.zw), ahi);
+        }
+        {
+            const float cf = red[next_nb];
+            alo = fma(float4(cf), pn_lo, alo);
+            ahi = fma(float4(cf), pn_hi, ahi);
+        }
+        if (next_is_looped) {
+            if (valid) {
+                device float* dest_f32 = reinterpret_cast<device float*>(b7) + ulong(t) * D;
+                *reinterpret_cast<device float4*>(dest_f32 + c)      = alo;
+                *reinterpret_cast<device float4*>(dest_f32 + c + 4u) = ahi;
+            }
+            const float sd = simd_sum(valid ? (dot(alo, alo) + dot(ahi, ahi)) : 0.0f);
+            if (lane == 0u) part[sg] = sd;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = 0.0f;
+            for (uint s = 0u; s < nsg; ++s) tot += part[s];
+            const float wd = precise::rsqrt(tot / float(D) + p.src_eps);
+            if (valid) {
+                *reinterpret_cast<device uint4*>(b8 + ulong(t) * D + c) = uint4(dsb_f4_to_u2(alo * wd), dsb_f4_to_u2(ahi * wd));
+            }
+        } else {
+            const float sd = simd_sum(valid ? (dot(alo, alo) + dot(ahi, ahi)) : 0.0f);
+            if (lane == 0u) part[sg] = sd;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float tot = 0.0f;
+            for (uint s = 0u; s < nsg; ++s) tot += part[s];
+            const float inv = precise::rsqrt(tot / float(D) + p.eps);
+            if (valid) {
+                const uint4 wu = *reinterpret_cast<device const uint4*>(b6 + c);
+                const uint4 ou = uint4(dsb_f4_to_u2(alo * inv * dsb_u2_to_f4(wu.xy)),
+                                       dsb_f4_to_u2(ahi * inv * dsb_u2_to_f4(wu.zw)));
+                *reinterpret_cast<device uint4*>(out_xq + ulong(t) * D + c) = ou;
+                if (wr_tap_fin) *reinterpret_cast<device uint4*>(extra_tap + ulong(t) * D + c) = ou;
+            }
+        }
+    } else {
+        // Single-pass Q=3 for BOTH looped and base visits (1 barrier vs 3, 1 blocks pass vs 3!)
+        float4 a0_lo = float4(0.0f), a0_hi = float4(0.0f);
+        float4 a1_lo = float4(0.0f), a1_hi = float4(0.0f);
+        float4 a2_lo = float4(0.0f), a2_hi = float4(0.0f);
+        for (uint n = 0u; n < next_nb; ++n) {
+            const float c0 = red[n], c1 = red[8u + n], c2 = red[16u + n];
+            const uint4 bu = (n < 5u) ? blk_u4[n] : (valid ? *reinterpret_cast<device const uint4*>(blocks + (ulong(n) * B + t) * D + c) : uint4(0u));
+            const float4 xlo = dsb_u2_to_f4(bu.xy), xhi = dsb_u2_to_f4(bu.zw);
+            a0_lo = fma(float4(c0), xlo, a0_lo); a0_hi = fma(float4(c0), xhi, a0_hi);
+            a1_lo = fma(float4(c1), xlo, a1_lo); a1_hi = fma(float4(c1), xhi, a1_hi);
+            a2_lo = fma(float4(c2), xlo, a2_lo); a2_hi = fma(float4(c2), xhi, a2_hi);
+        }
+        {
+            const float c0 = red[next_nb], c1 = red[8u + next_nb], c2 = red[16u + next_nb];
+            a0_lo = fma(float4(c0), pn_lo, a0_lo); a0_hi = fma(float4(c0), pn_hi, a0_hi);
+            a1_lo = fma(float4(c1), pn_lo, a1_lo); a1_hi = fma(float4(c1), pn_hi, a1_hi);
+            a2_lo = fma(float4(c2), pn_lo, a2_lo); a2_hi = fma(float4(c2), pn_hi, a2_hi);
+        }
+        const float sd0 = simd_sum(valid ? (dot(a0_lo, a0_lo) + dot(a0_hi, a0_hi)) : 0.0f);
+        const float sd1 = simd_sum(valid ? (dot(a1_lo, a1_lo) + dot(a1_hi, a1_hi)) : 0.0f);
+        const float sd2 = simd_sum(valid ? (dot(a2_lo, a2_lo) + dot(a2_hi, a2_hi)) : 0.0f);
+        if (lane == 0u) {
+            part[0u * 16u + sg] = sd0;
+            part[1u * 16u + sg] = sd1;
+            part[2u * 16u + sg] = sd2;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+        for (uint s = 0u; s < nsg; ++s) {
+            t0 += part[0u * 16u + s];
+            t1 += part[1u * 16u + s];
+            t2 += part[2u * 16u + s];
+        }
+        if (valid) {
+            if (next_is_looped) {
+                device float* d0 = reinterpret_cast<device float*>(b7) + (0ul * B + t) * D;
+                device float* d1 = reinterpret_cast<device float*>(b7) + (1ul * B + t) * D;
+                device float* d2 = reinterpret_cast<device float*>(b7) + (2ul * B + t) * D;
+                *reinterpret_cast<device float4*>(d0 + c) = a0_lo; *reinterpret_cast<device float4*>(d0 + c + 4u) = a0_hi;
+                *reinterpret_cast<device float4*>(d1 + c) = a1_lo; *reinterpret_cast<device float4*>(d1 + c + 4u) = a1_hi;
+                *reinterpret_cast<device float4*>(d2 + c) = a2_lo; *reinterpret_cast<device float4*>(d2 + c + 4u) = a2_hi;
+                const float w0 = precise::rsqrt(t0 / float(D) + p.src_eps);
+                const float w1 = precise::rsqrt(t1 / float(D) + p.src_eps);
+                const float w2 = precise::rsqrt(t2 / float(D) + p.src_eps);
+                *reinterpret_cast<device uint4*>(b8 + (0ul * B + t) * D + c) = uint4(dsb_f4_to_u2(a0_lo * w0), dsb_f4_to_u2(a0_hi * w0));
+                *reinterpret_cast<device uint4*>(b8 + (1ul * B + t) * D + c) = uint4(dsb_f4_to_u2(a1_lo * w1), dsb_f4_to_u2(a1_hi * w1));
+                *reinterpret_cast<device uint4*>(b8 + (2ul * B + t) * D + c) = uint4(dsb_f4_to_u2(a2_lo * w2), dsb_f4_to_u2(a2_hi * w2));
+            } else {
+                const float i0 = precise::rsqrt(t0 / float(D) + p.eps);
+                const float i1 = precise::rsqrt(t1 / float(D) + p.eps);
+                const float i2 = precise::rsqrt(t2 / float(D) + p.eps);
+                const uint4 w0u = *reinterpret_cast<device const uint4*>(b6 + c);
+                const uint4 w1u = *reinterpret_cast<device const uint4*>((device const ushort*)b7 + c);
+                const uint4 w2u = *reinterpret_cast<device const uint4*>((device const ushort*)b8 + c);
+                const ulong oidx = ulong(t) * D + c;
+                const uint4 o0 = uint4(dsb_f4_to_u2(a0_lo * i0 * dsb_u2_to_f4(w0u.xy)), dsb_f4_to_u2(a0_hi * i0 * dsb_u2_to_f4(w0u.zw)));
+                *reinterpret_cast<device uint4*>(out_xq + oidx) = o0;
+                *reinterpret_cast<device uint4*>(out_xk + oidx) = uint4(dsb_f4_to_u2(a1_lo * i1 * dsb_u2_to_f4(w1u.xy)), dsb_f4_to_u2(a1_hi * i1 * dsb_u2_to_f4(w1u.zw)));
+                *reinterpret_cast<device uint4*>(out_xv + oidx) = uint4(dsb_f4_to_u2(a2_lo * i2 * dsb_u2_to_f4(w2u.xy)), dsb_f4_to_u2(a2_hi * i2 * dsb_u2_to_f4(w2u.zw)));
+                if (wr_tap_fin) *reinterpret_cast<device uint4*>(extra_tap + oidx) = o0;
+            }
+        }
+    }
+}
+
+// 25b. Single-Pass 16-Byte `uint4` 288T FP32 `loop_norm_288_f32_u4` (24 S=3 tail calls, 0-bit-diff!).
+//      Grid: `(R, S, 1)`, 288T (9 SGs).
+kernel void dsb_v015_loop_norm_288_f32_u4(
+    device const float*  y_ws  [[buffer(0)]],
+    device const float*  ss_ws [[buffer(1)]],
+    device const ushort* nw0   [[buffer(2)]],
+    device const ushort* nw1   [[buffer(3)]],
+    device const ushort* nw2   [[buffer(4)]],
+    device ushort*       x0    [[buffer(5)]],
+    device ushort*       x1    [[buffer(6)]],
+    device ushort*       x2    [[buffer(7)]],
+    constant DsbLoopParams& p  [[buffer(8)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
+
+    const uint r = tg.x, s = tg.y, R = min(p.B, 64u);
+    if (r >= R || s >= p.S) return;
+    const uint D = p.D, c = tid << 3u;
+    const uint ntx = (p.pad[1] > 0u) ? p.pad[1] : ((D + 31u) / 32u);
+
+    threadgroup float inv_tg[1];
+    if (sg == 0u) {
+        float t = 0.0f;
+        device const float* sr = ss_ws + (ulong(s) * R + r) * ntx;
+        for (uint q = lane; q < ntx; q += 32u) t += sr[q];
+        t = simd_sum(t);
+        if (lane == 0u) inv_tg[0] = precise::rsqrt(t / float(D) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (c + 8u <= D) {
+        const float4 inv = float4(inv_tg[0]);
+        device const ushort* nw = (s == 0u) ? nw0 : ((s == 1u) ? nw1 : nw2);
+        device ushort*       xo = (s == 0u) ? x0  : ((s == 1u) ? x1  : x2);
+        device const float*  yr = y_ws + (ulong(s) * R + r) * D + c;
+        const float4 y0 = *reinterpret_cast<device const float4*>(yr);
+        const float4 y1 = *reinterpret_cast<device const float4*>(yr + 4u);
+        const uint4  wu = *reinterpret_cast<device const uint4*>(nw + c);
+        *reinterpret_cast<device uint4*>(xo + ulong(r) * D + c) =
+            uint4(dsb_f4_to_u2(y0 * inv * dsb_u2_to_f4(wu.xy)),
+                  dsb_f4_to_u2(y1 * inv * dsb_u2_to_f4(wu.zw)));
+    }
+}
+
+

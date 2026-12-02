@@ -141,6 +141,7 @@ class DFlash2Drafter {
 public:
     static constexpr uint32_t kMaxLayers     = 8;
     static constexpr uint32_t kMaxBlockRows  = 64; // anchor + draft tokens across solo K<=15 or B<=16 (M_tot<=64)
+    static constexpr uint32_t kMaxLargeIngestRows = 4864; // v0.15.0 batched large-prompt ingest cap (c=16 waves!)
     static constexpr uint32_t kKvRingCap     = 2112; // >= sliding_window(2048) + kMaxBlockRows(64)
     static constexpr uint32_t kTop16Chunks   = 64;
     static constexpr uint32_t kMaxSplits     = 16;
@@ -202,9 +203,15 @@ public:
     // Encode DFlash2 tap ingest (`tap_bufs -> fc -> hidden_norm -> 5x k_proj/v_proj -> RoPE -> ring KV`).
     void encode_ingest(MetalCommandStream& s, const DFlashIngestDispatch& p);
 
-    // Encode batched multi-stream DFlash2 tap ingest (`sum(num_commit) <= 64`, 1 weight pass instead of B!).
+    // Encode batched multi-stream DFlash2 tap ingest (`sum(num_commit) <= 64`, or `<= 4864` in v0.15.0!).
     void encode_ingest_batch(MetalCommandStream& s, const DFlashBatchedIngestDispatch& p);
     bool has_batch_ingest() const noexcept { return has_batch_ingest_; }
+    bool has_large_batch_ingest() const noexcept { return has_v015_large_batch_ingest_; }
+    BufferView slot_kv_slab_view(uint32_t slot_idx) const noexcept {
+        return (slot_idx < kv_slots_.size() && kv_slots_[slot_idx].allocated)
+            ? kv_slots_[slot_idx].kv_slab.view()
+            : BufferView{};
+    }
 
     // Encode full DFlash2 block-diffusion draft pass + unembed + CandidateSelector in ONE CB!
     void encode_draft(MetalCommandStream& s, const DFlashDraftDispatch& p);
@@ -295,6 +302,9 @@ private:
     void encode_draft_batched_impl(MetalCommandStream& s,
                                    const DFlashBatchedDraftDispatch& p,
                                    const DFlashTreeConfig* tree_cfg);
+
+    void encode_ingest_batch_large(MetalCommandStream& s,
+                                   const DFlashBatchedIngestDispatch& p);
 
     void encode_unembed_head(MetalCommandStream& s,
                              const BufferView& h_rows,
@@ -502,6 +512,17 @@ private:
     MetalPipeline pl_v014_unembed_fp8_nax_direct_m64_static_;
     MetalPipeline pl_v014_unembed_fp8_simt_m8_p1_;
     bool          has_v014_df_opt_    = false;
+    // v0.15.0 DFlash2 large-prompt batched ingest kernels (total_rows <= 4864, 12d L2-hot, strict 0-bit-diff!)
+    MetalPipeline pl_v015_concat_fc_int8_t32x64w2_batch_;
+    MetalPipeline pl_v015_linear_nax_int8_t32x64w2_swz_;
+    MetalPipeline pl_v015_write_kv_1layer_batch_large_;
+    bool          has_v015_large_batch_ingest_ = false;
+    MetalPipeline pl_v015_ln_kp_int8_8sg_bk768_;
+    MetalPipeline pl_v015_pcn_ss_nvfp4_h64_m32_bn32_;
+    MetalPipeline pl_v015_swiglu_nvfp4_m32_k2_;
+    MetalPipeline pl_v015_attn_single_q16_v2_3tg_half_;
+    MetalPipeline pl_v015_attn_fused_q16_v2_3tg_half_;
+    bool          has_v015_df_opt_ = false;
     MetalPipeline pl_concat_fc_int8_ss_;
     MetalPipeline pl_ingest_kv_norm_rope_all5_nvfp4_h16_;
     MetalPipeline pl_ingest_kv_norm_proj_all5_nvfp4_h16_;
