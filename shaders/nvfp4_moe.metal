@@ -4745,3 +4745,666 @@ kernel void NAME(device const ushort*            mid_in     [[buffer(0)]],      
 
 DEFINE_NV_W2_V012(nv_moe_w2_union_v012_r4, 4u)
 DEFINE_NV_W2_V012(nv_moe_w2_union_v012_r8, 8u)
+
+// ============================================================================
+// 10. v0.13.0 c=1 NVFP4 R=1 (hoisted aligned P=1 & P=2) & R=5..8 98d Exact Union (Q=1..8 branchless!)
+//     STRICT 0-BIT-DIFF vs `nv_moe_w13_situ_r1` / `nv_moe_w2_r1`!
+// ============================================================================
+kernel void nv_moe_w13_situ_r1_v013_p1(device const ushort*    x          [[buffer(0)]],
+                                       device const int*       expert_ids [[buffer(1)]],
+                                       device const float*     expert_wts [[buffer(2)]],
+                                       device const uchar*     w13        [[buffer(3)]],
+                                       device const uchar*     s13        [[buffer(4)]],
+                                       device const float*     amax13     [[buffer(5)]],
+                                       device ushort*          mid_out    [[buffer(6)]],
+                                       constant MoeSimtParams& p          [[buffer(7)]],
+                                       uint2 tg   [[threadgroup_position_in_grid]],
+                                       uint  sg   [[simdgroup_index_in_threadgroup]],
+                                       uint  nsg  [[simdgroups_per_threadgroup]],
+                                       uint  lane [[thread_index_in_simdgroup]]) {
+    const uint slot = tg.x;
+    if (slot >= p.topk) return;
+    const int  eid = expert_ids[slot];
+    const uint H   = p.hidden_size;
+    const uint I   = p.inter_size;
+    const uint r   = tg.y * (nsg * 4u) + sg * 4u + (lane >> 3);
+    const uint li  = lane & 7u;
+    if (eid < 0 || uint(eid) >= p.num_experts) {
+        if (li == 0u && r < I) mid_out[ulong(slot) * I + r] = 0u;
+        return;
+    }
+    if (r >= I) return;
+
+    const bool  x_a16     = (p.flags & 4u) != 0u;
+    const bool  amax_pair = (p.flags & 16u) != 0u;
+    const uint  e         = uint(eid);
+    const uint  nc32      = H >> 5;
+    const uint  nb16      = H >> 4;
+    const ulong roww      = ulong(nb16) * 8ul;
+    const bool  w_a16     = ((p.flags & 8u) != 0u) && ((H & 31u) == 0u);
+    const bool  s_even    = ((ulong(s13) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+    const ulong rg        = ulong(e) * 2ul * I + r;
+    device const uchar* wg  = w13 + rg * roww;
+    device const uchar* wu  = w13 + (rg + I) * roww;
+    device const uchar* sgp = s13 + rg * nb16;
+    device const uchar* sup = s13 + (rg + I) * nb16;
+
+    float ag = 0.0f, au = 0.0f;
+    if (x_a16 && w_a16 && s_even) {
+        if (li < nc32) {
+            uint4  wg4 = *(device const uint4*)(wg + li * 16u);
+            uint4  wu4 = *(device const uint4*)(wu + li * 16u);
+            ushort sg2 = *(device const ushort*)(sgp + li * 2u);
+            ushort su2 = *(device const ushort*)(sup + li * 2u);
+            device const uint4* x4 = (device const uint4*)x;
+            for (uint c = li; c < nc32; c += NV_LG8) {
+                const uint4  wg_c = wg4; const uint4  wu_c = wu4;
+                const ushort sg_c = sg2; const ushort su_c = su2;
+                const uint cn = c + NV_LG8;
+                if (cn < nc32) {
+                    wg4 = *(device const uint4*)(wg + cn * 16u);
+                    wu4 = *(device const uint4*)(wu + cn * 16u);
+                    sg2 = *(device const ushort*)(sgp + cn * 2u);
+                    su2 = *(device const ushort*)(sup + cn * 2u);
+                }
+                const uint c4 = c * 4u;
+                float4 xa0, xa1, xb0, xb1, w0, w1, w2v, w3v;
+                bf_unpack8_f4(x4[c4 + 0u], xa0, xa1);
+                bf_unpack8_f4(x4[c4 + 1u], xb0, xb1);
+                nv_unpack8_f4(wg_c.x, w0, w1); nv_unpack8_f4(wg_c.y, w2v, w3v);
+                ag = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg_c & 0xFFu), xa0, xa1, xb0, xb1, ag);
+                nv_unpack8_f4(wu_c.x, w0, w1); nv_unpack8_f4(wu_c.y, w2v, w3v);
+                au = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su_c & 0xFFu), xa0, xa1, xb0, xb1, au);
+
+                bf_unpack8_f4(x4[c4 + 2u], xa0, xa1);
+                bf_unpack8_f4(x4[c4 + 3u], xb0, xb1);
+                nv_unpack8_f4(wg_c.z, w0, w1); nv_unpack8_f4(wg_c.w, w2v, w3v);
+                ag = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg_c >> 8), xa0, xa1, xb0, xb1, ag);
+                nv_unpack8_f4(wu_c.z, w0, w1); nv_unpack8_f4(wu_c.w, w2v, w3v);
+                au = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su_c >> 8), xa0, xa1, xb0, xb1, au);
+            }
+        }
+    } else {
+        for (uint c = li; c < nc32; c += NV_LG8) {
+            const uint4  wg4 = nv_load_w16(wg + c * 16u, w_a16);
+            const uint4  wu4 = nv_load_w16(wu + c * 16u, w_a16);
+            const ushort sg2 = nv_load_s2(sgp + c * 2u, s_even);
+            const ushort su2 = nv_load_s2(sup + c * 2u, s_even);
+            float4 xa0, xa1, xb0, xb1, w0, w1, w2v, w3v;
+            bf_unpack8_f4(bf_load8(x + (4u * c + 0u) * 8u, x_a16), xa0, xa1);
+            bf_unpack8_f4(bf_load8(x + (4u * c + 1u) * 8u, x_a16), xb0, xb1);
+            nv_unpack8_f4(wg4.x, w0, w1); nv_unpack8_f4(wg4.y, w2v, w3v);
+            ag = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg2 & 0xFFu), xa0, xa1, xb0, xb1, ag);
+            nv_unpack8_f4(wu4.x, w0, w1); nv_unpack8_f4(wu4.y, w2v, w3v);
+            au = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su2 & 0xFFu), xa0, xa1, xb0, xb1, au);
+
+            bf_unpack8_f4(bf_load8(x + (4u * c + 2u) * 8u, x_a16), xa0, xa1);
+            bf_unpack8_f4(bf_load8(x + (4u * c + 3u) * 8u, x_a16), xb0, xb1);
+            nv_unpack8_f4(wg4.z, w0, w1); nv_unpack8_f4(wg4.w, w2v, w3v);
+            ag = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(sg2 >> 8), xa0, xa1, xb0, xb1, ag);
+            nv_unpack8_f4(wu4.z, w0, w1); nv_unpack8_f4(wu4.w, w2v, w3v);
+            au = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(su2 >> 8), xa0, xa1, xb0, xb1, au);
+        }
+    }
+    if (((H & 16u) != 0u) && (li == 0u)) {
+        const uint u = nc32 * 2u;
+        const uint4 x0 = bf_load8(x + u * 16u,      x_a16);
+        const uint4 x1 = bf_load8(x + u * 16u + 8u, x_a16);
+        ag = nv_dot16_u2(nv_load_w8(wg + u * 8u, false), nv_e4m3_scale_folded(sgp[u]), x0, x1, ag);
+        au = nv_dot16_u2(nv_load_w8(wu + u * 8u, false), nv_e4m3_scale_folded(sup[u]), x0, x1, au);
+    }
+    ag = nv_reduce8(ag);
+    au = nv_reduce8(au);
+    if (li == 0u) {
+        const float gs_g = nv_global_scale(amax13[amax_pair ? (2u * e) : e], p.outer_denom);
+        const float gs_u = nv_global_scale(amax13[amax_pair ? (2u * e + 1u) : e], p.outer_denom);
+        mid_out[ulong(slot) * I + r] = ink_situ_bf16(ag * gs_g, au * gs_u, expert_wts[slot], p.gate_cap, p.up_cap);
+    }
+}
+
+kernel void nv_moe_w2_r1_v013(device const ushort*            mid_in     [[buffer(0)]],
+                              device const int*               expert_ids [[buffer(1)]],
+                              device const uchar*             w2         [[buffer(2)]],
+                              device const uchar*             s2         [[buffer(3)]],
+                              device const float*             amax2      [[buffer(4)]],
+                              coherent(device) device ushort* y_pair     [[buffer(5)]],
+                              device atomic_uint*             tile_ctr   [[buffer(6)]],
+                              device ushort*                  out_moe    [[buffer(7)]],
+                              device const ushort*            sconv_w    [[buffer(8)]],
+                              device ushort*                  conv_ring  [[buffer(9)]],
+                              device const ushort*            attn_out   [[buffer(10)]],
+                              device ushort*                  blocks     [[buffer(11)]],
+                              device ushort*                  partial    [[buffer(12)]],
+                              constant MoeSimtParams&         p          [[buffer(13)]],
+                              uint2 tg   [[threadgroup_position_in_grid]],
+                              uint  tid  [[thread_index_in_threadgroup]],
+                              uint  sg   [[simdgroup_index_in_threadgroup]],
+                              uint  lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint s_last;
+    const uint slot = tg.x;
+    if (slot >= p.topk) return;
+    const int  eid = expert_ids[slot];
+    const uint H   = p.hidden_size;
+    const uint I   = p.inter_size;
+    const uint g   = sg * 4u + (lane >> 3);
+    const uint li  = lane & 7u;
+    const uint n0  = tg.y * 32u + g * 2u;
+    const uint n1  = n0 + 1u;
+
+    if (eid >= 0 && uint(eid) < p.num_experts) {
+        if (n0 < H) {
+            const bool  m_a16  = (p.flags & 4u) != 0u;
+            const bool  has1   = (n1 < H);
+            const uint  e      = uint(eid);
+            const uint  nc32   = I >> 5;
+            const uint  nb16   = I >> 4;
+            const ulong roww   = ulong(nb16) * 8ul;
+            const bool  w_a16  = ((p.flags & 8u) != 0u) && ((I & 31u) == 0u);
+            const bool  s_even = ((ulong(s2) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+            const ulong rn0    = ulong(e) * H + n0;
+            device const ushort* mr  = mid_in + ulong(slot) * I;
+            device const uchar*  wr0 = w2 + rn0 * roww;
+            device const uchar*  sr0 = s2 + rn0 * nb16;
+
+            float acc0 = 0.0f, acc1 = 0.0f;
+            if (m_a16 && w_a16 && s_even && has1) {
+                if (li < nc32) {
+                    device const uchar* wr1 = wr0 + roww;
+                    device const uchar* sr1 = sr0 + nb16;
+                    uint4  w0c = *(device const uint4*)(wr0 + li * 16u);
+                    ushort s0c = *(device const ushort*)(sr0 + li * 2u);
+                    uint4  w1c = *(device const uint4*)(wr1 + li * 16u);
+                    ushort s1c = *(device const ushort*)(sr1 + li * 2u);
+                    device const uint4* m4 = (device const uint4*)mr;
+                    for (uint c = li; c < nc32; c += NV_LG8) {
+                        const uint4  a_w0 = w0c, a_w1 = w1c;
+                        const ushort a_s0 = s0c, a_s1 = s1c;
+                        const uint cn = c + NV_LG8;
+                        if (cn < nc32) {
+                            w0c = *(device const uint4*)(wr0 + cn * 16u);
+                            s0c = *(device const ushort*)(sr0 + cn * 2u);
+                            w1c = *(device const uint4*)(wr1 + cn * 16u);
+                            s1c = *(device const ushort*)(sr1 + cn * 2u);
+                        }
+                        const uint c4 = c * 4u;
+                        float4 ha0, ha1, hb0, hb1, w0, w1, w2v, w3v;
+                        bf_unpack8_f4(m4[c4 + 0u], ha0, ha1);
+                        bf_unpack8_f4(m4[c4 + 1u], hb0, hb1);
+                        nv_unpack8_f4(a_w0.x, w0, w1); nv_unpack8_f4(a_w0.y, w2v, w3v);
+                        acc0 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(a_s0 & 0xFFu), ha0, ha1, hb0, hb1, acc0);
+                        nv_unpack8_f4(a_w1.x, w0, w1); nv_unpack8_f4(a_w1.y, w2v, w3v);
+                        acc1 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(a_s1 & 0xFFu), ha0, ha1, hb0, hb1, acc1);
+
+                        bf_unpack8_f4(m4[c4 + 2u], ha0, ha1);
+                        bf_unpack8_f4(m4[c4 + 3u], hb0, hb1);
+                        nv_unpack8_f4(a_w0.z, w0, w1); nv_unpack8_f4(a_w0.w, w2v, w3v);
+                        acc0 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(a_s0 >> 8), ha0, ha1, hb0, hb1, acc0);
+                        nv_unpack8_f4(a_w1.z, w0, w1); nv_unpack8_f4(a_w1.w, w2v, w3v);
+                        acc1 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(a_s1 >> 8), ha0, ha1, hb0, hb1, acc1);
+                    }
+                }
+            } else {
+                for (uint c = li; c < nc32; c += NV_LG8) {
+                    const uint4  w4_0 = nv_load_w16(wr0 + c * 16u, w_a16);
+                    const ushort s2_0 = nv_load_s2(sr0 + c * 2u, s_even);
+                    const uint4  w4_1 = has1 ? nv_load_w16(wr0 + roww + c * 16u, w_a16) : uint4(0u);
+                    const ushort s2_1 = has1 ? nv_load_s2(sr0 + nb16 + c * 2u, s_even) : 0u;
+                    float4 ha0, ha1, hb0, hb1, w0, w1, w2v, w3v;
+                    bf_unpack8_f4(bf_load8(mr + (4u * c + 0u) * 8u, m_a16), ha0, ha1);
+                    bf_unpack8_f4(bf_load8(mr + (4u * c + 1u) * 8u, m_a16), hb0, hb1);
+                    nv_unpack8_f4(w4_0.x, w0, w1); nv_unpack8_f4(w4_0.y, w2v, w3v);
+                    acc0 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_0 & 0xFFu), ha0, ha1, hb0, hb1, acc0);
+                    if (has1) {
+                        nv_unpack8_f4(w4_1.x, w0, w1); nv_unpack8_f4(w4_1.y, w2v, w3v);
+                        acc1 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_1 & 0xFFu), ha0, ha1, hb0, hb1, acc1);
+                    }
+                    bf_unpack8_f4(bf_load8(mr + (4u * c + 2u) * 8u, m_a16), ha0, ha1);
+                    bf_unpack8_f4(bf_load8(mr + (4u * c + 3u) * 8u, m_a16), hb0, hb1);
+                    nv_unpack8_f4(w4_0.z, w0, w1); nv_unpack8_f4(w4_0.w, w2v, w3v);
+                    acc0 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_0 >> 8), ha0, ha1, hb0, hb1, acc0);
+                    if (has1) {
+                        nv_unpack8_f4(w4_1.z, w0, w1); nv_unpack8_f4(w4_1.w, w2v, w3v);
+                        acc1 = nv_dot16_decoded(w0, w1, w2v, w3v, nv_e4m3_scale_folded(s2_1 >> 8), ha0, ha1, hb0, hb1, acc1);
+                    }
+                }
+            }
+            if (((I & 16u) != 0u) && (li == 0u)) {
+                const uint u = nc32 * 2u;
+                const uint4 h0 = bf_load8(mr + u * 16u,      m_a16);
+                const uint4 h1 = bf_load8(mr + u * 16u + 8u, m_a16);
+                acc0 = nv_dot16_u2(nv_load_w8(wr0 + u * 8u, false), nv_e4m3_scale_folded(sr0[u]), h0, h1, acc0);
+                if (has1) acc1 = nv_dot16_u2(nv_load_w8(wr0 + roww + u * 8u, false), nv_e4m3_scale_folded(sr0[nb16 + u]), h0, h1, acc1);
+            }
+            acc0 = nv_reduce8(acc0);
+            acc1 = nv_reduce8(acc1);
+            if (li == 0u) {
+                const float gs2 = nv_global_scale(amax2[e], p.outer_denom);
+                y_pair[ulong(slot) * H + n0] = f2bf(acc0 * gs2);
+                if (has1) y_pair[ulong(slot) * H + n1] = f2bf(acc1 * gs2);
+            }
+        }
+    } else if (li == 0u) {
+        if (n0 < H) y_pair[ulong(slot) * H + n0] = 0u;
+        if (n1 < H) y_pair[ulong(slot) * H + n1] = 0u;
+    }
+
+    if (!ink_moe_rt_last(tile_ctr + tg.y, p.topk, tid, &s_last)) return;
+    const uint c = tg.y * 32u + tid;
+    if (tid < 32u && c < H) {
+        float sum_c = 0.0f;
+        for (uint k = 0u; k < p.topk; ++k) {
+            const int id = expert_ids[k];
+            if (id < 0 || uint(id) >= p.num_experts) continue;
+            sum_c += bf2f(y_pair[ulong(k) * H + c]);
+        }
+        const ushort m_bf = f2bf(sum_c);
+        if ((p.flags & 1u) == 0u) {
+            out_moe[c] = m_bf;
+        } else {
+            ushort moe_col[1] = {m_bf};
+            ink_apply_moe_tail_channel(1u, H, p.pos0, p.ring_rows, p.num_blocks,
+                                       (p.flags & 2u) != 0u, false, p.tree_parent, c, moe_col,
+                                       sconv_w, conv_ring, attn_out, blocks, partial);
+        }
+    }
+}
+
+// Branchless exact-Q (Q = 1..8, 0 `if (q < win_cnt)` inside K-loop!) 98d Union `w13` & `w2` (`R = 2..16`)!
+// Lean register footprint: decodes `wg` then `wu` sequentially (-16 live regs) + on-the-fly `nv_unpack_m16` (-Q regs),
+// keeping pure `float4` `nv_dot16_f4` + 1-step weight prefetch at full occupancy (0-bit-diff vs R=1!).
+template <int Q>
+inline void nv_w13_union_v013_exactq(device const ushort* x,
+                                     device const float*  expert_wts,
+                                     float gs_g, float gs_u,
+                                     ulong packed_m, uint4 packed_p,
+                                     device const uchar*  wg,
+                                     device const uchar*  wu,
+                                     device const uchar*  sgp,
+                                     device const uchar*  sup,
+                                     device ushort*       mid_out,
+                                     uint H, uint I, uint nc32, uint r, uint li,
+                                     bool x_a16, bool w_a16, bool s_even,
+                                     float gate_cap, float up_cap) {
+    float ag[Q], au[Q];
+    const uint h_u4 = H >> 3;
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) { ag[q] = 0.0f; au[q] = 0.0f; }
+
+    if (x_a16 && w_a16 && s_even) {
+        if (li < nc32) {
+            uint4  wg4_cur = *(device const uint4*)(wg + li * 16u);
+            uint4  wu4_cur = *(device const uint4*)(wu + li * 16u);
+            ushort sg2_cur = *(device const ushort*)(sgp + li * 2u);
+            ushort su2_cur = *(device const ushort*)(sup + li * 2u);
+            device const uint4* x4 = (device const uint4*)x;
+            for (uint c = li; c < nc32; c += NV_LG8) {
+                const uint4  wg4 = wg4_cur; const uint4  wu4 = wu4_cur;
+                const ushort sg2 = sg2_cur; const ushort su2 = su2_cur;
+                const uint cn = c + NV_LG8;
+                if (cn < nc32) {
+                    wg4_cur = *(device const uint4*)(wg + cn * 16u);
+                    wu4_cur = *(device const uint4*)(wu + cn * 16u);
+                    sg2_cur = *(device const ushort*)(sgp + cn * 2u);
+                    su2_cur = *(device const ushort*)(sup + cn * 2u);
+                }
+                const float scg0 = nv_e4m3_scale_folded(sg2 & 0xFFu);
+                const float scg1 = nv_e4m3_scale_folded(sg2 >> 8);
+                const float scu0 = nv_e4m3_scale_folded(su2 & 0xFFu);
+                const float scu1 = nv_e4m3_scale_folded(su2 >> 8);
+                const uint c4 = c * 4u;
+                float4 w0, w1, w2v, w3v, xa0, xa1, xb0, xb1;
+                // Gate then Up sequentially (-16 live regs -> 32/32 SGs/core occupancy; ABBA +5.1%..+5.5% on R=4 & +2.8% on R=5..8!)
+                nv_unpack8_f4(wg4.x, w0, w1); nv_unpack8_f4(wg4.y, w2v, w3v);
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < Q; ++q) {
+                    const uint off = nv_unpack_m16(packed_m, q) * h_u4 + c4;
+                    bf_unpack8_f4(x4[off + 0u], xa0, xa1);
+                    bf_unpack8_f4(x4[off + 1u], xb0, xb1);
+                    ag[q] = nv_dot16_f4(w0, w1, w2v, w3v, scg0, xa0, xa1, xb0, xb1, ag[q]);
+                }
+                nv_unpack8_f4(wu4.x, w0, w1); nv_unpack8_f4(wu4.y, w2v, w3v);
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < Q; ++q) {
+                    const uint off = nv_unpack_m16(packed_m, q) * h_u4 + c4;
+                    bf_unpack8_f4(x4[off + 0u], xa0, xa1);
+                    bf_unpack8_f4(x4[off + 1u], xb0, xb1);
+                    au[q] = nv_dot16_f4(w0, w1, w2v, w3v, scu0, xa0, xa1, xb0, xb1, au[q]);
+                }
+                nv_unpack8_f4(wg4.z, w0, w1); nv_unpack8_f4(wg4.w, w2v, w3v);
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < Q; ++q) {
+                    const uint off = nv_unpack_m16(packed_m, q) * h_u4 + c4;
+                    bf_unpack8_f4(x4[off + 2u], xa0, xa1);
+                    bf_unpack8_f4(x4[off + 3u], xb0, xb1);
+                    ag[q] = nv_dot16_f4(w0, w1, w2v, w3v, scg1, xa0, xa1, xb0, xb1, ag[q]);
+                }
+                nv_unpack8_f4(wu4.z, w0, w1); nv_unpack8_f4(wu4.w, w2v, w3v);
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < Q; ++q) {
+                    const uint off = nv_unpack_m16(packed_m, q) * h_u4 + c4;
+                    bf_unpack8_f4(x4[off + 2u], xa0, xa1);
+                    bf_unpack8_f4(x4[off + 3u], xb0, xb1);
+                    au[q] = nv_dot16_f4(w0, w1, w2v, w3v, scu1, xa0, xa1, xb0, xb1, au[q]);
+                }
+            }
+        }
+    } else {
+        nv_w13_union_lg8_direct<Q>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, uint(Q),
+                                   wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, true,
+                                   x_a16, w_a16, s_even, gate_cap, up_cap);
+        return;
+    }
+
+    if (((H & 16u) != 0u) && (li == 0u)) {
+        const uint  u    = nc32 * 2u;
+        const uint2 w_g  = nv_load_w8(wg + u * 8u, false);
+        const uint2 w_u  = nv_load_w8(wu + u * 8u, false);
+        const float sc_g = nv_e4m3_scale_folded(sgp[u]);
+        const float sc_u = nv_e4m3_scale_folded(sup[u]);
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            const uint  m  = nv_unpack_m16(packed_m, q);
+            const uint4 x0 = bf_load8(x + ulong(m) * H + u * 16u,      x_a16);
+            const uint4 x1 = bf_load8(x + ulong(m) * H + u * 16u + 8u, x_a16);
+            ag[q] = nv_dot16_u2(w_g, sc_g, x0, x1, ag[q]);
+            au[q] = nv_dot16_u2(w_u, sc_u, x0, x1, au[q]);
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) { ag[q] = nv_reduce8(ag[q]); au[q] = nv_reduce8(au[q]); }
+    if (li == 0u) {
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            const ulong pi = ulong(nv_unpack_p16(packed_p, q));
+            mid_out[pi * I + r] = ink_situ_bf16(ag[q] * gs_g, au[q] * gs_u, expert_wts[pi], gate_cap, up_cap);
+        }
+    }
+}
+
+template <uint MAX_W>
+inline void nv_moe_w13_situ_union_v013_impl(device const ushort*   x,
+                                            device const float*    expert_wts,
+                                            device const uchar*    union_buf,
+                                            device const uchar*    w13,
+                                            device const uchar*    s13,
+                                            device const float*    amax13,
+                                            device ushort*         mid_out,
+                                            constant MoeSimtParams& p,
+                                            uint2 tg, uint sg, uint lane) {
+    device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;
+    if (tg.x >= hdr->u_count) return;
+    device const UnionEntry* entries = (device const UnionEntry*)(union_buf + sizeof(UnionTableHeader));
+    device const UnionEntry& ent = entries[tg.x];
+    const uint e = ent.expert_id;
+    uint m_rem = ent.row_mask & ((p.num_rows >= 16u) ? 0xFFFFu : ((1u << p.num_rows) - 1u));
+    const uint H = p.hidden_size;
+    const uint I = p.inter_size;
+    const uint r = tg.y * 16u + sg * 4u + (lane >> 3);
+    if (m_rem == 0u || e >= p.num_experts || r >= I) return;
+
+    const uint  li        = lane & 7u;
+    const uint  nc32      = H >> 5;
+    const uint  nb16      = H >> 4;
+    const ulong roww      = ulong(nb16) * 8ul;
+    const bool  x_a16     = ((p.flags & 4u) != 0u) && ((H & 7u) == 0u);
+    const bool  w_a16     = ((p.flags & 8u) != 0u) && ((H & 31u) == 0u);
+    const bool  s_even    = ((ulong(s13) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+    const bool  amax_pair = (p.flags & 16u) != 0u;
+    const ulong rg        = ulong(e) * 2ul * I + r;
+    device const uchar* wg  = w13 + rg * roww;
+    device const uchar* wu  = w13 + (rg + I) * roww;
+    device const uchar* sgp = s13 + rg * nb16;
+    device const uchar* sup = s13 + (rg + I) * nb16;
+    const float gs_g = nv_global_scale(amax13[amax_pair ? (2u * e) : e], p.outer_denom);
+    const float gs_u = nv_global_scale(amax13[amax_pair ? (2u * e + 1u) : e], p.outer_denom);
+
+    while (m_rem != 0u) {
+        ulong packed_m;
+        uint4 packed_p;
+        uint  win_cnt;
+        nv_pop_union_window16<MAX_W>(ent, m_rem, p.topk, packed_m, packed_p, win_cnt);
+        if constexpr (MAX_W <= 4u) {
+            switch (win_cnt) {
+                case 1u: nv_w13_union_v013_exactq<1>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 2u: nv_w13_union_v013_exactq<2>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 3u: nv_w13_union_v013_exactq<3>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                default: nv_w13_union_v013_exactq<4>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+            }
+        } else {
+            switch (win_cnt) {
+                case 1u: nv_w13_union_v013_exactq<1>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 2u: nv_w13_union_v013_exactq<2>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 3u: nv_w13_union_v013_exactq<3>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 4u: nv_w13_union_v013_exactq<4>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 5u: nv_w13_union_v013_exactq<5>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 6u: nv_w13_union_v013_exactq<6>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                case 7u: nv_w13_union_v013_exactq<7>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+                default: nv_w13_union_v013_exactq<8>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;
+            }
+        }
+    }
+}
+
+kernel void nv_moe_w13_situ_union_v013_r4(device const ushort*   x          [[buffer(0)]],
+                                          device const float*    expert_wts [[buffer(1)]],
+                                          device const uchar*    union_buf  [[buffer(2)]],
+                                          device const uchar*    w13        [[buffer(3)]],
+                                          device const uchar*    s13        [[buffer(4)]],
+                                          device const float*    amax13     [[buffer(5)]],
+                                          device ushort*         mid_out    [[buffer(6)]],
+                                          constant MoeSimtParams& p         [[buffer(7)]],
+                                          uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    nv_moe_w13_situ_union_v013_impl<4u>(x, expert_wts, union_buf, w13, s13, amax13, mid_out, p, tg, sg, lane);
+}
+
+template <int Q>
+inline void nv_w2_union_v013_exactq(device const ushort*            mid_in,
+                                    uint4                           packed_p,
+                                    device const uchar*             wr,
+                                    device const uchar*             sr,
+                                    float                           gs2,
+                                    coherent(device) device ushort* y_pair,
+                                    uint H, uint I, uint nc32, uint n, uint li,
+                                    bool m_a16, bool w_a16, bool s_even) {
+    float acc[Q];
+    const uint i_u4 = I >> 3;
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) acc[q] = 0.0f;
+
+    if (m_a16 && w_a16 && s_even) {
+        if (li < nc32) {
+            uint4  w4_cur  = *(device const uint4*)(wr + li * 16u);
+            ushort s16_cur = *(device const ushort*)(sr + li * 2u);
+            device const uint4* m4 = (device const uint4*)mid_in;
+            for (uint c = li; c < nc32; c += NV_LG8) {
+                const uint4  w4  = w4_cur;
+                const ushort s16 = s16_cur;
+                const uint cn = c + NV_LG8;
+                if (cn < nc32) {
+                    w4_cur  = *(device const uint4*)(wr + cn * 16u);
+                    s16_cur = *(device const ushort*)(sr + cn * 2u);
+                }
+                const float sc0 = nv_e4m3_scale_folded(s16 & 0xFFu);
+                const float sc1 = nv_e4m3_scale_folded(s16 >> 8);
+                const uint  c4  = c * 4u;
+                float4 w0, w1, w2v, w3v, ha0, ha1, hb0, hb1;
+                nv_unpack8_f4(w4.x, w0, w1); nv_unpack8_f4(w4.y, w2v, w3v);
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < Q; ++q) {
+                    const uint off = nv_unpack_p16(packed_p, q) * i_u4 + c4;
+                    bf_unpack8_f4(m4[off + 0u], ha0, ha1);
+                    bf_unpack8_f4(m4[off + 1u], hb0, hb1);
+                    acc[q] = nv_dot16_f4(w0, w1, w2v, w3v, sc0, ha0, ha1, hb0, hb1, acc[q]);
+                }
+                nv_unpack8_f4(w4.z, w0, w1); nv_unpack8_f4(w4.w, w2v, w3v);
+                _Pragma("clang loop unroll(full)")
+                for (int q = 0; q < Q; ++q) {
+                    const uint off = nv_unpack_p16(packed_p, q) * i_u4 + c4;
+                    bf_unpack8_f4(m4[off + 2u], ha0, ha1);
+                    bf_unpack8_f4(m4[off + 3u], hb0, hb1);
+                    acc[q] = nv_dot16_f4(w0, w1, w2v, w3v, sc1, ha0, ha1, hb0, hb1, acc[q]);
+                }
+            }
+        }
+    } else {
+        nv_w2_union_lg8_direct<Q>(mid_in, packed_p, uint(Q), wr, sr, gs2, y_pair,
+                                  H, I, nc32, n, li, true, m_a16, w_a16, s_even);
+        return;
+    }
+
+    if (((I & 16u) != 0u) && (li == 0u)) {
+        const uint  u  = nc32 * 2u;
+        const uint2 wv = nv_load_w8(wr + u * 8u, false);
+        const float sc = nv_e4m3_scale_folded(sr[u]);
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            const uint  pr = nv_unpack_p16(packed_p, q);
+            const uint4 h0 = bf_load8(mid_in + ulong(pr) * I + u * 16u,      m_a16);
+            const uint4 h1 = bf_load8(mid_in + ulong(pr) * I + u * 16u + 8u, m_a16);
+            acc[q] = nv_dot16_u2(wv, sc, h0, h1, acc[q]);
+        }
+    }
+    _Pragma("clang loop unroll(full)")
+    for (int q = 0; q < Q; ++q) acc[q] = nv_reduce8(acc[q]);
+    if (li == 0u) {
+        _Pragma("clang loop unroll(full)")
+        for (int q = 0; q < Q; ++q) {
+            const ulong pi = ulong(nv_unpack_p16(packed_p, q));
+            y_pair[pi * H + n] = f2bf(acc[q] * gs2);
+        }
+    }
+}
+
+template <uint MAX_W>
+inline void nv_moe_w2_union_v013_impl(device const ushort*            mid_in,
+                                      device const uchar*             union_buf,
+                                      device const uchar*             w2,
+                                      device const uchar*             s2,
+                                      device const float*             amax2,
+                                      coherent(device) device ushort* y_pair,
+                                      device atomic_uint*             tile_ctr,
+                                      device const int*               expert_ids,
+                                      device ushort*                  out_moe,
+                                      device const ushort*            sconv_w,
+                                      device ushort*                  conv_ring,
+                                      device const ushort*            attn_out,
+                                      device ushort*                  blocks,
+                                      device ushort*                  partial,
+                                      constant MoeSimtParams&         p,
+                                      threadgroup uint*               s_last,
+                                      threadgroup ushort*             s_moe_flat,
+                                      uint2 tg, uint tid, uint sg, uint lane) {
+    const uint H = p.hidden_size;
+    const uint I = p.inter_size;
+    if (tg.y * 16u >= H) return;
+
+    device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;
+    const uint u_cnt = hdr->u_count;
+    const uint n0    = tg.y * 16u + sg * 4u + (lane >> 3);
+    const uint li    = lane & 7u;
+
+    if (tg.x < u_cnt && n0 < H) {
+        device const UnionEntry* entries = (device const UnionEntry*)(union_buf + sizeof(UnionTableHeader));
+        device const UnionEntry& ent = entries[tg.x];
+        const uint e = ent.expert_id;
+        uint m_rem = ent.row_mask & ((p.num_rows >= 16u) ? 0xFFFFu : ((1u << p.num_rows) - 1u));
+        if (m_rem != 0u && e < p.num_experts) {
+            const uint  nc32   = I >> 5;
+            const uint  nb16   = I >> 4;
+            const ulong roww   = ulong(nb16) * 8ul;
+            const bool  m_a16  = ((p.flags & 4u) != 0u) && ((I & 7u) == 0u);
+            const bool  w_a16  = ((p.flags & 8u) != 0u) && ((I & 31u) == 0u);
+            const bool  s_even = ((ulong(s2) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);
+            const ulong rn     = ulong(e) * H + n0;
+            device const uchar* wr = w2 + rn * roww;
+            device const uchar* sr = s2 + rn * nb16;
+            const float gs2 = nv_global_scale(amax2[e], p.outer_denom);
+
+            while (m_rem != 0u) {
+                ulong packed_m;
+                uint4 packed_p;
+                uint  win_cnt;
+                nv_pop_union_window16<MAX_W>(ent, m_rem, p.topk, packed_m, packed_p, win_cnt);
+                (void)packed_m;
+                if constexpr (MAX_W <= 4u) {
+                    switch (win_cnt) {
+                        case 1u: nv_w2_union_v013_exactq<1>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 2u: nv_w2_union_v013_exactq<2>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 3u: nv_w2_union_v013_exactq<3>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        default: nv_w2_union_v013_exactq<4>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                    }
+                } else {
+                    switch (win_cnt) {
+                        case 1u: nv_w2_union_v013_exactq<1>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 2u: nv_w2_union_v013_exactq<2>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 3u: nv_w2_union_v013_exactq<3>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 4u: nv_w2_union_v013_exactq<4>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 5u: nv_w2_union_v013_exactq<5>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 6u: nv_w2_union_v013_exactq<6>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        case 7u: nv_w2_union_v013_exactq<7>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                        default: nv_w2_union_v013_exactq<8>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!ink_moe_rt_last(tile_ctr + tg.y, max(u_cnt, 1u), tid, s_last)) return;
+    const uint R         = min(p.num_rows, 16u);
+    const uint K         = p.topk;
+    const uint E         = p.num_experts;
+    const uint c_loc     = tid & 15u;
+    const uint r_grp     = tid >> 4;
+    const uint c         = tg.y * 16u + c_loc;
+    const bool fuse_tail = (p.flags & 1u) != 0u;
+
+    if (c < H) {
+        for (uint r_i = r_grp; r_i < R; r_i += 8u) {
+            float sum_c = 0.0f;
+            for (uint k = 0u; k < K; ++k) {
+                const int id = expert_ids[r_i * K + k];
+                if (id < 0 || uint(id) >= E) continue;
+                sum_c += bf2f(y_pair[(ulong(r_i) * K + k) * H + c]);
+            }
+            const ushort m_bf = f2bf(sum_c);
+            if (!fuse_tail) {
+                out_moe[ulong(r_i) * H + c] = m_bf;
+            } else {
+                s_moe_flat[r_i * 16u + c_loc] = m_bf;
+            }
+        }
+    }
+    if (fuse_tail) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < 16u && c < H) {
+            ushort moe_col[16];
+            for (uint r_i = 0u; r_i < R; ++r_i) moe_col[r_i] = s_moe_flat[r_i * 16u + c_loc];
+            ink_apply_moe_tail_channel(R, H, p.pos0, p.ring_rows, p.num_blocks,
+                                       (p.flags & 2u) != 0u, (p.flags & 32u) != 0u, p.tree_parent, c, moe_col,
+                                       sconv_w, conv_ring, attn_out, blocks, partial);
+        }
+    }
+}
+
+kernel void nv_moe_w2_union_v013_r4(device const ushort*            mid_in     [[buffer(0)]],
+                                    device const uchar*             union_buf  [[buffer(1)]],
+                                    device const uchar*             w2         [[buffer(2)]],
+                                    device const uchar*             s2         [[buffer(3)]],
+                                    device const float*             amax2      [[buffer(4)]],
+                                    coherent(device) device ushort* y_pair     [[buffer(5)]],
+                                    device atomic_uint*             tile_ctr   [[buffer(6)]],
+                                    device const int*               expert_ids [[buffer(7)]],
+                                    device ushort*                  out_moe    [[buffer(8)]],
+                                    device const ushort*            sconv_w    [[buffer(9)]],
+                                    device ushort*                  conv_ring  [[buffer(10)]],
+                                    device const ushort*            attn_out   [[buffer(11)]],
+                                    device ushort*                  blocks     [[buffer(12)]],
+                                    device ushort*                  partial    [[buffer(13)]],
+                                    constant MoeSimtParams&         p          [[buffer(14)]],
+                                    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint   s_last;
+    threadgroup ushort s_moe_flat[256];
+    nv_moe_w2_union_v013_impl<4u>(mid_in, union_buf, w2, s2, amax2, y_pair, tile_ctr, expert_ids, out_moe,
+                                  sconv_w, conv_ring, attn_out, blocks, partial, p, &s_last, s_moe_flat, tg, tid, sg, lane);
+}
