@@ -144,6 +144,7 @@ public:
         V013NoSplitR4 = 8, // v0.13.0: 98d lean-reg branchless exact-Q (Q=1..4) on prebuilt union (0 split disp, 0-bit-diff!)
         V014H4LutR4   = 9, // v0.14.0: 98d simultaneous half4 + 1 KiB LUT MAX_W=4 (0-bit-diff!)
         V015H4LutR6   = 10,// v0.15.0: 98d simultaneous half4 + 1 KiB LUT MAX_W=6 (`R=4..6`, 0-bit-diff!)
+        V016H4LutR8   = 11,// v0.16.0: 98d simultaneous half4 + 1 KiB LUT MAX_W=8 (`R=7..8`, 0-bit-diff!)
     };
     enum class Exl3PrefillMode : int {
         Auto               = 0,
@@ -170,7 +171,7 @@ public:
         V013Bn64x2R3G8  = 10,// v0.13.0: 36-TG/expert 4-SG BN=64 8KiB DB SWZ32 gu+dn + LPT + gx=8, RC=3 (+21-35%!)
         V013UnionInd98  = 11,// v0.13.0: 98d prebuilt indirect union EXL3 (`R=5..8`, 0 prep_had128, 0-bit-diff!)
         V014Bn64M32     = 12,// v0.14.0: 16-acc BM=32 BN=64 8KiB DB SWZ32 + LPT RC=3 + gx=8 (R=10..34, 4 TGs/core!)
-        V015Sb4M64R2    = 13,// v0.15.0: 4 KiB SB (32/32 SGs/core!) BM=64 RC=2 + LPT + gx=8 (`R=10..44`)
+        V015Sb4M64R2    = 13,// v0.15.0: 4 KiB SB (32/32 SGs/core!) BM=64 RC=2 + LPT + gx=8 (`R=10..64` in v0.16!)
     };
     enum class Fp8DenseMode : int {
         Auto        = 0,
@@ -198,6 +199,9 @@ public:
         M32_4sg     = 8, // v0.10.0: 4-SG 2M x 2K-split BM=32 BN=32 BK=64 (16 SGs/core!)
         M64_4sg     = 9, // v0.10.0: 4-SG M-split BM=64 BN=32 BK=64 (1x weight read, 16 SGs/core!)
         V015DqBf64x128Ps = 10, // v0.15.0: lossless P12->BF16 + 0-B TG 4-SG 64x128 BF16 NAX!
+        V016Sb4K64       = 11, // v0.16.0: 4-SG 4 KiB SB XOR-swz64 BN=32 BK=64 (32/32 SGs/core!) + hoisted escape
+        V016Db8K64       = 12, // v0.16.0: 4-SG 8 KiB DB XOR-swz64 BN=32 BK=64 (1 barrier/step + ovl) + hoisted escape
+        V016Sb8K128      = 13, // v0.16.0: 8-SG 8 KiB SB XOR-swz128 BN=32 BK=128 (32/32 SGs/core + 128B CL!)
     };
     enum class MxBatchMode : int {
         Auto       = 0,
@@ -529,6 +533,12 @@ private:
     MetalPipeline p_nax_mx_gu_v015_sb4_r4_,       p_nax_mx_dn_v015_sb4_opt_r4_;
     MetalPipeline p_nax_nv_gu_v015_sb8_l4_,       p_nax_nv_dn_v015_sb8_l4_;
     MetalPipeline p_nax_dequant_nv_ps_bf16_,      p_nax_dq_bf_64x128_ps_, p_nax_inproj_uni_dq_bf_64x128_ps_;
+    // v0.16.0 Wave 1 Proven Lossless P12 Dense pipelines (`SB4`, `DB8`, `SB8K128`)
+    MetalPipeline p_nax_p12_bf16_v016_sb4_k64_,   p_nax_p12_bf16_v016_db8_k64_;
+    MetalPipeline p_nax_p12_bf16_v016_sb8_k128_,  p_nax_p12_f32_v016_sb8_k128_;
+    MetalPipeline p_nax_inproj_uni_p12_v016_db8_k64_, p_nax_inproj_uni_p12_v016_sb8_k128_;
+    // v0.16.0 Wave 4c: NVFP4 c=1 R=7..8 Exact Union (`MAX_W=8`, 0-bit-diff!)
+    MetalPipeline p_nv_w13_union_v016_h4lut_r8_, p_nv_w2_union_v016_h4lut_r8_;
     // v0.14.0 Lane 1: Prefill Dense (`in_proj` 1d direct), MXFP8 Prefill MoE (ALU), & NVFP4 Batch MoE
     MetalPipeline p_nax_inproj_split_nv_direct_bf_128x64k64_;
     MetalPipeline p_nax_mx_moe_gu_dg_128_alu_, p_nax_mx_moe_dn_dg_128_alu_;
