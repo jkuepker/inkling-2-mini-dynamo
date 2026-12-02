@@ -16337,3 +16337,799 @@ DEFINE_NAX_INPROJ_UNI_DQ_PS(nax_inproj_uni_dq_bf_64x128_ps, 64, 128, 4)
 
 // v0.15.0 Target 2: NVFP4 Batch `V015Sb8L4` (`V013R6Sb8Adp` w/ `REG_CUT=4`)
 DEFINE_NAX_NV_MOE_SB8(nax_nv_moe_gu_v015_sb8_l4, nax_nv_moe_dn_v015_sb8_l4, 4u)
+
+// ============================================================================
+// 15. v0.16.0 Wave 1: Lossless P12 B=16 (`32/32 SGs/core` SB4 Swz + Hoisted Escape),
+//     Fused Split B=16 NVFP4/FP8 `in_proj` (`106d -> 48d`), & Prefill Dense Ps / Half
+// ============================================================================
+template <typename T>
+inline void nax_load_b16x16_swz64_t(const threadgroup T* base,
+                                    uint k_off,
+                                    short2 sc,
+                                    thread vec<T, 8>& B0,
+                                    thread vec<T, 8>& B1) {
+    const uint r0 = uint(sc.y), r1 = r0 + 8u, cx = uint(sc.x);
+    const uint swz = (r0 & 7u) << 3;
+    const uint c0  = (k_off + cx) ^ swz;
+    const vec<T, 4> b00 = *(const threadgroup vec<T, 4>*)(base + r0 * 64u + c0);
+    const vec<T, 4> b01 = *(const threadgroup vec<T, 4>*)(base + r1 * 64u + c0);
+    const vec<T, 4> b10 = *(const threadgroup vec<T, 4>*)(base + (16u + r0) * 64u + c0);
+    const vec<T, 4> b11 = *(const threadgroup vec<T, 4>*)(base + (16u + r1) * 64u + c0);
+    _Pragma("clang loop unroll(full)")
+    for (short j = 0; j < 4; ++j) {
+        B0[j] = b00[j]; B0[4 + j] = b01[j];
+        B1[j] = b10[j]; B1[4 + j] = b11[j];
+    }
+}
+
+// Single-row hoisted-escape P12 decoder for 2 contiguous chunks (16 BF16 elements per thread)
+struct P12SingleRow {
+    device const uint2* planeA;
+    device const uint*  planeB;
+    device const uint*  side;
+    uint                bb;
+    uint                ns;
+    uint                esc_pos;
+    uint                next_esc;
+    bool                ok;
+    bool                a16;
+};
+
+static inline P12SingleRow nax_p12_init1(device const uchar* W,
+                                         device const uint*  aux,
+                                         uint total_W_rows, uint seg_N, uint K,
+                                         uint wrow_off, uint n0, uint br) {
+    P12SingleRow r;
+    const uint k8 = K >> 3;
+    r.ok = (n0 + br) < seg_N;
+    r.esc_pos = 0u;
+    r.next_esc = 0xFFFFFFFFu;
+    r.a16 = false;
+    if (r.ok) {
+        const P12Row pr = p12_row(W, aux, total_W_rows, wrow_off + n0 + br, k8);
+        r.planeA = pr.planeA;
+        r.planeB = pr.planeB;
+        r.side   = pr.side;
+        r.bb     = pr.bb;
+        r.ns     = pr.ns;
+        r.a16    = ((ulong(pr.planeA) & 15ul) == 0ul) && ((ulong(pr.planeB) & 7ul) == 0ul);
+        if (r.ns != 0u) r.next_esc = r.side[0];
+    } else {
+        r.planeA = nullptr; r.planeB = nullptr; r.side = nullptr;
+        r.bb = 0u; r.ns = 0u;
+    }
+    return r;
+}
+
+static inline void nax_p12_fetch_2chk(const thread P12SingleRow& r, uint c0,
+                                      thread uint4& a4, thread uint2& b2) {
+    if (!r.ok) return;
+    if (r.a16) {
+        a4 = ((device const uint4*)r.planeA)[c0 >> 1];
+        b2 = ((device const uint2*)r.planeB)[c0 >> 1];
+    } else {
+        const uint2 a0 = r.planeA[c0];
+        const uint2 a1 = r.planeA[c0 + 1u];
+        a4 = uint4(a0.x, a0.y, a1.x, a1.y);
+        b2 = uint2(r.planeB[c0], r.planeB[c0 + 1u]);
+    }
+}
+
+static inline void nax_p12_decode_2chk(thread P12SingleRow& r, uint c0, uint k_hi,
+                                       uint4 a4, uint2 b2,
+                                       threadgroup bfloat* dp0, threadgroup bfloat* dp1) {
+    if (!r.ok) {
+        *(threadgroup uint4*)dp0 = uint4(0u);
+        *(threadgroup uint4*)dp1 = uint4(0u);
+        return;
+    }
+    const uint bb = r.bb;
+    const uint q3_0 = ((a4.x >> 11) & 0x000F000Fu)
+                    | ((a4.y >>  7) & 0x00F000F0u)
+                    | ((b2.x >>  3) & 0x07000700u)
+                    | ((b2.x <<  1) & 0x80008000u);
+    uint4 v0 = uint4((a4.x & 0x87FF87FFu) + bb,
+                     (a4.y & 0x87FF87FFu) + bb,
+                     (b2.x & 0x87FF87FFu) + bb,
+                     q3_0 + bb);
+    const uint q3_1 = ((a4.z >> 11) & 0x000F000Fu)
+                    | ((a4.w >>  7) & 0x00F000F0u)
+                    | ((b2.y >>  3) & 0x07000700u)
+                    | ((b2.y <<  1) & 0x80008000u);
+    uint4 v1 = uint4((a4.z & 0x87FF87FFu) + bb,
+                     (a4.w & 0x87FF87FFu) + bb,
+                     (b2.y & 0x87FF87FFu) + bb,
+                     q3_1 + bb);
+    if (__builtin_expect((r.next_esc >> 16) < k_hi, 0)) {
+        uint ep = r.esc_pos;
+        uint ne = r.next_esc;
+        while ((ne >> 16) < k_hi) {
+            const uint col = ne >> 16;
+            const uint chk = col >> 3;
+            if (chk == c0) {
+                const uint j  = (col >> 1) & 3u;
+                const uint sh = (col & 1u) * 16u;
+                v0[j] = (v0[j] & ~(0xFFFFu << sh)) | ((ne & 0xFFFFu) << sh);
+            } else if (chk == c0 + 1u) {
+                const uint j  = (col >> 1) & 3u;
+                const uint sh = (col & 1u) * 16u;
+                v1[j] = (v1[j] & ~(0xFFFFu << sh)) | ((ne & 0xFFFFu) << sh);
+            }
+            ++ep;
+            ne = (ep < r.ns) ? r.side[ep] : 0xFFFFFFFFu;
+        }
+        r.esc_pos  = ep;
+        r.next_esc = ne;
+    }
+    *(threadgroup uint4*)dp0 = v0;
+    *(threadgroup uint4*)dp1 = v1;
+}
+
+// 15a. Lossless P12 4-SG `BN=32, BK=64` 4 KiB SB XOR-swizzled (`32/32 SGs/core`!)
+//      Adaptive 4K (<=16), 2M x 2K (17..32), 4M (33..64) -> zero idle SGs & zero bank conflicts!
+template <typename OutT>
+inline void nax_dense_p12_v016_sb4_k64_tile(device const ushort* X,
+                                            device const uchar*  W,
+                                            device const uint*   p12_aux,
+                                            device OutT*         Y,
+                                            threadgroup bfloat*  Ws, // exact 4,096 B (`32 * 64` bf16)
+                                            uint M, uint seg_N, uint K, uint total_W_rows,
+                                            uint wrow_off, uint m0, uint n0,
+                                            uint tid, uint sg, uint lane) {
+    constexpr uint BK = 64u, LD = 64u;
+    const uint tile_rows = min(64u, M - m0);
+    const short2 sc      = nax_frag16_coord(lane);
+    const uint br        = tid >> 2;
+    const uint qk        = tid & 3u;
+    const uint swz       = (br & 7u) << 3;
+    const uint bo0       = br * LD + ((qk * 16u + 0u) ^ swz);
+    const uint bo1       = br * LD + ((qk * 16u + 8u) ^ swz);
+    P12SingleRow p12r    = nax_p12_init1(W, p12_aux, total_W_rows, seg_N, K, wrow_off, n0, br);
+
+    const uint n_steps = K / BK;
+    device const bfloat* x_bf = (device const bfloat*)X;
+
+    uint4 a_c = uint4(0u), a_n = uint4(0u);
+    uint2 b_c = uint2(0u), b_n = uint2(0u);
+    nax_p12_fetch_2chk(p12r, qk * 2u, a_c, b_c);
+
+    if (tile_rows <= 16u) {
+        const uint k_off  = sg * 16u;
+        const ulong x_off0 = ulong(m0 + min(uint(sc.y), tile_rows - 1u)) * K + uint(sc.x) + k_off;
+        const ulong x_off1 = ulong(m0 + min(8u + uint(sc.y), tile_rows - 1u)) * K + uint(sc.x) + k_off;
+        vec<float, 8> D0 = vec<float, 8>(0.0f);
+        vec<float, 8> D1 = vec<float, 8>(0.0f);
+        for (uint kb = 0u; kb < n_steps; ++kb) {
+            const uint c0 = kb * 8u + qk * 2u;
+            nax_p12_decode_2chk(p12r, c0, (kb + 1u) * BK, a_c, b_c, Ws + bo0, Ws + bo1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool more = (kb + 1u < n_steps);
+            if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 8u + qk * 2u, a_n, b_n);
+
+            vec<bfloat, 8> B0, B1;
+            nax_load_b16x16_swz64_t<bfloat>(Ws, k_off, sc, B0, B1);
+            const uint k_base = kb * BK;
+            const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(x_bf + x_off0 + k_base);
+            const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(x_bf + x_off1 + k_base);
+            vec<bfloat, 8> A;
+            _Pragma("clang loop unroll(full)")
+            for (short c = 0; c < 4; ++c) { A[c] = a0[c]; A[4 + c] = a1[c]; }
+            nax_mma_bf16_16x32x16(D0, D1, A, B0, B1);
+
+            if (more) { threadgroup_barrier(mem_flags::mem_threadgroup); a_c = a_n; b_c = b_n; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* red = (threadgroup float*)Ws;
+        if (sg >= 2u) {
+            const uint roff = ((sg - 2u) * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 2u) {
+            const uint roff = (sg * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 1u) {
+            const uint roff = lane * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint roff = lane * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+            nax_p12_store_16x32<OutT>(Y, seg_N, m0, n0, tile_rows, sc, D0, D1);
+        }
+        return;
+    }
+
+    if (tile_rows <= 32u) {
+        const uint sg_m      = sg >> 1;
+        const uint sg_k      = sg & 1u;
+        const uint sr        = sg_m * 16u;
+        const uint k_off     = sg_k * 32u;
+        const bool active_sg = (sr < tile_rows);
+        const uint sg_rows   = active_sg ? min(16u, tile_rows - sr) : 0u;
+        const ulong x_off0   = ulong(m0 + sr + (active_sg ? min(uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+        const ulong x_off1   = ulong(m0 + sr + (active_sg ? min(8u + uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+        vec<float, 8> D0 = vec<float, 8>(0.0f);
+        vec<float, 8> D1 = vec<float, 8>(0.0f);
+        for (uint kb = 0u; kb < n_steps; ++kb) {
+            const uint c0 = kb * 8u + qk * 2u;
+            nax_p12_decode_2chk(p12r, c0, (kb + 1u) * BK, a_c, b_c, Ws + bo0, Ws + bo1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool more = (kb + 1u < n_steps);
+            if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 8u + qk * 2u, a_n, b_n);
+
+            if (active_sg) {
+                vec<bfloat, 8> B0[2], B1[2];
+                nax_load_b16x32_swz64_t<bfloat>(Ws, k_off, sc, B0, B1);
+                const uint k_base = kb * BK;
+                const device bfloat* xp0 = x_bf + x_off0 + k_base;
+                const device bfloat* xp1 = x_bf + x_off1 + k_base;
+                const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+                const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+                const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+                const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+                vec<bfloat, 8> A0, A1;
+                _Pragma("clang loop unroll(full)")
+                for (short c = 0; c < 4; ++c) { A0[c] = a00[c]; A0[4 + c] = a10[c]; A1[c] = a01[c]; A1[4 + c] = a11[c]; }
+                nax_mma_bf16_16x32x16(D0, D1, A0, B0[0], B1[0]);
+                nax_mma_bf16_16x32x16(D0, D1, A1, B0[1], B1[1]);
+            }
+            if (more) { threadgroup_barrier(mem_flags::mem_threadgroup); a_c = a_n; b_c = b_n; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* red = (threadgroup float*)Ws;
+        if (sg_k == 1u && active_sg) {
+            const uint roff = (sg_m * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k == 0u && active_sg) {
+            const uint roff = (sg_m * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+            nax_p12_store_16x32<OutT>(Y, seg_N, m0 + sr, n0, sg_rows, sc, D0, D1);
+        }
+        return;
+    }
+
+    const uint sr        = sg * 16u;
+    const bool active_sg = (sr < tile_rows);
+    const uint sg_rows   = active_sg ? min(16u, tile_rows - sr) : 0u;
+    const ulong x_off0   = ulong(m0 + sr + (active_sg ? min(uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x);
+    const ulong x_off1   = ulong(m0 + sr + (active_sg ? min(8u + uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x);
+    vec<float, 8> D0 = vec<float, 8>(0.0f);
+    vec<float, 8> D1 = vec<float, 8>(0.0f);
+    for (uint kb = 0u; kb < n_steps; ++kb) {
+        const uint c0 = kb * 8u + qk * 2u;
+        nax_p12_decode_2chk(p12r, c0, (kb + 1u) * BK, a_c, b_c, Ws + bo0, Ws + bo1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool more = (kb + 1u < n_steps);
+        if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 8u + qk * 2u, a_n, b_n);
+
+        if (active_sg) {
+            const uint k_base = kb * BK;
+            _Pragma("clang loop unroll(full)")
+            for (uint kh = 0u; kh < 2u; ++kh) {
+                const uint k_off = kh * 32u;
+                vec<bfloat, 8> B0[2], B1[2];
+                nax_load_b16x32_swz64_t<bfloat>(Ws, k_off, sc, B0, B1);
+                const device bfloat* xp0 = x_bf + x_off0 + k_base + k_off;
+                const device bfloat* xp1 = x_bf + x_off1 + k_base + k_off;
+                const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+                const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+                const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+                const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+                vec<bfloat, 8> A0, A1;
+                _Pragma("clang loop unroll(full)")
+                for (short c = 0; c < 4; ++c) { A0[c] = a00[c]; A0[4 + c] = a10[c]; A1[c] = a01[c]; A1[4 + c] = a11[c]; }
+                nax_mma_bf16_16x32x16(D0, D1, A0, B0[0], B1[0]);
+                nax_mma_bf16_16x32x16(D0, D1, A1, B0[1], B1[1]);
+            }
+        }
+        if (more) { threadgroup_barrier(mem_flags::mem_threadgroup); a_c = a_n; b_c = b_n; }
+    }
+    if (active_sg) nax_p12_store_16x32<OutT>(Y, seg_N, m0 + sr, n0, sg_rows, sc, D0, D1);
+}
+
+// 15b. Lossless P12 4-SG `BN=32, BK=64` 8 KiB DB XOR-swz64 (1 barrier/step + ALU/NAX overlap!)
+template <typename OutT>
+inline void nax_dense_p12_v016_db8_k64_tile(device const ushort* X,
+                                            device const uchar*  W,
+                                            device const uint*   p12_aux,
+                                            device OutT*         Y,
+                                            threadgroup bfloat*  Ws, // exact 8,192 B (`2 * 32 * 64` bf16)
+                                            uint M, uint seg_N, uint K, uint total_W_rows,
+                                            uint wrow_off, uint m0, uint n0,
+                                            uint tid, uint sg, uint lane) {
+    constexpr uint BK = 64u, LD = 64u, B_STRIDE = 32u * LD;
+    const uint tile_rows = min(64u, M - m0);
+    const short2 sc      = nax_frag16_coord(lane);
+    const uint br        = tid >> 2;
+    const uint qk        = tid & 3u;
+    const uint swz       = (br & 7u) << 3;
+    const uint bo0       = br * LD + ((qk * 16u + 0u) ^ swz);
+    const uint bo1       = br * LD + ((qk * 16u + 8u) ^ swz);
+    P12SingleRow p12r    = nax_p12_init1(W, p12_aux, total_W_rows, seg_N, K, wrow_off, n0, br);
+
+    const uint n_steps = K / BK;
+    device const bfloat* x_bf = (device const bfloat*)X;
+
+    uint4 a_c = uint4(0u), a_n = uint4(0u);
+    uint2 b_c = uint2(0u), b_n = uint2(0u);
+    nax_p12_fetch_2chk(p12r, qk * 2u, a_c, b_c);
+    nax_p12_decode_2chk(p12r, qk * 2u, BK, a_c, b_c, Ws + bo0, Ws + bo1);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tile_rows <= 16u) {
+        const uint k_off  = sg * 16u;
+        const ulong x_off0 = ulong(m0 + min(uint(sc.y), tile_rows - 1u)) * K + uint(sc.x) + k_off;
+        const ulong x_off1 = ulong(m0 + min(8u + uint(sc.y), tile_rows - 1u)) * K + uint(sc.x) + k_off;
+        vec<float, 8> D0 = vec<float, 8>(0.0f);
+        vec<float, 8> D1 = vec<float, 8>(0.0f);
+        for (uint kb = 0u; kb < n_steps; ++kb) {
+            const bool more = (kb + 1u < n_steps);
+            if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 8u + qk * 2u, a_n, b_n);
+            vec<bfloat, 8> B0, B1;
+            nax_load_b16x16_swz64_t<bfloat>(Ws + (kb & 1u) * B_STRIDE, k_off, sc, B0, B1);
+            const uint k_base = kb * BK;
+            const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(x_bf + x_off0 + k_base);
+            const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(x_bf + x_off1 + k_base);
+            vec<bfloat, 8> A;
+            _Pragma("clang loop unroll(full)")
+            for (short c = 0; c < 4; ++c) { A[c] = a0[c]; A[4 + c] = a1[c]; }
+            nax_mma_bf16_16x32x16(D0, D1, A, B0, B1);
+            if (more) {
+                threadgroup bfloat* wn = Ws + ((kb + 1u) & 1u) * B_STRIDE;
+                nax_p12_decode_2chk(p12r, (kb + 1u) * 8u + qk * 2u, (kb + 2u) * BK, a_n, b_n, wn + bo0, wn + bo1);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* red = (threadgroup float*)Ws;
+        if (sg >= 2u) {
+            const uint roff = ((sg - 2u) * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 2u) {
+            const uint roff = (sg * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 1u) {
+            const uint roff = lane * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint roff = lane * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+            nax_p12_store_16x32<OutT>(Y, seg_N, m0, n0, tile_rows, sc, D0, D1);
+        }
+        return;
+    }
+
+    if (tile_rows <= 32u) {
+        const uint sg_m      = sg >> 1;
+        const uint sg_k      = sg & 1u;
+        const uint sr        = sg_m * 16u;
+        const uint k_off     = sg_k * 32u;
+        const bool active_sg = (sr < tile_rows);
+        const uint sg_rows   = active_sg ? min(16u, tile_rows - sr) : 0u;
+        const ulong x_off0   = ulong(m0 + sr + (active_sg ? min(uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+        const ulong x_off1   = ulong(m0 + sr + (active_sg ? min(8u + uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+        vec<float, 8> D0 = vec<float, 8>(0.0f);
+        vec<float, 8> D1 = vec<float, 8>(0.0f);
+        for (uint kb = 0u; kb < n_steps; ++kb) {
+            const bool more = (kb + 1u < n_steps);
+            if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 8u + qk * 2u, a_n, b_n);
+            if (active_sg) {
+                vec<bfloat, 8> B0[2], B1[2];
+                nax_load_b16x32_swz64_t<bfloat>(Ws + (kb & 1u) * B_STRIDE, k_off, sc, B0, B1);
+                const uint k_base = kb * BK;
+                const device bfloat* xp0 = x_bf + x_off0 + k_base;
+                const device bfloat* xp1 = x_bf + x_off1 + k_base;
+                const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+                const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+                const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+                const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+                vec<bfloat, 8> A0, A1;
+                _Pragma("clang loop unroll(full)")
+                for (short c = 0; c < 4; ++c) { A0[c] = a00[c]; A0[4 + c] = a10[c]; A1[c] = a01[c]; A1[4 + c] = a11[c]; }
+                nax_mma_bf16_16x32x16(D0, D1, A0, B0[0], B1[0]);
+                nax_mma_bf16_16x32x16(D0, D1, A1, B0[1], B1[1]);
+            }
+            if (more) {
+                threadgroup bfloat* wn = Ws + ((kb + 1u) & 1u) * B_STRIDE;
+                nax_p12_decode_2chk(p12r, (kb + 1u) * 8u + qk * 2u, (kb + 2u) * BK, a_n, b_n, wn + bo0, wn + bo1);
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* red = (threadgroup float*)Ws;
+        if (sg_k == 1u && active_sg) {
+            const uint roff = (sg_m * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k == 0u && active_sg) {
+            const uint roff = (sg_m * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+            nax_p12_store_16x32<OutT>(Y, seg_N, m0 + sr, n0, sg_rows, sc, D0, D1);
+        }
+        return;
+    }
+
+    const uint sr        = sg * 16u;
+    const bool active_sg = (sr < tile_rows);
+    const uint sg_rows   = active_sg ? min(16u, tile_rows - sr) : 0u;
+    const ulong x_off0   = ulong(m0 + sr + (active_sg ? min(uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x);
+    const ulong x_off1   = ulong(m0 + sr + (active_sg ? min(8u + uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x);
+    vec<float, 8> D0 = vec<float, 8>(0.0f);
+    vec<float, 8> D1 = vec<float, 8>(0.0f);
+    for (uint kb = 0u; kb < n_steps; ++kb) {
+        const bool more = (kb + 1u < n_steps);
+        if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 8u + qk * 2u, a_n, b_n);
+        const threadgroup bfloat* wb = Ws + (kb & 1u) * B_STRIDE;
+        const uint k_base = kb * BK;
+        if (active_sg) {
+            vec<bfloat, 8> B0[2], B1[2];
+            nax_load_b16x32_swz64_t<bfloat>(wb, 0u, sc, B0, B1);
+            const device bfloat* xp0 = x_bf + x_off0 + k_base;
+            const device bfloat* xp1 = x_bf + x_off1 + k_base;
+            const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+            const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+            const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+            const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+            vec<bfloat, 8> A0, A1;
+            _Pragma("clang loop unroll(full)")
+            for (short c = 0; c < 4; ++c) { A0[c] = a00[c]; A0[4 + c] = a10[c]; A1[c] = a01[c]; A1[4 + c] = a11[c]; }
+            nax_mma_bf16_16x32x16(D0, D1, A0, B0[0], B1[0]);
+            nax_mma_bf16_16x32x16(D0, D1, A1, B0[1], B1[1]);
+        }
+        if (more) {
+            threadgroup bfloat* wn = Ws + ((kb + 1u) & 1u) * B_STRIDE;
+            nax_p12_decode_2chk(p12r, (kb + 1u) * 8u + qk * 2u, (kb + 2u) * BK, a_n, b_n, wn + bo0, wn + bo1);
+        }
+        if (active_sg) {
+            vec<bfloat, 8> B0[2], B1[2];
+            nax_load_b16x32_swz64_t<bfloat>(wb, 32u, sc, B0, B1);
+            const device bfloat* xp0 = x_bf + x_off0 + k_base + 32u;
+            const device bfloat* xp1 = x_bf + x_off1 + k_base + 32u;
+            const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+            const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+            const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+            const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+            vec<bfloat, 8> A0, A1;
+            _Pragma("clang loop unroll(full)")
+            for (short c = 0; c < 4; ++c) { A0[c] = a00[c]; A0[4 + c] = a10[c]; A1[c] = a01[c]; A1[4 + c] = a11[c]; }
+            nax_mma_bf16_16x32x16(D0, D1, A0, B0[0], B1[0]);
+            nax_mma_bf16_16x32x16(D0, D1, A1, B0[1], B1[1]);
+        }
+        if (more) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (active_sg) nax_p12_store_16x32<OutT>(Y, seg_N, m0 + sr, n0, sg_rows, sc, D0, D1);
+}
+
+// 15b2. Lossless P12 8-SG `BN=32, BK=128` 8 KiB SB XOR-swz128 (`32/32 SGs/core`, 128 B full cache lines!)
+template <typename T>
+inline void nax_load_b16x16_swz128_t(const threadgroup T* base,
+                                     uint k_off,
+                                     short2 sc,
+                                     thread vec<T, 8>& B0,
+                                     thread vec<T, 8>& B1) {
+    const uint r0 = uint(sc.y), r1 = r0 + 8u, cx = uint(sc.x);
+    const uint swz = (r0 & 7u) << 3;
+    const uint c0  = (k_off + cx) ^ swz;
+    const vec<T, 4> b00 = *(const threadgroup vec<T, 4>*)(base + r0 * 128u + c0);
+    const vec<T, 4> b01 = *(const threadgroup vec<T, 4>*)(base + r1 * 128u + c0);
+    const vec<T, 4> b10 = *(const threadgroup vec<T, 4>*)(base + (16u + r0) * 128u + c0);
+    const vec<T, 4> b11 = *(const threadgroup vec<T, 4>*)(base + (16u + r1) * 128u + c0);
+    _Pragma("clang loop unroll(full)")
+    for (short j = 0; j < 4; ++j) {
+        B0[j] = b00[j]; B0[4 + j] = b01[j];
+        B1[j] = b10[j]; B1[4 + j] = b11[j];
+    }
+}
+
+template <typename OutT>
+inline void nax_dense_p12_v016_sb8_k128_tile(device const ushort* X,
+                                             device const uchar*  W,
+                                             device const uint*   p12_aux,
+                                             device OutT*         Y,
+                                             threadgroup bfloat*  Ws, // exact 8,192 B (`32 * 128` bf16)
+                                             uint M, uint seg_N, uint K, uint total_W_rows,
+                                             uint wrow_off, uint m0, uint n0,
+                                             uint tid, uint sg, uint lane) {
+    constexpr uint BK = 128u, LD = 128u;
+    const uint tile_rows = min(64u, M - m0);
+    const short2 sc      = nax_frag16_coord(lane);
+    const uint br        = tid >> 3;
+    const uint qk        = tid & 7u;
+    const uint swz       = (br & 7u) << 3;
+    const uint bo0       = br * LD + ((qk * 16u + 0u) ^ swz);
+    const uint bo1       = br * LD + ((qk * 16u + 8u) ^ swz);
+    P12SingleRow p12r    = nax_p12_init1(W, p12_aux, total_W_rows, seg_N, K, wrow_off, n0, br);
+
+    const uint n_steps = K / BK;
+    device const bfloat* x_bf = (device const bfloat*)X;
+
+    uint4 a_c = uint4(0u), a_n = uint4(0u);
+    uint2 b_c = uint2(0u), b_n = uint2(0u);
+    nax_p12_fetch_2chk(p12r, qk * 2u, a_c, b_c);
+
+    if (tile_rows <= 16u) {
+        const uint k_off   = sg * 16u;
+        const ulong x_off0 = ulong(m0 + min(uint(sc.y), tile_rows - 1u)) * K + uint(sc.x) + k_off;
+        const ulong x_off1 = ulong(m0 + min(8u + uint(sc.y), tile_rows - 1u)) * K + uint(sc.x) + k_off;
+        vec<float, 8> D0 = vec<float, 8>(0.0f);
+        vec<float, 8> D1 = vec<float, 8>(0.0f);
+        for (uint kb = 0u; kb < n_steps; ++kb) {
+            nax_p12_decode_2chk(p12r, kb * 16u + qk * 2u, (kb + 1u) * BK, a_c, b_c, Ws + bo0, Ws + bo1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool more = (kb + 1u < n_steps);
+            if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 16u + qk * 2u, a_n, b_n);
+            vec<bfloat, 8> B0, B1;
+            nax_load_b16x16_swz128_t<bfloat>(Ws, k_off, sc, B0, B1);
+            const uint k_base = kb * BK;
+            const vec<bfloat, 4> a0 = *(const device vec<bfloat, 4>*)(x_bf + x_off0 + k_base);
+            const vec<bfloat, 4> a1 = *(const device vec<bfloat, 4>*)(x_bf + x_off1 + k_base);
+            vec<bfloat, 8> A;
+            _Pragma("clang loop unroll(full)")
+            for (short c = 0; c < 4; ++c) { A[c] = a0[c]; A[4 + c] = a1[c]; }
+            nax_mma_bf16_16x32x16(D0, D1, A, B0, B1);
+            if (more) { threadgroup_barrier(mem_flags::mem_threadgroup); a_c = a_n; b_c = b_n; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* red = (threadgroup float*)Ws;
+        if (sg >= 4u) {
+            const uint roff = ((sg - 4u) * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 4u) {
+            const uint roff = (sg * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg >= 2u && sg < 4u) {
+            const uint roff = ((sg - 2u) * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg < 2u) {
+            const uint roff = (sg * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 1u) {
+            const uint roff = lane * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            const uint roff = lane * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+            nax_p12_store_16x32<OutT>(Y, seg_N, m0, n0, tile_rows, sc, D0, D1);
+        }
+        return;
+    }
+
+    if (tile_rows <= 32u) {
+        const uint sg_m      = sg >> 2;
+        const uint sg_k      = sg & 3u;
+        const uint sr        = sg_m * 16u;
+        const uint k_off     = sg_k * 32u;
+        const bool active_sg = (sr < tile_rows);
+        const uint sg_rows   = active_sg ? min(16u, tile_rows - sr) : 0u;
+        const ulong x_off0   = ulong(m0 + sr + (active_sg ? min(uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+        const ulong x_off1   = ulong(m0 + sr + (active_sg ? min(8u + uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+        vec<float, 8> D0 = vec<float, 8>(0.0f);
+        vec<float, 8> D1 = vec<float, 8>(0.0f);
+        for (uint kb = 0u; kb < n_steps; ++kb) {
+            nax_p12_decode_2chk(p12r, kb * 16u + qk * 2u, (kb + 1u) * BK, a_c, b_c, Ws + bo0, Ws + bo1);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            const bool more = (kb + 1u < n_steps);
+            if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 16u + qk * 2u, a_n, b_n);
+            if (active_sg) {
+                vec<bfloat, 8> B00, B10, B01, B11;
+                nax_load_b16x16_swz128_t<bfloat>(Ws, k_off,       sc, B00, B10);
+                nax_load_b16x16_swz128_t<bfloat>(Ws, k_off + 16u, sc, B01, B11);
+                const uint k_base = kb * BK;
+                const device bfloat* xp0 = x_bf + x_off0 + k_base;
+                const device bfloat* xp1 = x_bf + x_off1 + k_base;
+                const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+                const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+                const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+                const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+                vec<bfloat, 8> A0, A1;
+                _Pragma("clang loop unroll(full)")
+                for (short c = 0; c < 4; ++c) { A0[c] = a00[c]; A0[4 + c] = a10[c]; A1[c] = a01[c]; A1[4 + c] = a11[c]; }
+                nax_mma_bf16_16x32x16(D0, D1, A0, B00, B10);
+                nax_mma_bf16_16x32x16(D0, D1, A1, B01, B11);
+            }
+            if (more) { threadgroup_barrier(mem_flags::mem_threadgroup); a_c = a_n; b_c = b_n; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup float* red = (threadgroup float*)Ws;
+        if (sg_k >= 2u && active_sg) {
+            const uint roff = ((sg_m * 2u + (sg_k - 2u)) * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k < 2u && active_sg) {
+            const uint roff = ((sg_m * 2u + sg_k) * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k == 1u && active_sg) {
+            const uint roff = (sg_m * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k == 0u && active_sg) {
+            const uint roff = (sg_m * 32u + lane) * 16u;
+            _Pragma("clang loop unroll(full)")
+            for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+            nax_p12_store_16x32<OutT>(Y, seg_N, m0 + sr, n0, sg_rows, sc, D0, D1);
+        }
+        return;
+    }
+
+    const uint sg_m      = sg >> 1;
+    const uint sg_k      = sg & 1u;
+    const uint sr        = sg_m * 16u;
+    const uint k_off     = sg_k * 64u;
+    const bool active_sg = (sr < tile_rows);
+    const uint sg_rows   = active_sg ? min(16u, tile_rows - sr) : 0u;
+    const ulong x_off0   = ulong(m0 + sr + (active_sg ? min(uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+    const ulong x_off1   = ulong(m0 + sr + (active_sg ? min(8u + uint(sc.y), sg_rows - 1u) : 0u)) * K + uint(sc.x) + k_off;
+    vec<float, 8> D0 = vec<float, 8>(0.0f);
+    vec<float, 8> D1 = vec<float, 8>(0.0f);
+    for (uint kb = 0u; kb < n_steps; ++kb) {
+        nax_p12_decode_2chk(p12r, kb * 16u + qk * 2u, (kb + 1u) * BK, a_c, b_c, Ws + bo0, Ws + bo1);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool more = (kb + 1u < n_steps);
+        if (more) nax_p12_fetch_2chk(p12r, (kb + 1u) * 16u + qk * 2u, a_n, b_n);
+        if (active_sg) {
+            const uint k_base = kb * BK;
+            _Pragma("clang loop unroll(full)")
+            for (uint kh = 0u; kh < 2u; ++kh) {
+                const uint ko = k_off + kh * 32u;
+                vec<bfloat, 8> B00, B10, B01, B11;
+                nax_load_b16x16_swz128_t<bfloat>(Ws, ko,       sc, B00, B10);
+                nax_load_b16x16_swz128_t<bfloat>(Ws, ko + 16u, sc, B01, B11);
+                const device bfloat* xp0 = x_bf + x_off0 + k_base + kh * 32u;
+                const device bfloat* xp1 = x_bf + x_off1 + k_base + kh * 32u;
+                const vec<bfloat, 4> a00 = *(const device vec<bfloat, 4>*)(xp0);
+                const vec<bfloat, 4> a01 = *(const device vec<bfloat, 4>*)(xp0 + 16u);
+                const vec<bfloat, 4> a10 = *(const device vec<bfloat, 4>*)(xp1);
+                const vec<bfloat, 4> a11 = *(const device vec<bfloat, 4>*)(xp1 + 16u);
+                vec<bfloat, 8> A0, A1;
+                _Pragma("clang loop unroll(full)")
+                for (short c = 0; c < 4; ++c) { A0[c] = a00[c]; A0[4 + c] = a10[c]; A1[c] = a01[c]; A1[4 + c] = a11[c]; }
+                nax_mma_bf16_16x32x16(D0, D1, A0, B00, B10);
+                nax_mma_bf16_16x32x16(D0, D1, A1, B01, B11);
+            }
+        }
+        if (more) { threadgroup_barrier(mem_flags::mem_threadgroup); a_c = a_n; b_c = b_n; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float* red = (threadgroup float*)Ws;
+    if (sg_k == 1u && active_sg) {
+        const uint roff = (sg_m * 32u + lane) * 16u;
+        _Pragma("clang loop unroll(full)")
+        for (short j = 0; j < 8; ++j) { red[roff + uint(j)] = D0[j]; red[roff + 8u + uint(j)] = D1[j]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_k == 0u && active_sg) {
+        const uint roff = (sg_m * 32u + lane) * 16u;
+        _Pragma("clang loop unroll(full)")
+        for (short j = 0; j < 8; ++j) { D0[j] += red[roff + uint(j)]; D1[j] += red[roff + 8u + uint(j)]; }
+        nax_p12_store_16x32<OutT>(Y, seg_N, m0 + sr, n0, sg_rows, sc, D0, D1);
+    }
+}
+
+#define DEFINE_NAX_P12_V016(NAME, TILE_FN, WS_LEN, OUT_T)                                        \
+kernel void NAME(device const uchar*     W      [[buffer(0)]],                                   \
+                 device const uchar*     S_b    [[buffer(1)]],                                   \
+                 device const float*     amax_s [[buffer(2)]],                                   \
+                 device const ushort*    X      [[buffer(3)]],                                   \
+                 device const ushort*    G      [[buffer(4)]],                                   \
+                 device OUT_T*           Y      [[buffer(5)]],                                   \
+                 constant NaxGemmParams& p      [[buffer(6)]],                                   \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    (void)amax_s; (void)G;                                                                       \
+    alignas(16) threadgroup bfloat Ws[WS_LEN];                                                   \
+    const uint2 stg = nax_swizzle_tile(tg, p.m, p.n, 64u, 32u, p.swz_log);                       \
+    const uint m0 = stg.y * 64u, n0 = stg.x * 32u;                                               \
+    if (m0 >= p.m || n0 >= p.n) return;                                                          \
+    TILE_FN<OUT_T>(X, W, (device const uint*)S_b, Y, Ws,                                         \
+                   p.m, p.n, p.k, p.n, 0u, m0, n0, tid, sg, lane);                               \
+}
+
+DEFINE_NAX_P12_V016(nax_gemm_p12_bf16_v016_sb4_k64,  nax_dense_p12_v016_sb4_k64_tile,  2048u, ushort)
+DEFINE_NAX_P12_V016(nax_gemm_p12_bf16_v016_db8_k64,  nax_dense_p12_v016_db8_k64_tile,  4096u, ushort)
+DEFINE_NAX_P12_V016(nax_gemm_p12_bf16_v016_sb8_k128, nax_dense_p12_v016_sb8_k128_tile, 4096u, ushort)
+DEFINE_NAX_P12_V016(nax_gemm_p12_f32_v016_sb8_k128,  nax_dense_p12_v016_sb8_k128_tile, 4096u, float)
+
+#define DEFINE_NAX_INPROJ_UNI_P12_V016(NAME, TILE_FN, WS_LEN)                                    \
+kernel void NAME(device const uchar*       W        [[buffer(0)]],                               \
+                 device const uchar*       S_b      [[buffer(1)]],                               \
+                 device const float*       scales   [[buffer(2)]],                               \
+                 device const ushort*      x_q      [[buffer(3)]],                               \
+                 device const ushort*      x_k      [[buffer(4)]],                               \
+                 device const ushort*      x_v      [[buffer(5)]],                               \
+                 device ushort*            out_q    [[buffer(6)]],                               \
+                 device ushort*            out_r    [[buffer(7)]],                               \
+                 device ushort*            out_gate [[buffer(8)]],                               \
+                 device ushort*            out_sink [[buffer(9)]],                               \
+                 device ushort*            out_k    [[buffer(10)]],                              \
+                 device ushort*            out_v    [[buffer(11)]],                              \
+                 device ushort*            out_kt   [[buffer(12)]],                              \
+                 device ushort*            out_vt   [[buffer(13)]],                              \
+                 constant NaxInProjParams& p        [[buffer(14)]],                              \
+                 uint2 tg   [[threadgroup_position_in_grid]],                                    \
+                 uint  tid  [[thread_index_in_threadgroup]],                                     \
+                 uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
+                 uint  lane [[thread_index_in_simdgroup]]) {                                     \
+    (void)scales;                                                                                \
+    alignas(16) threadgroup bfloat Ws[WS_LEN];                                                   \
+    constexpr uint T_Q = 96u, T_R = 108u, T_G = 204u, T_S = 205u, T_K = 237u, T_V = 269u;        \
+    const bool is_full = (p.flags & 1u) != 0u;                                                   \
+    const uint max_tx  = is_full ? 271u : 269u;                                                  \
+    const uint2 stg = nax_swizzle_tile(tg, p.m, max_tx * 32u, 64u, 32u, p.pad[1]);               \
+    const uint m0   = stg.y * 64u;                                                               \
+    if (stg.x >= max_tx || m0 >= p.m) return;                                                    \
+    uint wrow_off, seg_n, local_tx;                                                              \
+    device const ushort* X_sel; device ushort* Y_sel;                                            \
+    if (stg.x < T_Q) {                                                                           \
+        wrow_off = 0u;    seg_n = 3072u; local_tx = stg.x;       X_sel = x_q; Y_sel = out_q;     \
+    } else if (stg.x < T_R) {                                                                    \
+        wrow_off = 3072u; seg_n = 384u;  local_tx = stg.x - T_Q; X_sel = x_q; Y_sel = out_r;     \
+    } else if (stg.x < T_G) {                                                                    \
+        wrow_off = 3456u; seg_n = 3072u; local_tx = stg.x - T_R; X_sel = x_q; Y_sel = out_gate;  \
+    } else if (stg.x < T_S) {                                                                    \
+        wrow_off = 6528u; seg_n = 24u;   local_tx = 0u;          X_sel = x_q; Y_sel = out_sink;  \
+    } else if (stg.x < T_K) {                                                                    \
+        wrow_off = 6552u; seg_n = 1024u; local_tx = stg.x - T_S; X_sel = x_k; Y_sel = out_k;     \
+    } else if (stg.x < T_V) {                                                                    \
+        wrow_off = 7576u; seg_n = 1024u; local_tx = stg.x - T_K; X_sel = x_v; Y_sel = out_v;     \
+    } else if (is_full && stg.x == T_V) {                                                        \
+        wrow_off = 8600u; seg_n = 32u;   local_tx = 0u;          X_sel = x_k; Y_sel = out_kt;    \
+    } else {                                                                                     \
+        wrow_off = 8632u; seg_n = 32u;   local_tx = 0u;          X_sel = x_v; Y_sel = out_vt;    \
+    }                                                                                            \
+    TILE_FN<ushort>(X_sel, W, (device const uint*)S_b, Y_sel, Ws,                                \
+                    p.m, seg_n, p.k, p.total_out_rows, wrow_off, m0, local_tx * 32u,             \
+                    tid, sg, lane);                                                              \
+}
+
+DEFINE_NAX_INPROJ_UNI_P12_V016(nax_inproj_uni_p12_v016_db8_k64,  nax_dense_p12_v016_db8_k64_tile,  4096u)
+DEFINE_NAX_INPROJ_UNI_P12_V016(nax_inproj_uni_p12_v016_sb8_k128, nax_dense_p12_v016_sb8_k128_tile, 4096u)
