@@ -865,7 +865,7 @@ private:
     MetalPipeline pso_decode_bf16_nax_v15_w4c1024_[6];  // 0=mr1, 1=mr2g(R=2..4), 2=mr5, 3=mr8, 4=mr16, 5=tree
     // v0.16.0 Target 2: Proven BF16 Batch mr6 + 40-Core Wave-Aligned c=1 16K/32K NAX winners
     MetalPipeline pso_decode_bf16_batch_v16p_w4_mr6_;     // B>=10 mr6 (EP_B=3, PV128, RAGGED_HR1)
-    MetalPipeline pso_decode_whtq4_nax_v16_w4c1664_[7];   // pos0>=24K (160 TGs = 4*40 cores @ 32K)
+    MetalPipeline pso_decode_whtq4_nax_v16_w4c1664_[7];   // 24K..33263 (<=160 TGs = 4*40 cores @ 32K)
     MetalPipeline pso_decode_whtq4_nax_v16_w4c1152_[7];   // 8K..24K   (120 TGs = 3*40 cores @ 16K)
     MetalPipeline pso_decode_bf16_nax_v16_w4c1792_[6];    // pos0>=8K  (40/80 TGs @ 8K, 80/160 TGs @ 16K)
     MetalPipeline pso_tree_commit_compact_;

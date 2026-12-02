@@ -2954,7 +2954,7 @@ void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnD
                                           : ((p.pos0 >= 8192u) ? 3u : ((p.pos0 >= 2048u) ? 2u : 1u)))
             : ((v011_wht_swa_mode_ < 4u) ? v011_wht_swa_mode_ : 0u);
         const bool v15_full_c2048 = use_whtq4_v15 && (whtq4_mode == 3u) && (p.pos0 >= 24576u);
-        const bool v16_full_c1664 = use_whtq4_v16 && (whtq4_mode == 3u) && (p.pos0 >= 24576u);
+        const bool v16_full_c1664 = use_whtq4_v16 && (whtq4_mode == 3u) && (p.pos0 >= 24576u) && (p.pos0 < 33264u);
         const bool v16_full_c1152 = use_whtq4_v16 && (whtq4_mode == 3u) && (p.pos0 < 24576u);
         const uint32_t kChunk = v16_full_c1664 ? 1664u
                               : v16_full_c1152 ? 1152u
