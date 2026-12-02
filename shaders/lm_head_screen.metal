@@ -581,6 +581,237 @@ kernel void screen_fp8_gemv_pass1(device const ushort*      h_bf16 [[buffer(0)]]
     }
 }
 
+// v0.13.0 Bit-Exact `[G0.4]` HeadScreen Pass 1 Variants:
+// Hoists `bf_unpack` ONCE per `c` across all `RS` rows + hoisted `wa` + 1-step `uint2` weight prefetch
+// + optional zero-`s_h` L1 broadcast (`USE_SH=false`) + `RS=2` vs `RS=4` (0-bit-diff guaranteed!).
+#pragma clang fp contract(fast)
+inline float sc_fp8_dot8_u2_f4(uint2 w, float4 x0, float4 x1, thread uint& nan_mask) {
+    nan_mask |= fp8_word_nan_mask(w.x) | fp8_word_nan_mask(w.y);
+    const float2 a0 = mx_e4m3_x2(w.x & 0x00FF00FFu), b0 = mx_e4m3_x2((w.x >> 8) & 0x00FF00FFu);
+    const float2 a1 = mx_e4m3_x2(w.y & 0x00FF00FFu), b1 = mx_e4m3_x2((w.y >> 8) & 0x00FF00FFu);
+    float4 p0 = float4(a0.x, b0.x, a0.y, b0.y) * x0;
+    p0 = fma(float4(a1.x, b1.x, a1.y, b1.y), x1, p0);
+    return (p0.x + p0.y) + (p0.z + p0.w);
+}
+
+template <int RS, bool USE_SH>
+inline void sc_fp8_gemv_v013_sg32(device const ushort*     h_bf16,
+                                  threadgroup const uint4* s_h,
+                                  device const uchar*      q_fp8,
+                                  device const float*      scales,
+                                  uint V, uint D, uint nb, uint lane,
+                                  bool x_a16, bool scale_per_row, bool w_a16,
+                                  thread uint (&out_bits)[RS]) {
+    if (nb >= V) {
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < RS; ++r) out_bits[r] = 0u;
+        return;
+    }
+    device const uchar* wr[RS];
+    float sc[RS], acc[RS];
+    uint  nm[RS];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < RS; ++r) {
+        const uint n = min(nb + uint(r), V - 1u);
+        wr[r]  = q_fp8 + ulong(n) * D;
+        sc[r]  = scales[scale_per_row ? n : 0u] * 256.0f;
+        nm[r]  = 0u;
+        acc[r] = 0.0f;
+    }
+
+    const uint k8 = D >> 3;
+    const bool wa = w_a16 && ((D & 7u) == 0u);
+    const bool use_sh_now = USE_SH && (D <= 2304u);
+
+    if (wa && lane < k8) {
+        uint2 w_cur[RS];
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < RS; ++r) w_cur[r] = *(device const uint2*)(wr[r] + lane * 8u);
+        if (use_sh_now) {
+            for (uint c = lane; c < k8; c += 32u) {
+                uint2 wv[RS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RS; ++r) wv[r] = w_cur[r];
+                if (c + 32u < k8) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < RS; ++r) w_cur[r] = *(device const uint2*)(wr[r] + (c + 32u) * 8u);
+                }
+                const uint4 xv = s_h[c];
+                const float4 x0 = float4(bf_lo(xv.x), bf_hi(xv.x), bf_lo(xv.y), bf_hi(xv.y));
+                const float4 x1 = float4(bf_lo(xv.z), bf_hi(xv.z), bf_lo(xv.w), bf_hi(xv.w));
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RS; ++r) acc[r] += sc_fp8_dot8_u2_f4(wv[r], x0, x1, nm[r]);
+            }
+        } else if (x_a16) {
+            device const uint4* h4 = (device const uint4*)h_bf16;
+            for (uint c = lane; c < k8; c += 32u) {
+                uint2 wv[RS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RS; ++r) wv[r] = w_cur[r];
+                if (c + 32u < k8) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < RS; ++r) w_cur[r] = *(device const uint2*)(wr[r] + (c + 32u) * 8u);
+                }
+                const uint4 xv = h4[c];
+                const float4 x0 = float4(bf_lo(xv.x), bf_hi(xv.x), bf_lo(xv.y), bf_hi(xv.y));
+                const float4 x1 = float4(bf_lo(xv.z), bf_hi(xv.z), bf_lo(xv.w), bf_hi(xv.w));
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RS; ++r) acc[r] += sc_fp8_dot8_u2_f4(wv[r], x0, x1, nm[r]);
+            }
+        } else {
+            for (uint c = lane; c < k8; c += 32u) {
+                uint2 wv[RS];
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RS; ++r) wv[r] = w_cur[r];
+                if (c + 32u < k8) {
+                    _Pragma("clang loop unroll(full)")
+                    for (int r = 0; r < RS; ++r) w_cur[r] = *(device const uint2*)(wr[r] + (c + 32u) * 8u);
+                }
+                const uint4 xv = bf_load8(h_bf16 + c * 8u, false);
+                const float4 x0 = float4(bf_lo(xv.x), bf_hi(xv.x), bf_lo(xv.y), bf_hi(xv.y));
+                const float4 x1 = float4(bf_lo(xv.z), bf_hi(xv.z), bf_lo(xv.w), bf_hi(xv.w));
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < RS; ++r) acc[r] += sc_fp8_dot8_u2_f4(wv[r], x0, x1, nm[r]);
+            }
+        }
+    } else {
+        for (uint c = lane; c < k8; c += 32u) {
+            const uint4 xv = use_sh_now ? s_h[c] : bf_load8(h_bf16 + c * 8u, x_a16);
+            const float4 x0 = float4(bf_lo(xv.x), bf_hi(xv.x), bf_lo(xv.y), bf_hi(xv.y));
+            const float4 x1 = float4(bf_lo(xv.z), bf_hi(xv.z), bf_lo(xv.w), bf_hi(xv.w));
+            _Pragma("clang loop unroll(full)")
+            for (int r = 0; r < RS; ++r) {
+                device const uchar* wp = wr[r] + c * 8u;
+                const uint2 wv = wa ? *(device const uint2*)wp : uint2(*(device const packed_uint2*)wp);
+                acc[r] += sc_fp8_dot8_u2_f4(wv, x0, x1, nm[r]);
+            }
+        }
+    }
+
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < RS; ++r) {
+        const float s = simd_sum(acc[r]) * sc[r];
+        const uint  m = simd_max(nm[r] & 0x80808080u);
+        out_bits[r] = (m != 0u || !ink_isfinite(sc[r])) ? 0x7FC00000u : as_type<uint>(s);
+    }
+}
+#pragma clang fp contract(off) reassociate(off)
+
+template <int RS, uint NSG, bool USE_SH>
+inline void screen_fp8_pass1_v013_impl(device const ushort*      h_bf16,
+                                       device const uchar*       q_fp8,
+                                       device const float*       scales,
+                                       device const uint*        b_bits,
+                                       device uint*              a_bits,
+                                       device uint*              ws_u32,
+                                       constant ScreenGemvParams& p,
+                                       threadgroup uint4*        s_h,
+                                       threadgroup uint*         s_hn,
+                                       threadgroup uint*         s_lkey,
+                                       threadgroup uint*         s_bad,
+                                       uint tg, uint tid, uint sg, uint lane) {
+    const uint V = p.vocab_size;
+    const uint D = p.hidden_size;
+    const bool x_a16         = (p.flags & 1u) != 0u;
+    const bool scale_per_row = (p.flags & 2u) != 0u;
+    const bool w_a16         = (p.flags & 4u) != 0u;
+
+    if constexpr (USE_SH) {
+        if (D <= 2304u) {
+            const uint k8 = D / 8u;
+            for (uint i = tid; i < k8; i += NSG * 32u) {
+                s_h[i] = bf_load8(h_bf16 + i * 8u, x_a16);
+            }
+        }
+    }
+    if (sg == 0u) {
+        const uint hnu = sc_compute_hn_sg0(h_bf16, D, lane);
+        if (lane == 0u) {
+            s_hn[0] = hnu;
+            if (tg == 0u) ws_u32[128u] = hnu;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint nb = (tg * NSG + sg) * uint(RS);
+    uint out_bits[RS];
+    sc_fp8_gemv_v013_sg32<RS, USE_SH>(h_bf16, s_h, q_fp8, scales, V, D, nb, lane, x_a16, scale_per_row, w_a16, out_bits);
+
+    const uint  hn_u = s_hn[0];
+    const float hn   = as_type<float>(hn_u);
+    uint bad      = ((hn_u & 0x7F800000u) == 0x7F800000u || V == 0u) ? 1u : 0u;
+    uint lmax_key = 0u;
+
+    if (lane == 0u && nb < V) {
+        _Pragma("clang loop unroll(full)")
+        for (uint r = 0u; r < uint(RS); ++r) {
+            const uint n = nb + r;
+            if (n < V) {
+                const uint au = out_bits[r];
+                a_bits[n] = au;
+                const uint bu = b_bits[n];
+                const bool ok_ab = ((au & 0x7F800000u) != 0x7F800000u)
+                                && ((bu & 0x7F800000u) != 0x7F800000u)
+                                && ((bu & 0x80000000u) == 0u);
+                if (!ok_ab) {
+                    bad = 1u;
+                } else {
+                    const float an = as_type<float>(au);
+                    const float bn = as_type<float>(bu);
+                    const float mn = fma(hn, bn, fabs(an));
+                    if (!ink_isfinite(mn) || !(mn <= SC_M_MAX)) {
+                        bad = 1u;
+                    } else {
+                        const float lo = sc_lohi_exact(an, hn, bn).x;
+                        if (!ink_isfinite(lo)) bad = 1u;
+                        else lmax_key = max(lmax_key, ieee_order_key(lo));
+                    }
+                }
+            }
+        }
+    }
+
+    lmax_key = simd_max(lmax_key);
+    bad      = simd_max(bad);
+    if (lane == 0u) {
+        s_lkey[sg] = lmax_key;
+        s_bad[sg]  = bad;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint lk = 0u, bd = 0u;
+        _Pragma("clang loop unroll(full)")
+        for (uint j = 0u; j < NSG; ++j) {
+            lk = max(lk, s_lkey[j]);
+            bd |= s_bad[j];
+        }
+        const uint slot = tg & 63u;
+        device atomic_uint* ws_lk = (device atomic_uint*)(ws_u32 + slot);
+        if (lk > atomic_load_explicit(ws_lk, memory_order_relaxed)) {
+            atomic_fetch_max_explicit(ws_lk, lk, memory_order_relaxed);
+        }
+        if (bd != 0u) {
+            device atomic_uint* ws_bd = (device atomic_uint*)(ws_u32 + 64u + slot);
+            atomic_fetch_or_explicit(ws_bd, bd, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void screen_fp8_gemv_pass1_v013(device const ushort*      h_bf16 [[buffer(0)]],
+                                       device const uchar*       q_fp8  [[buffer(1)]],
+                                       device const float*       scales [[buffer(2)]],
+                                       device const uint*        b_bits [[buffer(3)]],
+                                       device uint*              a_bits [[buffer(4)]],
+                                       device uint*              ws_u32 [[buffer(5)]],
+                                       constant ScreenGemvParams& p     [[buffer(6)]],
+                                       uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+                                       uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup uint4 s_h[288];
+    threadgroup uint  s_hn[1], s_lkey[8], s_bad[8];
+    screen_fp8_pass1_v013_impl<4, 8u, true>(h_bf16, q_fp8, scales, b_bits, a_bits, ws_u32, p, s_h, s_hn, s_lkey, s_bad, tg, tid, sg, lane);
+}
+
 // Fused Pass 2 + Atomic Last-TG Compact (self-resetting `ctr_u32` + self-resetting `ws_u32[0..127]`!)
 kernel void head_screen_pass2_compact(device const uint*              a_bits   [[buffer(0)]],
                                       device const uint*              b_bits   [[buffer(1)]],
