@@ -505,7 +505,13 @@ Status encode_chat_messages(const Tokenizer& tokenizer,
     if (!st.ok()) return st;
 
     out_ids->clear();
+    size_t est_chars = 64u;
+    for (const auto& msg : messages) {
+        est_chars += msg.content.size() + msg.reasoning_content.size() + 16u;
+    }
+    out_ids->reserve(est_chars / 3u + 32u);
     std::vector<int32_t> tmp;
+    tmp.reserve(est_chars / 3u + 16u);
 
     auto append_text = [&](std::string_view text) -> Status {
         if (text.empty()) return Status::Ok();

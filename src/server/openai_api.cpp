@@ -967,9 +967,17 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     BurstScopeGuard burst_guard(this);
 
     thread_local simdjson::dom::parser parser;
-    simdjson::padded_string padded(req.body.data(), req.body.size());
     simdjson::dom::element root_el;
-    auto perr = parser.parse(padded).get(root_el);
+    simdjson::error_code perr;
+    const char* no_v014_http_env = std::getenv("DYNAMO_NO_V014_HTTP_FAST");
+    const bool v014_http_fast = !(no_v014_http_env != nullptr && no_v014_http_env[0] != '\0' &&
+                                  std::strcmp(no_v014_http_env, "0") != 0);
+    if (v014_http_fast && req.body.capacity() >= req.body.size() + simdjson::SIMDJSON_PADDING) {
+        perr = parser.parse(simdjson::padded_string_view(req.body.data(), req.body.size(), req.body.capacity())).get(root_el);
+    } else {
+        simdjson::padded_string padded(req.body.data(), req.body.size());
+        perr = parser.parse(padded).get(root_el);
+    }
     if (perr) {
         set_error(resp, 400, "invalid_request_error",
                   "Invalid JSON body: " + std::string(simdjson::error_message(perr)));
@@ -1427,9 +1435,17 @@ void OpenAiApiHandler::handle_completions(const HttpRequest& req,
     BurstScopeGuard burst_guard(this);
 
     thread_local simdjson::dom::parser parser;
-    simdjson::padded_string padded(req.body.data(), req.body.size());
     simdjson::dom::element root_el;
-    auto perr = parser.parse(padded).get(root_el);
+    simdjson::error_code perr;
+    const char* no_v014_http_env = std::getenv("DYNAMO_NO_V014_HTTP_FAST");
+    const bool v014_http_fast = !(no_v014_http_env != nullptr && no_v014_http_env[0] != '\0' &&
+                                  std::strcmp(no_v014_http_env, "0") != 0);
+    if (v014_http_fast && req.body.capacity() >= req.body.size() + simdjson::SIMDJSON_PADDING) {
+        perr = parser.parse(simdjson::padded_string_view(req.body.data(), req.body.size(), req.body.capacity())).get(root_el);
+    } else {
+        simdjson::padded_string padded(req.body.data(), req.body.size());
+        perr = parser.parse(padded).get(root_el);
+    }
     if (perr) {
         set_error(resp, 400, "invalid_request_error",
                   "Invalid JSON body: " + std::string(simdjson::error_message(perr)));

@@ -1123,6 +1123,16 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         device.get_pipeline("dflash_v013_top16_s2_remap_cand_batch", &pl_v013_top16_s2_remap_cand_batch_).ok() &&
         device.get_pipeline("dflash_v013_build_ln1_kp0_int8_nax_u16_half", &pl_v013_build_ln1_kp0_int8_nax_u16_half_).ok();
     (void)device.get_pipeline("dspark_unembed_fp8_nax_direct_m16_sg4", &pl_unembed_fp8_nax_direct_m16_sg4_);
+    has_v014_df_opt_ =
+        has_v013_df_fuse_ &&
+        device.get_pipeline("dflash_v014_pcn_ss_nvfp4_simt_m8_lg8", &pl_v014_pcn_ss_nvfp4_simt_m8_lg8_).ok() &&
+        device.get_pipeline("dflash_v014_swiglu_nvfp4_h16_3tg", &pl_v014_swiglu_nvfp4_h16_3tg_).ok() &&
+        device.get_pipeline("dflash_v014_linear_nvfp4_h16_u4", &pl_v014_linear_nvfp4_h16_u4_).ok() &&
+        device.get_pipeline("dflash_v014_swiglu_nvfp4_h64_u4", &pl_v014_swiglu_nvfp4_h64_u4_).ok() &&
+        device.get_pipeline("dflash_v014_linear_nvfp4_h64_u4", &pl_v014_linear_nvfp4_h64_u4_).ok() &&
+        device.get_pipeline("dflash_v014_pcn_ss_nvfp4_h64_bn16_u4", &pl_v014_pcn_ss_nvfp4_h64_bn16_u4_).ok() &&
+        device.get_pipeline("dspark_v014_unembed_fp8_nax_direct_m64_static", &pl_v014_unembed_fp8_nax_direct_m64_static_).ok() &&
+        device.get_pipeline("dspark_v014_unembed_fp8_simt_m8_p1", &pl_v014_unembed_fp8_simt_m8_p1_).ok();
     has_v090_ingest_ =
         device.get_pipeline("dflash_concat_fc_int8_ss", &pl_concat_fc_int8_ss_).ok() &&
         device.get_pipeline("dflash_ingest_kv_norm_rope_all5_nvfp4_h16", &pl_ingest_kv_norm_rope_all5_nvfp4_h16_).ok() &&
@@ -2649,13 +2659,24 @@ void DFlash2Drafter::encode_unembed_head(MetalCommandStream& s,
             const char* no_v013_h = std::getenv("DYNAMO_NO_V013_DFLASH_FUSE");
             const bool v013_h_on  = has_v013_df_fuse_ &&
                                     !(no_v013_h != nullptr && no_v013_h[0] != '\0' && std::strcmp(no_v013_h, "0") != 0);
-            const MetalPipeline& pl_d = (up.M <= 16u)
-                ? ((v013_h_on && pl_unembed_fp8_nax_direct_m16_sg4_.valid())
-                       ? pl_unembed_fp8_nax_direct_m16_sg4_ : pl_unembed_fp8_nax_direct_m16_)
-                : ((up.M <= 32u) ? pl_unembed_fp8_nax_direct_m32_ : pl_unembed_fp8_nax_direct_m64_);
-            const uint32_t bm_d = (up.M <= 16u) ? 16u : ((up.M <= 32u) ? 32u : 64u);
-            s.dispatch_threadgroups(pl_d, ceil_div(up.N, 64u), ceil_div(up.M, bm_d), 1,
-                                    128, 1, 1, dbufs, 5, &up, sizeof(up));
+            const char* no_v014_h = std::getenv("DYNAMO_NO_V014_DFLASH_OPT");
+            const bool v014_h_on  = v013_h_on && has_v014_df_opt_ &&
+                                    !(no_v014_h != nullptr && no_v014_h[0] != '\0' && std::strcmp(no_v014_h, "0") != 0);
+            if (v014_h_on && up.M <= 8u && (up.K % 128u) == 0u) {
+                s.dispatch_threadgroups(pl_v014_unembed_fp8_simt_m8_p1_, ceil_div(up.N, 16u), 1u, 1,
+                                        128, 1, 1, dbufs, 5, &up, sizeof(up));
+            } else if (v014_h_on && up.M > 32u && up.M <= 64u) {
+                s.dispatch_threadgroups(pl_v014_unembed_fp8_nax_direct_m64_static_, ceil_div(up.N, 64u), 1u, 1,
+                                        128, 1, 1, dbufs, 5, &up, sizeof(up));
+            } else {
+                const MetalPipeline& pl_d = (up.M <= 16u)
+                    ? ((v013_h_on && pl_unembed_fp8_nax_direct_m16_sg4_.valid())
+                           ? pl_unembed_fp8_nax_direct_m16_sg4_ : pl_unembed_fp8_nax_direct_m16_)
+                    : ((up.M <= 32u) ? pl_unembed_fp8_nax_direct_m32_ : pl_unembed_fp8_nax_direct_m64_);
+                const uint32_t bm_d = (up.M <= 16u) ? 16u : ((up.M <= 32u) ? 32u : 64u);
+                s.dispatch_threadgroups(pl_d, ceil_div(up.N, 64u), ceil_div(up.M, bm_d), 1,
+                                        128, 1, 1, dbufs, 5, &up, sizeof(up));
+            }
         } else if ((up.K % 128u) == 0u) {
             // M5 Max ABBA: m48/m64 beats BM=16 at M>32 (reads 75.5 MB FP8 head once); BM=16 wins at M<=32.
             if (!kNoMultiMHead && up.M > 48u && pl_unembed_fp8_nax_m64_.valid()) {
@@ -2949,9 +2970,13 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
     const char* no_v013_df_env = std::getenv("DYNAMO_NO_V013_DFLASH_FUSE");
     const bool v013_df_off = (no_v013_df_env != nullptr && no_v013_df_env[0] != '\0' &&
                               std::strcmp(no_v013_df_env, "0") != 0);
+    const char* no_v014_df_env = std::getenv("DYNAMO_NO_V014_DFLASH_OPT");
+    const bool v014_df_off = (no_v014_df_env != nullptr && no_v014_df_env[0] != '\0' &&
+                              std::strcmp(no_v014_df_env, "0") != 0);
     const bool use_v011_df        = !v011_df_off && use_v090_fp16 && has_v011_df_opt_;
     const bool use_v012_df        = !v012_df_off && use_v011_df && has_v012_df_opt_;
     const bool use_v013_df        = !v013_df_off && use_v012_df && has_v013_df_fuse_;
+    const bool use_v014_df        = !v014_df_off && use_v013_df && has_v014_df_opt_;
     const bool use_v013_attn      = use_v013_df;
     const bool use_v013_l0u16     = use_v013_df && (B <= 15u);
     const bool use_v013_kp64_6sg  = use_v013_df && (M_tot > 32u) && (H == 2304u);
@@ -3223,9 +3248,19 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                 scratch_c_.view(), lw.qkv_w.view(), lw.qkv_sc.view(), scratch_qkv_.view(),
             };
             const bool use_h64 = (M_tot > 32u);
-            s.dispatch_threadgroups(use_h64 ? pl_lin_nvfp4_h64_ : pl_lin_nvfp4_h16_,
-                                    ceil_div(N_qkv, 32u), use_h64 ? ceil_div(M_tot, 64u) : ceil_div(M_tot, 16u), 1,
-                                    128, 1, 1, bufs, 4, &np, sizeof(np));
+            if (use_v014_df && M_tot <= 16u && (H % 128u) == 0u) {
+                s.dispatch_threadgroups(pl_v014_linear_nvfp4_h16_u4_,
+                                        ceil_div(N_qkv, 32u), 1u, 1,
+                                        128, 1, 1, bufs, 4, &np, sizeof(np));
+            } else if (use_v014_df && use_h64 && (H % 128u) == 0u) {
+                s.dispatch_threadgroups(pl_v014_linear_nvfp4_h64_u4_,
+                                        ceil_div(N_qkv, 32u), ceil_div(M_tot, 64u), 1,
+                                        128, 1, 1, bufs, 4, &np, sizeof(np));
+            } else {
+                s.dispatch_threadgroups(use_h64 ? pl_lin_nvfp4_h64_ : pl_lin_nvfp4_h16_,
+                                        ceil_div(N_qkv, 32u), use_h64 ? ceil_div(M_tot, 64u) : ceil_div(M_tot, 16u), 1,
+                                        128, 1, 1, bufs, 4, &np, sizeof(np));
+            }
             s.stage_barrier(StageBarrier::DispatchToDispatch);
         } else if (!kV070Legacy && has_nvfp4_msplit64_ && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 &&
                    M_tot > 32u && (H % 128u) == 0u && lw.qkv_sc.view().valid()) {
@@ -3504,8 +3539,16 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                 lw.aconv.base_bf16.view(), scratch_dyn_.view(), x_in,
                 x_out, scratch_ss_ws_.view(),
             };
-            // v0.11.0 pure-FP16 NVFP4 o_proj (`simt_m8` 256T uint4 at M<=8)
-            if (use_v011_simt_pcn) {
+            // v0.14.0 / v0.11.0 pure-FP16 NVFP4 o_proj
+            if (use_v014_df && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 &&
+                (q_dim % 256u) == 0u && (H % 32u) == 0u && M_tot <= 8u) {
+                s.dispatch_threadgroups(pl_v014_pcn_ss_nvfp4_simt_m8_lg8_, ceil_div(H, 16u), 1u, 1,
+                                        128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
+            } else if (use_v014_df && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 &&
+                       (q_dim % 256u) == 0u && M_tot > 32u) {
+                s.dispatch_threadgroups(pl_v014_pcn_ss_nvfp4_h64_bn16_u4_, ceil_div(H, 16u), ceil_div(M_tot, 64u), 1,
+                                        128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
+            } else if (use_v011_simt_pcn) {
                 s.dispatch_threadgroups(pl_v011_pcn_ss_nvfp4_simt_m8_, ceil_div(H, 16u), 1u, 1,
                                         256, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             } else if (use_v090_db_pcn && M_tot <= 16u) {
@@ -3644,7 +3687,13 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             const BufferView bufs[4] = {
                 scratch_c_.view(), lw.gu_w.view(), lw.gu_sc.view(), scratch_mlp_mid_.view(),
             };
-            if (use_v012_swiglu32) {
+            if (use_v014_df && M_tot <= 16u && (H % 128u) == 0u) {
+                s.dispatch_threadgroups(pl_v014_swiglu_nvfp4_h16_3tg_, ceil_div(I, 32u), 1u, 1,
+                                        128, 1, 1, bufs, 4, &np, sizeof(np));
+            } else if (use_v014_df && M_tot > 32u && (H % 128u) == 0u) {
+                s.dispatch_threadgroups(pl_v014_swiglu_nvfp4_h64_u4_, ceil_div(I, 32u), ceil_div(M_tot, 64u), 1,
+                                        128, 1, 1, bufs, 4, &np, sizeof(np));
+            } else if (use_v012_swiglu32) {
                 s.dispatch_threadgroups(pl_swiglu_nvfp4_h32_, ceil_div(I, 32u), ceil_div(M_tot, 32u), 1,
                                         128, 1, 1, bufs, 4, &np, sizeof(np));
             } else if (use_v080_fp16) {
@@ -3724,7 +3773,15 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                 lw.mconv.base_bf16.view(), scratch_dyn_.view(), x_out,
                 x_in, scratch_ss_ws_.view(),
             };
-            if (use_v011_simt_pcn) {
+            if (use_v014_df && mlp_prec_ == DFlashWeightPrec::NVFP4_G16 &&
+                (I % 256u) == 0u && (H % 32u) == 0u && M_tot <= 8u) {
+                s.dispatch_threadgroups(pl_v014_pcn_ss_nvfp4_simt_m8_lg8_, ceil_div(H, 16u), 1u, 1,
+                                        128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
+            } else if (use_v014_df && mlp_prec_ == DFlashWeightPrec::NVFP4_G16 &&
+                       (I % 256u) == 0u && M_tot > 32u) {
+                s.dispatch_threadgroups(pl_v014_pcn_ss_nvfp4_h64_bn16_u4_, ceil_div(H, 16u), ceil_div(M_tot, 64u), 1,
+                                        128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
+            } else if (use_v011_simt_pcn) {
                 s.dispatch_threadgroups(pl_v011_pcn_ss_nvfp4_simt_m8_, ceil_div(H, 16u), 1u, 1,
                                         256, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             } else if (use_v090_db_pcn && M_tot <= 16u) {
