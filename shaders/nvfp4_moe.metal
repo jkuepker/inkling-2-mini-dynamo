@@ -3505,6 +3505,55 @@ kernel void ink_moe_combine_prefill(device const ushort*  y_sorted   [[buffer(0)
     out_moe[gid] = f2bf(sum_c);
 }
 
+// v0.15.0 Target 3: 0-bit-diff 96T (3-SG) 1-TG-per-token coalesced `combine_prefill` (K=8, H%8==0)
+//   - Eliminates `gid / 288` div/mod + 288x redundant `expert_ids`/`inv_perm` reads per token
+//   - Exact 3 full iterations on H=2304 (`vec_w=288 = 3*96`), 100% lane utilization, hoisted `s_row[8]`!
+kernel void ink_moe_combine_prefill_v015(device const ushort*  y_sorted   [[buffer(0)]],
+                                         device const int*     expert_ids [[buffer(1)]],
+                                         device ushort*        out_moe    [[buffer(2)]],
+                                         device const int*     inv_perm   [[buffer(3)]],
+                                         constant MoeNaxParams& p         [[buffer(4)]],
+                                         uint tg  [[threadgroup_position_in_grid]],
+                                         uint tid [[thread_index_in_threadgroup]]) {
+    const uint t = tg;
+    if (t >= p.num_rows) return;
+    const uint H = p.hidden_size;
+    const uint E = p.num_experts;
+    const uint vec_w = H >> 3;
+    threadgroup int s_row[8];
+    if (tid < 8u) {
+        const uint i = t * 8u + tid;
+        const int eid = expert_ids[i];
+        s_row[tid] = (eid >= 0 && uint(eid) < E) ? inv_perm[i] : -1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device const ushort* rp[8];
+    _Pragma("clang loop unroll(full)")
+    for (uint k = 0u; k < 8u; ++k) {
+        const int rk = s_row[k];
+        rp[k] = (rk >= 0) ? (y_sorted + ulong(uint(rk)) * H) : nullptr;
+    }
+    device ushort* out_row = out_moe + ulong(t) * H;
+    for (uint c = tid; c < vec_w; c += 96u) {
+        const uint c8 = c << 3;
+        float4 s0 = float4(0.0f);
+        float4 s1 = float4(0.0f);
+        _Pragma("clang loop unroll(full)")
+        for (uint k = 0u; k < 8u; ++k) {
+            if (rp[k] != nullptr) {
+                const uint4 yv = *(device const uint4*)(rp[k] + c8);
+                float4 a0, a1;
+                bf_unpack8_f4(yv, a0, a1);
+                s0 += a0;
+                s1 += a1;
+            }
+        }
+        *(device uint4*)(out_row + c8) = uint4(
+            bf_pack2(s0.x, s0.y), bf_pack2(s0.z, s0.w),
+            bf_pack2(s1.x, s1.y), bf_pack2(s1.z, s1.w));
+    }
+}
+
 // ============================================================================
 // 6b. Lossless `2^k` Range-Guarded `half` NAX Grouped NVFP4 Prefill (`T >= 64`):
 //     - `ink_moe_gather_x_sorted_f16`: single-pass register-buffered BF16 -> `half` + `row_scales`
@@ -6012,3 +6061,135 @@ kernel void nv_moe_w2_union_v014_h4lut_r4(device const ushort* mid_in [[buffer(0
         }
     }
 }
+
+// v0.15.0 Target 4: MAX_W=6 Exact `h4lut` Union (`R=4..6`, 98d, STRICT 0-BIT-DIFF vs R=1!)
+// Eliminates 2x DRAM weight reads on 5..6-hit hot experts WITHOUT Q=7/8 register spill!
+#define DEFINE_NV_MOE_UNION_V015_H4LUT(W13_N, W2_N, MAX_W)                                       \
+kernel void W13_N(device const ushort* x [[buffer(0)]], device const float* expert_wts [[buffer(1)]],\
+                  device const uchar* union_buf [[buffer(2)]], device const uchar* w13 [[buffer(3)]],\
+                  device const uchar* s13 [[buffer(4)]], device const float* amax13 [[buffer(5)]],\
+                  device ushort* mid_out [[buffer(6)]], constant MoeSimtParams& p [[buffer(7)]], \
+                  uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],\
+                  uint lane [[thread_index_in_simdgroup]]) {                                     \
+    device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;              \
+    if (tg.x >= hdr->u_count) return;                                                            \
+    device const UnionEntry* entries = (device const UnionEntry*)(union_buf + sizeof(UnionTableHeader));\
+    device const UnionEntry& ent = entries[tg.x];                                                \
+    const uint e = ent.expert_id;                                                                \
+    uint m_rem = ent.row_mask & ((p.num_rows >= 16u) ? 0xFFFFu : ((1u << p.num_rows) - 1u));     \
+    const uint H = p.hidden_size, I = p.inter_size;                                              \
+    const uint r = tg.y * 16u + sg * 4u + (lane >> 3);                                           \
+    if (m_rem == 0u || e >= p.num_experts || r >= I) return;                                     \
+    const uint  li        = lane & 7u;                                                           \
+    const uint  nc32      = H >> 5;                                                              \
+    const uint  nb16      = H >> 4;                                                              \
+    const ulong roww      = ulong(nb16) * 8ul;                                                   \
+    const bool  x_a16     = ((p.flags & 4u) != 0u) && ((H & 7u) == 0u);                          \
+    const bool  w_a16     = ((p.flags & 8u) != 0u) && ((H & 31u) == 0u);                         \
+    const bool  s_even    = ((ulong(s13) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);                  \
+    const bool  amax_pair = (p.flags & 16u) != 0u;                                               \
+    const ulong rg        = ulong(e) * 2ul * I + r;                                              \
+    device const uchar* wg  = w13 + rg * roww;                                                   \
+    device const uchar* wu  = w13 + (rg + I) * roww;                                             \
+    device const uchar* sgp = s13 + rg * nb16;                                                   \
+    device const uchar* sup = s13 + (rg + I) * nb16;                                             \
+    const float gs_g = nv_global_scale(amax13[amax_pair ? (2u * e) : e], p.outer_denom);         \
+    const float gs_u = nv_global_scale(amax13[amax_pair ? (2u * e + 1u) : e], p.outer_denom);    \
+    while (m_rem != 0u) {                                                                        \
+        ulong packed_m; uint4 packed_p; uint win_cnt;                                            \
+        nv_pop_union_window16<(MAX_W)>(ent, m_rem, p.topk, packed_m, packed_p, win_cnt);         \
+        switch (win_cnt) {                                                                       \
+            case 1u: nv_w13_union_v014_h4lut_q<1>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;\
+            case 2u: nv_w13_union_v014_h4lut_q<2>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;\
+            case 3u: nv_w13_union_v014_h4lut_q<3>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;\
+            case 4u: nv_w13_union_v014_h4lut_q<4>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;\
+            case 5u: nv_w13_union_v014_h4lut_q<5>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;\
+            case 6u: nv_w13_union_v014_h4lut_q<6>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;\
+            default: nv_w13_union_v014_h4lut_q<(MAX_W)>(x, expert_wts, gs_g, gs_u, packed_m, packed_p, wg, wu, sgp, sup, mid_out, H, I, nc32, r, li, x_a16, w_a16, s_even, p.gate_cap, p.up_cap); break;\
+        }                                                                                        \
+    }                                                                                            \
+}                                                                                                \
+kernel void W2_N(device const ushort* mid_in [[buffer(0)]], device const uchar* union_buf [[buffer(1)]],\
+                 device const uchar* w2 [[buffer(2)]], device const uchar* s2 [[buffer(3)]],     \
+                 device const float* amax2 [[buffer(4)]], coherent(device) device ushort* y_pair [[buffer(5)]],\
+                 device atomic_uint* tile_ctr [[buffer(6)]], device const int* expert_ids [[buffer(7)]],\
+                 device ushort* out_moe [[buffer(8)]], device const ushort* sconv_w [[buffer(9)]],\
+                 device ushort* conv_ring [[buffer(10)]], device const ushort* attn_out [[buffer(11)]],\
+                 device ushort* blocks [[buffer(12)]], device ushort* partial [[buffer(13)]],    \
+                 constant MoeSimtParams& p [[buffer(14)]],                                       \
+                 uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],\
+                 uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {\
+    threadgroup uint   s_last;                                                                   \
+    threadgroup ushort s_moe_flat[256];                                                          \
+    const uint H = p.hidden_size, I = p.inter_size;                                              \
+    if (tg.y * 16u >= H) return;                                                                 \
+    device const UnionTableHeader* hdr = (device const UnionTableHeader*)union_buf;              \
+    const uint u_cnt = hdr->u_count;                                                             \
+    const uint n0    = tg.y * 16u + sg * 4u + (lane >> 3);                                       \
+    const uint li    = lane & 7u;                                                                \
+    if (tg.x < u_cnt && n0 < H) {                                                                \
+        device const UnionEntry* entries = (device const UnionEntry*)(union_buf + sizeof(UnionTableHeader));\
+        device const UnionEntry& ent = entries[tg.x];                                            \
+        const uint e = ent.expert_id;                                                            \
+        uint m_rem = ent.row_mask & ((p.num_rows >= 16u) ? 0xFFFFu : ((1u << p.num_rows) - 1u)); \
+        if (m_rem != 0u && e < p.num_experts) {                                                  \
+            const uint  nc32   = I >> 5;                                                         \
+            const uint  nb16   = I >> 4;                                                         \
+            const ulong roww   = ulong(nb16) * 8ul;                                              \
+            const bool  m_a16  = ((p.flags & 4u) != 0u) && ((I & 7u) == 0u);                     \
+            const bool  w_a16  = ((p.flags & 8u) != 0u) && ((I & 31u) == 0u);                    \
+            const bool  s_even = ((ulong(s2) & 1ul) == 0ul) && ((nb16 & 1u) == 0u);              \
+            const ulong rn     = ulong(e) * H + n0;                                              \
+            device const uchar* wr = w2 + rn * roww;                                             \
+            device const uchar* sr = s2 + rn * nb16;                                             \
+            const float gs2 = nv_global_scale(amax2[e], p.outer_denom);                          \
+            while (m_rem != 0u) {                                                                \
+                ulong packed_m; uint4 packed_p; uint win_cnt;                                    \
+                nv_pop_union_window16<(MAX_W)>(ent, m_rem, p.topk, packed_m, packed_p, win_cnt); \
+                (void)packed_m;                                                                  \
+                switch (win_cnt) {                                                               \
+                    case 1u: nv_w2_union_v014_h4lut_q<1>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;\
+                    case 2u: nv_w2_union_v014_h4lut_q<2>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;\
+                    case 3u: nv_w2_union_v014_h4lut_q<3>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;\
+                    case 4u: nv_w2_union_v014_h4lut_q<4>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;\
+                    case 5u: nv_w2_union_v014_h4lut_q<5>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;\
+                    case 6u: nv_w2_union_v014_h4lut_q<6>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;\
+                    default: nv_w2_union_v014_h4lut_q<(MAX_W)>(mid_in, packed_p, wr, sr, gs2, y_pair, H, I, nc32, n0, li, m_a16, w_a16, s_even); break;\
+                }                                                                                \
+            }                                                                                    \
+        }                                                                                        \
+    }                                                                                            \
+    if (!ink_moe_rt_last(tile_ctr + tg.y, max(u_cnt, 1u), tid, &s_last)) return;                 \
+    const uint R         = min(p.num_rows, 16u);                                                 \
+    const uint K         = p.topk;                                                               \
+    const uint E         = p.num_experts;                                                        \
+    const uint c_loc     = tid & 15u;                                                            \
+    const uint r_grp     = tid >> 4;                                                             \
+    const uint c         = tg.y * 16u + c_loc;                                                   \
+    const bool fuse_tail = (p.flags & 1u) != 0u;                                                 \
+    if (c < H) {                                                                                 \
+        for (uint r_i = r_grp; r_i < R; r_i += 8u) {                                             \
+            float sum_c = 0.0f;                                                                  \
+            for (uint k = 0u; k < K; ++k) {                                                      \
+                const int id = expert_ids[r_i * K + k];                                          \
+                if (id < 0 || uint(id) >= E) continue;                                           \
+                sum_c += bf2f(y_pair[(ulong(r_i) * K + k) * H + c]);                             \
+            }                                                                                    \
+            const ushort m_bf = f2bf(sum_c);                                                     \
+            if (!fuse_tail) out_moe[ulong(r_i) * H + c] = m_bf;                                  \
+            else            s_moe_flat[r_i * 16u + c_loc] = m_bf;                                \
+        }                                                                                        \
+    }                                                                                            \
+    if (fuse_tail) {                                                                             \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                                         \
+        if (tid < 16u && c < H) {                                                                \
+            ushort moe_col[16];                                                                  \
+            for (uint r_i = 0u; r_i < R; ++r_i) moe_col[r_i] = s_moe_flat[r_i * 16u + c_loc];    \
+            ink_apply_moe_tail_channel(R, H, p.pos0, p.ring_rows, p.num_blocks,                  \
+                                       (p.flags & 2u) != 0u, (p.flags & 32u) != 0u, p.tree_parent, c, moe_col,\
+                                       sconv_w, conv_ring, attn_out, blocks, partial);           \
+        }                                                                                        \
+    }                                                                                            \
+}
+
+DEFINE_NV_MOE_UNION_V015_H4LUT(nv_moe_w13_union_v015_h4lut_r6, nv_moe_w2_union_v015_h4lut_r6, 6u)

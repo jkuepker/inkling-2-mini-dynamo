@@ -107,9 +107,9 @@ public:
         F16M128       = 5,
         MxF16M96      = 6,
         MxF16M128     = 7,
-        Bf16M128Swz       = 8,  // v0.11.0: BF16 BM=128 BN=64 BK=64 DB XOR-swz64 (bit-exact vs Bf16M128!)
-        MxDgM128          = 9,  // v0.11.0: Direct-gather BM=128 BN=64 BK=64 DB XOR-swz64 MXFP8 (0 gather_x, 192d!)
-        MxDgM128Alu       = 10, // v0.14.0: MXFP8 BM=128 swz64 0-LUT half2 bit-math (0-bit-diff vs MxDgM128!)
+        Bf16M128Swz        = 8,  // v0.11.0: BF16 BM=128 BN=64 BK=64 DB XOR-swz64 (bit-exact vs Bf16M128!)
+        MxDgM128           = 9,  // v0.11.0: Direct-gather BM=128 BN=64 BK=64 DB XOR-swz64 MXFP8 (0 gather_x, 192d!)
+        MxDgM128Alu        = 10, // v0.14.0: MXFP8 BM=128 swz64 0-LUT half2 bit-math (0-bit-diff vs MxDgM128!)
     };
     enum class Nvfp4DenseMode : int {
         Auto             = 0,
@@ -121,6 +121,7 @@ public:
         DqBf128x128      = 6,
         SplitDqBf128x128 = 7, // v0.11.0: fused w_main+w_r+w_sink+w_kvt concurrent dequant + 1-disp 128x128 BF16 NAX!
         V014Direct128x64 = 8, // v0.14.0: 1-disp direct on-the-fly dequant BM=128 BN=64 BK=64 DB swz64 (0 W_dq DRAM, T=512..1024!)
+        V015DqBf64x128Ps = 9, // v0.15.0: flat-gid pre-scaled W_dq + 0-B TG 4-SG 64x128 BF16 NAX (`wo_proj`)
     };
     enum class ExactDenseMode : int {
         Auto          = 0,
@@ -142,6 +143,7 @@ public:
         V012Auto      = 7, // v0.12.0: 0-TG 0-barrier + auto u_raw<=20 split (0-bit-diff!)
         V013NoSplitR4 = 8, // v0.13.0: 98d lean-reg branchless exact-Q (Q=1..4) on prebuilt union (0 split disp, 0-bit-diff!)
         V014H4LutR4   = 9, // v0.14.0: 98d simultaneous half4 + 1 KiB LUT MAX_W=4 (0-bit-diff!)
+        V015H4LutR6   = 10,// v0.15.0: 98d simultaneous half4 + 1 KiB LUT MAX_W=6 (`R=4..6`, 0-bit-diff!)
     };
     enum class Exl3PrefillMode : int {
         Auto               = 0,
@@ -168,6 +170,7 @@ public:
         V013Bn64x2R3G8  = 10,// v0.13.0: 36-TG/expert 4-SG BN=64 8KiB DB SWZ32 gu+dn + LPT + gx=8, RC=3 (+21-35%!)
         V013UnionInd98  = 11,// v0.13.0: 98d prebuilt indirect union EXL3 (`R=5..8`, 0 prep_had128, 0-bit-diff!)
         V014Bn64M32     = 12,// v0.14.0: 16-acc BM=32 BN=64 8KiB DB SWZ32 + LPT RC=3 + gx=8 (R=10..34, 4 TGs/core!)
+        V015Sb4M64R2    = 13,// v0.15.0: 4 KiB SB (32/32 SGs/core!) BM=64 RC=2 + LPT + gx=8 (`R=10..44`)
     };
     enum class Fp8DenseMode : int {
         Auto        = 0,
@@ -180,8 +183,8 @@ public:
         M32_4sg     = 7, // v0.10.0: 1-dispatch 4-SG BM=32 BN=32 BK=64 2M x 2K-split (0 casts, 16 SGs/core!)
         DqBf128x64       = 8,  // v0.10.0: FP8->BF16 dequant + zero-TG 128x64 BF16 NAX (exact smode=3!)
         DqBf128x128      = 9,  // v0.10.0: FP8->BF16 dequant + zero-TG 128x128 BF16 NAX (exact smode=3!)
-        SplitDqBf128x128     = 10, // v0.11.0: 1-disp split FP8->BF16 dequant + 1-disp 128x128 BF16 NAX (2 disp/layer!)
-        Half128x128          = 11, // v0.12.0: zero-TG, zero-dequant 128x128 `half x fp8_e4m3` NAX + fused aux (3 disp/layer!)
+        SplitDqBf128x128 = 10, // v0.11.0: 1-disp split FP8->BF16 dequant + 1-disp 128x128 BF16 NAX (2 disp/layer!)
+        Half128x128      = 11, // v0.12.0: zero-TG, zero-dequant 128x128 `half x fp8_e4m3` NAX + fused aux (3 disp/layer!)
     };
     enum class P12DenseMode : int {
         Auto        = 0,
@@ -194,6 +197,7 @@ public:
         DqBf128x128 = 7, // v0.9.0: lossless P12->BF16 dequant + zero-TG 128x128 BF16 NAX
         M32_4sg     = 8, // v0.10.0: 4-SG 2M x 2K-split BM=32 BN=32 BK=64 (16 SGs/core!)
         M64_4sg     = 9, // v0.10.0: 4-SG M-split BM=64 BN=32 BK=64 (1x weight read, 16 SGs/core!)
+        V015DqBf64x128Ps = 10, // v0.15.0: lossless P12->BF16 + 0-B TG 4-SG 64x128 BF16 NAX!
     };
     enum class MxBatchMode : int {
         Auto       = 0,
@@ -202,6 +206,7 @@ public:
         UnionOpt   = 3, // v0.9.0: 0-bit-diff 4 KiB hoisted-unpack + 1-step-prefetch Union/Union32 (R=2..32!)
         UnionOptW4 = 4, // v0.9.0: UnionOpt + w4 union split on R=2..32 (0-bit-diff!)
         V013DgM32Fc= 5, // v0.13.0: 144d direct-gather BM=32 swz32 + fused last-TG combine!
+        V015MxSb4Opt=6, // v0.15.0: 4 KiB SB (32/32 SGs/core!) non-coherent ALU + 2Kx2N + float2 RC=4 + LPT BM=64
     };
     enum class NvF16BatchMode : int {
         Auto       = 0,
@@ -213,7 +218,8 @@ public:
         M64R6v3    = 6, // v0.9.0: single-dispatch exact-FP32 LUT reg-GEMV (RC=6) + LUT-decode BK=64 NAX!
         M64R6v4    = 7, // v0.11.0: fused prep (exact gx_hi) + RC=6 anti-FTZ LUT reg-GEMV + XOR-swz64 BK=64 DB LUT NAX (0-bit-diff vs M64R6v3)!
         UnionForce = 8, // Force Union path for paired ABBA comparison
-        V013R6Sb8Adp    = 9,  // v0.13.0: 8KiB SB64 (16 SGs/core!) + adaptive gx + 3-bucket LPT!
+        V013R6Sb8Adp = 9,  // v0.13.0: 8KiB SB64 (16 SGs/core!) + adaptive gx + 3-bucket LPT!
+        V015Sb8L4    = 10, // v0.15.0: 8KiB SB64 + adaptive gx + LPT w/ REG_CUT=4 (`R=10..64`)
     };
     enum class R1MoeMode : int {
         Auto          = 0,
@@ -229,6 +235,7 @@ public:
         LmHead16x32      = 3,
         LmHead32x32      = 4,
         LmHead64x64      = 5,
+        LmHead16x64      = 6, // v0.15.0: m_pad=48 + swz_log=3 (`R=33..48`)
     };
     enum class HeadScreenMode : int {
         Auto    = 0,
@@ -256,6 +263,7 @@ public:
     void set_exl3_gx_override(uint32_t gx) { exl3_gx_ov_ = gx; }
     void set_moe_gx_override(uint32_t gx) { moe_gx_ov_ = gx; }
     void set_moe_lpt_override(int lpt) { moe_lpt_ov_ = lpt; }
+    void set_v015_combine_override(int v) { v015_combine_ov_ = v; }
     void set_allow_dense_half_fp8(bool allow) { allow_dense_half_fp8_ = allow; }
     bool allow_dense_half_fp8() const { return allow_dense_half_fp8_; }
 
@@ -287,7 +295,7 @@ private:
     MetalPipeline p_moe_gather_x_sorted_;
     MetalPipeline p_moe_gather_x_sorted_f16_;
     MetalPipeline p_moe_gather_tail_;
-    MetalPipeline p_moe_combine_prefill_;
+    MetalPipeline p_moe_combine_prefill_, p_moe_combine_prefill_v015_;
 
     MetalPipeline p_nv_w13_r1_, p_nv_w13_r1_ztg128_;
     MetalPipeline p_nv_w2_r1_,  p_nv_w2_r1_ztg_;
@@ -295,6 +303,7 @@ private:
     MetalPipeline p_nv_w13_union_v013_r4_, p_nv_w2_union_v013_r4_;
     MetalPipeline p_nv_w13_r1_v014_h4lut_,        p_nv_w2_r1_v014_h4lut_;
     MetalPipeline p_nv_w13_union_v014_h4lut_r4_,  p_nv_w2_union_v014_h4lut_r4_;
+    MetalPipeline p_nv_w13_union_v015_h4lut_r6_,  p_nv_w2_union_v015_h4lut_r6_;
     MetalPipeline p_nv_w13_union_r4_;
     MetalPipeline p_nv_w13_union_r8_;
     MetalPipeline p_nv_w13_union_;
@@ -509,10 +518,17 @@ private:
     MetalPipeline p_nax_nv_moe_gu_r6_sb8_,    p_nax_nv_moe_dn_r6_sb8_;
     MetalPipeline p_nax_dequant_nv_fp8_split_bf16_;
     MetalPipeline p_nax_half_fp8_sc_f32_16x32_, p_nax_half_fp8_sc_f32_32x32_;
+    MetalPipeline p_nax_half_fp8_sc_f32_16x64_;
     // v0.14.0 Lane 1: EXL3 Prefill (192d `V014M128N64Fc`) & Batch (`V014Bn64M32` R=10..34) pipelines
     MetalPipeline p_exl3_gu_k2_v014_m128_fc_, p_exl3_gu_k3_v014_m128_fc_;
     MetalPipeline p_exl3_gu_k2_v014_m32_r3_,  p_exl3_gu_k3_v014_m32_r3_;
     MetalPipeline p_exl3_dn_k2_v014_m32_r3_,  p_exl3_dn_k3_v014_m32_r3_;
+    // v0.15.0 Lane 1: Proven ABBA winners (EXL3 SB4, MXFP8 SB4, NVFP4 SB8-L4, 4-SG 64x128 Ps)
+    MetalPipeline p_exl3_gu_k2_v015_sb4_m64_r2_,  p_exl3_gu_k3_v015_sb4_m64_r2_;
+    MetalPipeline p_exl3_dn_k2_v015_sb4_m64_r2_,  p_exl3_dn_k3_v015_sb4_m64_r2_;
+    MetalPipeline p_nax_mx_gu_v015_sb4_r4_,       p_nax_mx_dn_v015_sb4_opt_r4_;
+    MetalPipeline p_nax_nv_gu_v015_sb8_l4_,       p_nax_nv_dn_v015_sb8_l4_;
+    MetalPipeline p_nax_dequant_nv_ps_bf16_,      p_nax_dq_bf_64x128_ps_, p_nax_inproj_uni_dq_bf_64x128_ps_;
     // v0.14.0 Lane 1: Prefill Dense (`in_proj` 1d direct), MXFP8 Prefill MoE (ALU), & NVFP4 Batch MoE
     MetalPipeline p_nax_inproj_split_nv_direct_bf_128x64k64_;
     MetalPipeline p_nax_mx_moe_gu_dg_128_alu_, p_nax_mx_moe_dn_dg_128_alu_;
@@ -570,6 +586,7 @@ private:
     uint32_t        exl3_gx_ov_        = 0xFFFFFFFFu;
     uint32_t        moe_gx_ov_         = 0xFFFFFFFFu;
     int             moe_lpt_ov_        = -1; // -1=auto, 0=off, 1=on
+    int             v015_combine_ov_   = -1; // -1=auto, 0=legacy, 1=v015 96T coalesced
 };
 
 } // namespace dynamo
