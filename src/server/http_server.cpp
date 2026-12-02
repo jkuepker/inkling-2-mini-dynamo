@@ -204,6 +204,10 @@ int cb_on_headers_complete(llhttp_t* p) {
         ctx->req.query = ctx->raw_url.substr(qpos + 1);
     }
     ctx->req.keep_alive = (llhttp_should_keep_alive(p) != 0);
+    if (p->content_length > 0 && p->content_length <= ctx->max_body_bytes) {
+        // Reserve exact body + 64B slack so llhttp body append has 0 reallocs and simdjson can parse zero-copy.
+        ctx->req.body.reserve(static_cast<size_t>(p->content_length) + 64u);
+    }
     return 0;
 }
 
@@ -630,7 +634,13 @@ struct HttpServer::Impl {
             bool eof = false;
 
             while (!pctx.message_done && !stopping.load(std::memory_order_acquire)) {
-                if (recv_buf.empty()) {
+                const char* parse_ptr = nullptr;
+                size_t      parse_len = 0;
+                bool        from_recv_buf = !recv_buf.empty();
+                if (from_recv_buf) {
+                    parse_ptr = recv_buf.data();
+                    parse_len = recv_buf.size();
+                } else {
                     // Opportunistic non-blocking recv avoids kevent syscall when request bytes are already queued.
                     ssize_t n = ::recv(fd, tmp.data(), tmp.size(), MSG_DONTWAIT);
                     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -652,19 +662,24 @@ struct HttpServer::Impl {
                         eof = true;
                         break;
                     }
-                    recv_buf.append(tmp.data(), static_cast<size_t>(n));
+                    parse_ptr = tmp.data();
+                    parse_len = static_cast<size_t>(n);
                 }
 
-                llhttp_errno_t err = llhttp_execute(&parser, recv_buf.data(), recv_buf.size());
+                llhttp_errno_t err = llhttp_execute(&parser, parse_ptr, parse_len);
                 if (err == HPE_OK) {
-                    recv_buf.clear();
+                    if (from_recv_buf) recv_buf.clear();
                 } else if (err == HPE_PAUSED) {
                     const char* pos = llhttp_get_error_pos(&parser);
-                    size_t consumed = (pos && pos >= recv_buf.data() &&
-                                       pos <= recv_buf.data() + recv_buf.size())
-                                          ? static_cast<size_t>(pos - recv_buf.data())
-                                          : recv_buf.size();
-                    recv_buf.erase(0, consumed);
+                    size_t consumed = (pos && pos >= parse_ptr &&
+                                       pos <= parse_ptr + parse_len)
+                                          ? static_cast<size_t>(pos - parse_ptr)
+                                          : parse_len;
+                    if (from_recv_buf) {
+                        recv_buf.erase(0, consumed);
+                    } else if (consumed < parse_len) {
+                        recv_buf.assign(parse_ptr + consumed, parse_len - consumed);
+                    }
                     llhttp_resume(&parser);
                     break;
                 } else {

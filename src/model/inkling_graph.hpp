@@ -148,7 +148,9 @@ public:
                                     bool export_dspark_taps,
                                     ForwardTraceStats* out_trace = nullptr,
                                     bool force_exact_rows = false,
-                                    const DFlashTreePlan* tree_plan = nullptr);
+                                    const DFlashTreePlan* tree_plan = nullptr,
+                                    uint32_t tap_dst_row_offset = 0u,
+                                    uint32_t tap_src_row_start = 0u);
 
     // (a) Chunked prefill over `tokens[start_pos .. total_len)` in chunks of `cfg_.prefill_chunk`.
     // Samples first generated token on the final chunk and ingests committed prompt taps into DSpark.
@@ -221,7 +223,8 @@ public:
                                 ForwardTraceStats* out_trace = nullptr,
                                 bool defer_dspark_ingest = false,
                                 bool capture_dspark_taps = true,
-                                std::function<void()> on_gpu_in_flight = nullptr);
+                                std::function<void()> on_gpu_in_flight = nullptr,
+                                bool defer_pending_tap_flush = false);
 
     // (d) Continuous batched decode across `B <= max_num_seqs` active sequences (1 token each).
     Status run_batched_decode_step(SequenceKVState* const* slots,
@@ -533,6 +536,11 @@ private:
     MetalPipeline pl_v013_loop_gf_y_bf16_h_m16_;
     MetalPipeline pl_v013_batch_mix_route_base_1disp_m1_;
     MetalPipeline pl_v013_batch_mix_route_base_1disp_m2_;
+    // v0.14.0 Packed Prefill cm/mr 0-bit-diff high-throughput pipeline
+    MetalPipeline pl_v014_pk_loop_down_implicit_b01_s3_m32_;
+    // v0.14.0 Fast-Batch R=8..64 glue collapse pipelines
+    MetalPipeline pl_v014_inproj_aux_fp8_nax_direct_m32_;
+    MetalPipeline pl_v014_loop_gf_y_nax_bn64_dual_m16_;
     MetalBuffer   ctrl_bf16_buf_;
     struct CachedCtrlViews {
         QuantWeightView down;
@@ -545,9 +553,11 @@ private:
     bool          has_v011_packed_opt_        = false;
     bool          has_v012_packed_opt_        = false;
     bool          has_v013_packed_fuse_       = false;
+    bool          has_v014_packed_opt_        = false;
     bool          has_batch_v011_opt_         = false;
     bool          has_batch_v012_opt_         = false;
     bool          has_v013_batch_opt_         = false;
+    bool          has_v014_batch_opt_         = false;
     bool          has_ctrl_bf16_cache_        = false;
     bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;

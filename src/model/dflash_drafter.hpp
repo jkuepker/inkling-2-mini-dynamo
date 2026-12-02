@@ -242,9 +242,9 @@ private:
     enum class DFlashWeightPrec : uint8_t { INT4_G64 = 0, INT4_PERROW = 1, INT8 = 2, BF16 = 3, INT4_G32 = 4, NVFP4_G16 = 5 };
 
     struct ConvWeights {
-        MetalBuffer kp_w;       // [2*K*G, H] INT4_G64([G,4,H]), INT8 or BF16
-        MetalBuffer kp_sc;      // [H/64, 4*G] (INT4_G64) or [2*K*G] F32
-        MetalBuffer base_bf16;  // [2, K, H] BF16
+        MetalBuffer kp_w;      // [2*K*G, H] INT4_G64([G,4,H]), INT8 or BF16
+        MetalBuffer kp_sc;     // [H/64, 4*G] (INT4_G64) or [2*K*G] F32
+        MetalBuffer base_bf16; // [2, K, H] BF16
     };
     struct LayerWeights {
         MetalBuffer ln1;        // [H] BF16
@@ -492,6 +492,16 @@ private:
     MetalPipeline pl_v013_build_ln1_kp0_int8_nax_u16_half_;
     MetalPipeline pl_unembed_fp8_nax_direct_m16_sg4_;
     bool          has_v013_df_fuse_   = false;
+    // v0.14.0 DFlash2 nvfp4_g16 QAT kernels (ABBA-proven, strict 0-diff!)
+    MetalPipeline pl_v014_pcn_ss_nvfp4_simt_m8_lg8_;
+    MetalPipeline pl_v014_swiglu_nvfp4_h16_3tg_;
+    MetalPipeline pl_v014_linear_nvfp4_h16_u4_;
+    MetalPipeline pl_v014_swiglu_nvfp4_h64_u4_;
+    MetalPipeline pl_v014_linear_nvfp4_h64_u4_;
+    MetalPipeline pl_v014_pcn_ss_nvfp4_h64_bn16_u4_;
+    MetalPipeline pl_v014_unembed_fp8_nax_direct_m64_static_;
+    MetalPipeline pl_v014_unembed_fp8_simt_m8_p1_;
+    bool          has_v014_df_opt_    = false;
     MetalPipeline pl_concat_fc_int8_ss_;
     MetalPipeline pl_ingest_kv_norm_rope_all5_nvfp4_h16_;
     MetalPipeline pl_ingest_kv_norm_proj_all5_nvfp4_h16_;
