@@ -501,10 +501,18 @@ private:
     MetalPipeline pl_v011_pk_loop_norm_y_half_;
     MetalPipeline pl_v011_pk_route_nax_topk_;
     MetalPipeline pl_v011_pk_loop_norm_route_nax_topk_;
+    MetalPipeline pl_v012_pk_loop_msg_coeffs_hybrid_;
+    MetalPipeline pl_v012_pk_loop_down_implicit_b01_;
+    MetalPipeline pl_v012_pk_loop_gf_y_implicit_bf16_b01_;
+    MetalPipeline pl_v012_pk_mix_route_part_;
+    MetalPipeline pl_v012_pk_conv_next_mix_;
+    MetalPipeline pl_v012_pk_visit_prep_u_;
     MetalPipeline pl_v011_p12_decode_bf16_;
     MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m16_;
     MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m32_;
     MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m64_;
+    MetalPipeline pl_v012_loop_norm_route_bn16_sk_m16_;
+    MetalPipeline pl_v012_inproj_aux_fp8_nax_direct_m16_;
     MetalBuffer   ctrl_bf16_buf_;
     struct CachedCtrlViews {
         QuantWeightView down;
@@ -515,7 +523,9 @@ private:
     bool          has_batch_pipelines_        = false;
     bool          has_packed_fix_pipelines_   = false;
     bool          has_v011_packed_opt_        = false;
+    bool          has_v012_packed_opt_        = false;
     bool          has_batch_v011_opt_         = false;
+    bool          has_batch_v012_opt_         = false;
     bool          has_ctrl_bf16_cache_        = false;
     bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;
@@ -702,6 +712,7 @@ private:
                                   const std::vector<size_t>& decode_idxs,
                                   std::vector<bool>& slot_used);
     void flush_deferred_emits();
+    void capture_pending_snapshot_locked(ActiveSequence& seq);
 
     struct DeferredEmit {
         TokenCallback        cb;
