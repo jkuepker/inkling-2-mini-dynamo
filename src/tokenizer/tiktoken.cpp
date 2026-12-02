@@ -33,24 +33,41 @@ namespace {
 
 namespace fs = std::filesystem;
 
-inline uint64_t hash_bytes(const char* data, size_t len) noexcept {
-    // Fast unaligned 32/64-bit mixing for common 3..8 byte BPE pieces, FNV-1a + SplitMix64 for >8B.
-    uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ULL);
-    if (len >= 4 && len <= 8) {
+inline uint64_t pack_le8(const char* data, size_t len) noexcept {
+    uint64_t v = 0;
+    if (len == 8) {
+        std::memcpy(&v, data, 8);
+    } else if (len >= 4) {
         uint32_t lo = 0, hi = 0;
         std::memcpy(&lo, data, 4);
         std::memcpy(&hi, data + len - 4, 4);
-        h ^= (static_cast<uint64_t>(lo) << 32) | static_cast<uint64_t>(hi);
-    } else if (len == 3) {
-        uint64_t v = static_cast<uint64_t>(static_cast<uint8_t>(data[0])) |
-                     (static_cast<uint64_t>(static_cast<uint8_t>(data[1])) << 8) |
-                     (static_cast<uint64_t>(static_cast<uint8_t>(data[2])) << 16);
-        h ^= v;
+        v = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << ((len - 4) * 8));
     } else {
-        for (size_t i = 0; i < len; ++i) {
-            h ^= static_cast<uint8_t>(data[i]);
-            h *= 1099511628211ULL;
-        }
+        v = static_cast<uint64_t>(static_cast<uint8_t>(data[0])) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(data[1])) << 8) |
+            (static_cast<uint64_t>(static_cast<uint8_t>(data[2])) << 16);
+    }
+    return v;
+}
+
+inline uint64_t hash_packed_le8(uint64_t packed, size_t len) noexcept {
+    uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ULL) ^ packed;
+    h ^= h >> 30;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27;
+    h *= 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    return h;
+}
+
+inline uint64_t hash_bytes(const char* data, size_t len) noexcept {
+    if (len >= 3 && len <= 8) {
+        return hash_packed_le8(pack_le8(data, len), len);
+    }
+    uint64_t h = 14695981039346656037ULL ^ (static_cast<uint64_t>(len) * 0x9e3779b97f4a7c15ULL);
+    for (size_t i = 0; i < len; ++i) {
+        h ^= static_cast<uint8_t>(data[i]);
+        h *= 1099511628211ULL;
     }
     h ^= h >> 30;
     h *= 0xbf58476d1ce4e5b9ULL;
@@ -858,7 +875,8 @@ private:
                 pair_byte_id_[pair_idx] = static_cast<int32_t>(id);
                 continue;
             }
-            uint64_t h = hash_bytes(ptr, sl.len);
+            const uint64_t stored_key = (sl.len <= 8u) ? pack_le8(ptr, sl.len) : hash_bytes(ptr, sl.len);
+            const uint64_t h          = (sl.len <= 8u) ? hash_packed_le8(stored_key, sl.len) : stored_key;
             size_t slot = static_cast<size_t>(h) & hash_mask_;
             while (bpe_table_[slot].id >= 0) {
                 slot = (slot + 1) & hash_mask_;
@@ -866,7 +884,7 @@ private:
             const uint32_t packed_ol = (sl.offset < (1u << 24) && sl.len < 255u)
                                            ? ((sl.offset << 8) | sl.len)
                                            : 255u;
-            bpe_table_[slot] = {h, static_cast<int32_t>(id), packed_ol};
+            bpe_table_[slot] = {stored_key, static_cast<int32_t>(id), packed_ol};
         }
     }
 
@@ -899,6 +917,19 @@ private:
                 (static_cast<uint32_t>(static_cast<uint8_t>(data[0])) << 8) |
                 static_cast<uint32_t>(static_cast<uint8_t>(data[1]));
             return pair_byte_id_[pair_idx];
+        }
+        if (len <= 8) {
+            const uint64_t pk = pack_le8(data, len);
+            const uint64_t h  = hash_packed_le8(pk, len);
+            size_t slot = static_cast<size_t>(h) & hash_mask_;
+            while (true) {
+                const HashSlot& hs = bpe_table_[slot];
+                if (hs.id < 0) return -1;
+                if ((hs.offset_and_len & 0xFFu) == len && hs.hash == pk) {
+                    return hs.id;
+                }
+                slot = (slot + 1) & hash_mask_;
+            }
         }
         uint64_t h = hash_bytes(data, len);
         size_t slot = static_cast<size_t>(h) & hash_mask_;

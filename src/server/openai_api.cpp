@@ -1102,62 +1102,69 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
 
     auto state = std::make_shared<SharedState>(tokenizer_, std::move(stop_strings));
 
-    auto build_chunk_prefix = [cmpl_id, created_ts, model_name, fingerprint](std::string* out) {
-        out->append("{\"id\":");
-        detail::append_json_string(cmpl_id, out);
-        out->append(",\"object\":\"chat.completion.chunk\",\"created\":");
-        out->append(std::to_string(created_ts));
-        out->append(",\"model\":");
-        detail::append_json_string(model_name, out);
-        out->append(",\"system_fingerprint\":");
-        detail::append_json_string(fingerprint, out);
+    // v0.15.0: Pre-format constant SSE chunk prefix once per request & reuse scratch payload/text buffers
+    // to eliminate ~256+ per-chunk JSON escapes & heap allocations along the streaming hot path.
+    std::string prebuilt_chunk_prefix;
+    prebuilt_chunk_prefix.reserve(cmpl_id.size() + model_name.size() + fingerprint.size() + 128u);
+    prebuilt_chunk_prefix.append("{\"id\":");
+    detail::append_json_string(cmpl_id, &prebuilt_chunk_prefix);
+    prebuilt_chunk_prefix.append(",\"object\":\"chat.completion.chunk\",\"created\":");
+    prebuilt_chunk_prefix.append(std::to_string(created_ts));
+    prebuilt_chunk_prefix.append(",\"model\":");
+    detail::append_json_string(model_name, &prebuilt_chunk_prefix);
+    prebuilt_chunk_prefix.append(",\"system_fingerprint\":");
+    detail::append_json_string(fingerprint, &prebuilt_chunk_prefix);
+
+    auto build_chunk_prefix = [&prebuilt_chunk_prefix](std::string* out) {
+        out->append(prebuilt_chunk_prefix);
     };
 
-    auto append_sse_text_delta = [&state, &build_chunk_prefix](DeltaChannel ch,
-                                                               std::string_view text,
-                                                               std::string* out_wire) {
+    std::string sse_payload;
+    if (stream) sse_payload.reserve(512u);
+
+    auto append_sse_text_delta = [&state, &build_chunk_prefix, &sse_payload](DeltaChannel ch,
+                                                                             std::string_view text,
+                                                                             std::string* out_wire) {
         if (text.empty()) return;
-        std::string payload;
-        payload.reserve(text.size() + 200);
-        build_chunk_prefix(&payload);
-        payload.append(",\"choices\":[{\"index\":0,\"delta\":{");
+        sse_payload.clear();
+        build_chunk_prefix(&sse_payload);
+        sse_payload.append(",\"choices\":[{\"index\":0,\"delta\":{");
         bool first_field = true;
         if (!state->role_emitted) {
-            payload.append("\"role\":\"assistant\"");
+            sse_payload.append("\"role\":\"assistant\"");
             state->role_emitted = true;
             first_field = false;
         }
-        if (!first_field) payload.push_back(',');
+        if (!first_field) sse_payload.push_back(',');
         if (ch == DeltaChannel::Reasoning) {
-            payload.append("\"reasoning_content\":");
+            sse_payload.append("\"reasoning_content\":");
         } else {
-            payload.append("\"content\":");
+            sse_payload.append("\"content\":");
         }
-        detail::append_json_string(text, &payload);
-        payload.append("},\"finish_reason\":null}]}");
-        SseWriter::append_sse_chunk(payload, out_wire);
+        detail::append_json_string(text, &sse_payload);
+        sse_payload.append("},\"finish_reason\":null}]}");
+        SseWriter::append_sse_chunk(sse_payload, out_wire);
     };
 
-    auto append_sse_tool_delta = [&state, &build_chunk_prefix](const ToolCallSpec& tc,
-                                                               std::string* out_wire) {
-        std::string payload;
-        payload.reserve(tc.name.size() + tc.arguments_json.size() + 256);
-        build_chunk_prefix(&payload);
-        payload.append(",\"choices\":[{\"index\":0,\"delta\":{");
+    auto append_sse_tool_delta = [&state, &build_chunk_prefix, &sse_payload](const ToolCallSpec& tc,
+                                                                             std::string* out_wire) {
+        sse_payload.clear();
+        build_chunk_prefix(&sse_payload);
+        sse_payload.append(",\"choices\":[{\"index\":0,\"delta\":{");
         if (!state->role_emitted) {
-            payload.append("\"role\":\"assistant\",");
+            sse_payload.append("\"role\":\"assistant\",");
             state->role_emitted = true;
         }
-        payload.append("\"tool_calls\":[{\"index\":");
-        payload.append(std::to_string(state->tool_call_index++));
-        payload.append(",\"id\":");
-        detail::append_json_string(tc.id, &payload);
-        payload.append(",\"type\":\"function\",\"function\":{\"name\":");
-        detail::append_json_string(tc.name, &payload);
-        payload.append(",\"arguments\":");
-        detail::append_json_string(tc.arguments_json, &payload);
-        payload.append("}}]},\"finish_reason\":null}]}");
-        SseWriter::append_sse_chunk(payload, out_wire);
+        sse_payload.append("\"tool_calls\":[{\"index\":");
+        sse_payload.append(std::to_string(state->tool_call_index++));
+        sse_payload.append(",\"id\":");
+        detail::append_json_string(tc.id, &sse_payload);
+        sse_payload.append(",\"type\":\"function\",\"function\":{\"name\":");
+        detail::append_json_string(tc.name, &sse_payload);
+        sse_payload.append(",\"arguments\":");
+        detail::append_json_string(tc.arguments_json, &sse_payload);
+        sse_payload.append("}}]},\"finish_reason\":null}]}");
+        SseWriter::append_sse_chunk(sse_payload, out_wire);
     };
 
     auto cancel_flag = gen_req.cancel_flag;
@@ -1208,6 +1215,8 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
     deltas.reserve(64);
     std::string wire_batch;
     if (stream) wire_batch.reserve(1024);
+    std::string cur_buf;
+    cur_buf.reserve(256);
 
     while (true) {
         bool is_finished = false;
@@ -1255,7 +1264,7 @@ void OpenAiApiHandler::handle_chat_completions(const HttpRequest& req,
         };
 
         DeltaChannel cur_ch = DeltaChannel::None;
-        std::string cur_buf;
+        cur_buf.clear();
         for (const auto& d : deltas) {
             if (d.is_reasoning_token) {
                 state->reasoning_tokens++;

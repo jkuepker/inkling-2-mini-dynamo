@@ -541,6 +541,9 @@ private:
     // v0.14.0 Fast-Batch R=8..64 glue collapse pipelines
     MetalPipeline pl_v014_inproj_aux_fp8_nax_direct_m32_;
     MetalPipeline pl_v014_loop_gf_y_nax_bn64_dual_m16_;
+    // v0.15.0 Fast-Batch R=17..64 (B=16) uint4 + 1-pass Q=3 pipelines
+    MetalPipeline pl_v015_conv_next_mix_slim_u4_;
+    MetalPipeline pl_v015_loop_norm_288_f32_u4_;
     MetalBuffer   ctrl_bf16_buf_;
     struct CachedCtrlViews {
         QuantWeightView down;
@@ -558,6 +561,7 @@ private:
     bool          has_batch_v012_opt_         = false;
     bool          has_v013_batch_opt_         = false;
     bool          has_v014_batch_opt_         = false;
+    bool          has_v015_batch_opt_         = false;
     bool          has_ctrl_bf16_cache_        = false;
     bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;
