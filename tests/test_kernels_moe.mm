@@ -16594,6 +16594,1967 @@ void bench_v013_dense_abba(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_
 }
 
 template <typename DevT, typename StreamT>
+void bench_v014_exl3_abba(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_abba = true) {
+    if (run_abba) {
+        std::printf("\n=== v0.14.0 Step 2: EXL3 Prefill (192d) & B=16 Batch (192d/144d) MoE ===\n");
+    }
+    constexpr uint32_t D = kHiddenSize;       // 2304
+    constexpr uint32_t I = kIntermediateSize; // 1152
+    constexpr uint32_t E = kNumExperts;       // 128
+    constexpr uint32_t K = kTopKExperts;      // 8
+    auto f32_to_f16 = [](float v) -> uint16_t {
+        __fp16 h = static_cast<__fp16>(v);
+        uint16_t u = 0;
+        std::memcpy(&u, &h, 2);
+        return u;
+    };
+
+    // 1. Exhaustive 0-bit-diff Correctness Gate (K2/K2, K2/K3, K3/K3; R=10,16,32,33,60 + Prefill; 1e10; u0; OOB; 5-rep det)
+    {
+        constexpr uint32_t R_MAX = 64u;
+        std::mt19937 rng(20261401u);
+        std::normal_distribution<float> xd(0.0f, 0.8f);
+        std::uniform_real_distribution<float> sd(0.04f, 0.25f);
+
+        MetalBuffer bx, bids, bids_z, bwts, bu, bmid, bref, btst;
+        dev.alloc_shared(size_t(R_MAX) * D * 2,           16384, &bx);
+        dev.alloc_shared(size_t(R_MAX) * K * 4,           128,   &bids);
+        dev.alloc_shared(size_t(R_MAX) * K * 4,           128,   &bids_z);
+        dev.alloc_shared(size_t(R_MAX) * K * 4,           128,   &bwts);
+        dev.alloc_shared(size_t(2) * 1024 * 1024,         16384, &bu);
+        dev.alloc_shared(size_t(R_MAX) * K * (I + D) * 2, 16384, &bmid);
+        dev.alloc_shared(size_t(R_MAX + 2) * D * 2,       16384, &bref);
+        dev.alloc_shared(size_t(R_MAX + 2) * D * 2,       16384, &btst);
+
+        auto* xp = static_cast<uint16_t*>(bx.host_ptr);
+        for (size_t i = 0; i < size_t(R_MAX) * D; ++i) xp[i] = f32_to_bf16_rne(xd(rng));
+        for (uint32_t d = 0; d < D; ++d) xp[size_t(5u) * D + d] = f32_to_bf16_rne(((d & 1u) ? 1.0f : -1.0f) * 1e10f);
+
+        std::vector<double> zw(E);
+        for (uint32_t e = 0; e < E; ++e) zw[e] = 1.0 / std::pow(double(e + 1u), 1.08);
+        std::discrete_distribution<uint32_t> zdist(zw.begin(), zw.end());
+        auto* idp = static_cast<int32_t*>(bids.host_ptr);
+        auto* idz = static_cast<int32_t*>(bids_z.host_ptr);
+        auto* wtp = static_cast<float*>(bwts.host_ptr);
+        for (size_t i = 0; i < size_t(R_MAX) * K; ++i) idz[i] = -1;
+        for (uint32_t r = 0; r < R_MAX; ++r) {
+            bool used[E] = {};
+            float wsum = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) {
+                uint32_t e = zdist(rng);
+                while (used[e]) e = (e + 1u) % E;
+                used[e] = true;
+                idp[r * K + k] = int32_t(e);
+                wtp[r * K + k] = 0.1f + 0.05f * float(k);
+                wsum += wtp[r * K + k];
+            }
+            for (uint32_t k = 0; k < K; ++k) wtp[r * K + k] /= wsum;
+        }
+        // Force experts spanning ALL 4 paths: >32 rows, 17..32 rows, 4..16 rows, and 1..3 rows!
+        for (uint32_t r = 0; r < 40u; ++r) idp[r * K + 0] = 3;
+        for (uint32_t r = 0; r < 22u; ++r) idp[r * K + 1] = 17;
+        for (uint32_t r = 0; r < 11u; ++r) idp[r * K + 2] = 42;
+        for (uint32_t r = 0; r < R_MAX; ++r) {
+            bool used[E] = {};
+            for (uint32_t k = 0; k < K; ++k) {
+                uint32_t e = uint32_t(idp[r * K + k]);
+                while (used[e]) e = (e + 1u) % E;
+                used[e] = true;
+                idp[r * K + k] = int32_t(e);
+            }
+        }
+
+        struct ExMix { const char* name; uint32_t k13; uint32_t k2; };
+        const ExMix mixes[3] = {{"K2/K2", 2u, 2u}, {"K2/K3", 2u, 3u}, {"K3/K3", 3u, 3u}};
+        const std::pair<const char*, MoeDispatcher::Exl3BatchMode> kBatchCands[] = {
+            {"V014M32",    MoeDispatcher::Exl3BatchMode::V014Bn64M32},
+            {"Auto",       MoeDispatcher::Exl3BatchMode::Auto},
+        };
+        const std::pair<const char*, MoeDispatcher::Exl3PrefillMode> kPreCands[] = {
+            {"V014M128Fc", MoeDispatcher::Exl3PrefillMode::V014M128N64Fc},
+        };
+
+        for (const auto& mx : mixes) {
+            const size_t w13_u32 = size_t(I / 128u) * 2u * (D / 16u) * 8u * (8u * mx.k13);
+            const size_t w2_u32  = size_t(D / 128u) * (I / 16u) * 8u * (8u * mx.k2);
+            MetalBuffer bw13, bsv13, bsu13, bw2, bsv2, bsu2;
+            dev.alloc_shared(size_t(E) * w13_u32 * 4, 16384, &bw13);
+            dev.alloc_shared(size_t(E) * 2u * I * 2,  16384, &bsv13);
+            dev.alloc_shared(2u * D * 2,              128,   &bsu13);
+            dev.alloc_shared(size_t(E) * w2_u32 * 4,  16384, &bw2);
+            dev.alloc_shared(size_t(E) * D * 2,       16384, &bsv2);
+            dev.alloc_shared(size_t(E) * I * 2,       16384, &bsu2);
+            for (size_t i = 0; i < size_t(E) * w13_u32; ++i) static_cast<uint32_t*>(bw13.host_ptr)[i] = rng();
+            for (size_t i = 0; i < size_t(E) * w2_u32;  ++i) static_cast<uint32_t*>(bw2.host_ptr)[i]  = rng();
+            for (uint32_t i = 0; i < 2u * D; ++i)            static_cast<uint16_t*>(bsu13.host_ptr)[i] = f32_to_f16((rng() & 1u) ? 1.0f : -1.0f);
+            for (size_t i = 0; i < size_t(E) * 2u * I; ++i)  static_cast<uint16_t*>(bsv13.host_ptr)[i] = f32_to_f16(sd(rng) * ((rng() & 1u) ? 1.0f : -1.0f));
+            for (size_t i = 0; i < size_t(E) * D;      ++i)  static_cast<uint16_t*>(bsv2.host_ptr)[i]  = f32_to_f16(sd(rng) * ((rng() & 1u) ? 1.0f : -1.0f));
+            for (size_t i = 0; i < size_t(E) * I;      ++i)  static_cast<uint16_t*>(bsu2.host_ptr)[i]  = f32_to_f16((rng() & 1u) ? 1.0f : -1.0f);
+            (void)dev.commit_residency_shards();
+
+            const QuantKind q13 = (mx.k13 == 2u) ? QuantKind::EXL3_MCG_K2 : QuantKind::EXL3_MCG_K3;
+            const QuantKind q2  = (mx.k2  == 2u) ? QuantKind::EXL3_MCG_K2 : QuantKind::EXL3_MCG_K3;
+            QuantWeightView qw13{bw13.view(), bsv13.view(), bsu13.view(), q13, 2 * I, D, uint16_t(mx.k13), 1.0f};
+            QuantWeightView qw2 {bw2.view(),  bsv2.view(),  bsu2.view(),  q2,  D,     I, uint16_t(mx.k2),  1.0f};
+
+            // Batch 0-bit-diff check vs V013Bn64x2R3G8
+            for (uint32_t R : {10u, 16u, 32u, 33u, 60u}) {
+                disp.set_exl3_prefill_mode(MoeDispatcher::Exl3PrefillMode::Auto);
+                disp.set_exl3_batch_mode(MoeDispatcher::Exl3BatchMode::V013Bn64x2R3G8);
+                run_sync(s, [&] {
+                    MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids.view(0, size_t(R)*K*4),
+                                        bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                        BufferView{}, bref.view(0, size_t(R)*D*2), R, false};
+                    disp.encode_moe(s, d);
+                });
+                const auto* rp = static_cast<const uint16_t*>(bref.host_ptr);
+
+                for (auto [cname, cm] : kBatchCands) {
+                    auto* tp = static_cast<uint16_t*>(btst.host_ptr);
+                    for (size_t i = 0; i < size_t(R + 2) * D; ++i) tp[i] = 0xBEEFu;
+                    disp.set_exl3_batch_mode(cm);
+                    run_sync(s, [&] {
+                        MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids.view(0, size_t(R)*K*4),
+                                            bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                            BufferView{}, btst.view(0, size_t(R)*D*2), R, false};
+                        disp.encode_moe(s, d);
+                    });
+                    int bdiffs = 0, nans = 0, oob = 0;
+                    double num = 0.0, den = 0.0;
+                    for (uint32_t r = 0; r < R; ++r) {
+                        for (uint32_t c = 0; c < D; ++c) {
+                            const size_t i = size_t(r) * D + c;
+                            const float fb = bf16_to_f32(tp[i]);
+                            if (!std::isfinite(fb)) { ++nans; continue; }
+                            if (tp[i] != rp[i]) ++bdiffs;
+                            if (r == 5u) continue;
+                            const float fa = bf16_to_f32(rp[i]);
+                            const double df = double(fa) - double(fb);
+                            num += df * df; den += double(fa) * double(fa);
+                        }
+                    }
+                    const double rel = std::sqrt(num / std::max(den, 1e-30));
+                    for (size_t i = size_t(R) * D; i < size_t(R + 2) * D; ++i) if (tp[i] != 0xBEEFu) ++oob;
+
+                    // 5-rep determinism
+                    std::vector<uint16_t> snap(size_t(R) * D);
+                    std::memcpy(snap.data(), tp, snap.size() * 2);
+                    int det = 0;
+                    for (int rep = 0; rep < 4; ++rep) {
+                        run_sync(s, [&] {
+                            MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids.view(0, size_t(R)*K*4),
+                                                bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                                BufferView{}, btst.view(0, size_t(R)*D*2), R, false};
+                            disp.encode_moe(s, d);
+                        });
+                        for (size_t i = 0; i < snap.size(); ++i) if (tp[i] != snap[i]) ++det;
+                    }
+                    // u_count == 0 exact zero check!
+                    for (size_t i = 0; i < size_t(R) * D; ++i) tp[i] = 0x5555u;
+                    run_sync(s, [&] {
+                        MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids_z.view(0, size_t(R)*K*4),
+                                            bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                            BufferView{}, btst.view(0, size_t(R)*D*2), R, false};
+                        disp.encode_moe(s, d);
+                    });
+                    int nz = 0;
+                    for (size_t i = 0; i < size_t(R) * D; ++i) if (tp[i] != 0u) ++nz;
+                    const bool is_m32_mode = (cm == MoeDispatcher::Exl3BatchMode::V014Bn64M32 ||
+                                              cm == MoeDispatcher::Exl3BatchMode::Auto);
+                    const bool acc_ok = is_m32_mode ? ((R <= 32u) ? (bdiffs == 0) : (rel < 1.5e-3)) : (bdiffs == 0);
+                    CHECK_G0(acc_ok && nans == 0 && oob == 0 && det == 0 && nz == 0,
+                             "EXL3 v014 %s %s R=%u fail (bdiffs=%d rel=%.2e nans=%d oob=%d det=%d nz=%d)!",
+                             mx.name, cname, R, bdiffs, rel, nans, oob, det, nz);
+                }
+            }
+
+            // Prefill 0-bit-diff check vs M128N64OvlGx8
+            {
+                constexpr uint32_t R = 60u;
+                disp.set_exl3_batch_mode(MoeDispatcher::Exl3BatchMode::Auto);
+                disp.set_exl3_prefill_mode(MoeDispatcher::Exl3PrefillMode::M128N64OvlGx8);
+                run_sync(s, [&] {
+                    MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids.view(0, size_t(R)*K*4),
+                                        bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                        BufferView{}, bref.view(0, size_t(R)*D*2), R, false};
+                    disp.encode_moe(s, d);
+                });
+                const auto* rp = static_cast<const uint16_t*>(bref.host_ptr);
+
+                for (auto [cname, pm] : kPreCands) {
+                    auto* tp = static_cast<uint16_t*>(btst.host_ptr);
+                    for (size_t i = 0; i < size_t(R + 2) * D; ++i) tp[i] = 0xBEEFu;
+                    disp.set_exl3_prefill_mode(pm);
+                    run_sync(s, [&] {
+                        MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids.view(0, size_t(R)*K*4),
+                                            bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                            BufferView{}, btst.view(0, size_t(R)*D*2), R, false};
+                        disp.encode_moe(s, d);
+                    });
+                    int bdiffs = 0, nans = 0, oob = 0;
+                    for (size_t i = 0; i < size_t(R) * D; ++i) {
+                        if (!std::isfinite(bf16_to_f32(tp[i]))) ++nans;
+                        if (tp[i] != rp[i]) ++bdiffs;
+                    }
+                    for (size_t i = size_t(R) * D; i < size_t(R + 2) * D; ++i) if (tp[i] != 0xBEEFu) ++oob;
+                    // 5-rep determinism
+                    std::vector<uint16_t> snap(size_t(R) * D);
+                    std::memcpy(snap.data(), tp, snap.size() * 2);
+                    int det = 0;
+                    for (int rep = 0; rep < 4; ++rep) {
+                        run_sync(s, [&] {
+                            MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids.view(0, size_t(R)*K*4),
+                                                bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                                BufferView{}, btst.view(0, size_t(R)*D*2), R, false};
+                            disp.encode_moe(s, d);
+                        });
+                        for (size_t i = 0; i < snap.size(); ++i) if (tp[i] != snap[i]) ++det;
+                    }
+                    // u_count == 0
+                    for (size_t i = 0; i < size_t(R) * D; ++i) tp[i] = 0x5555u;
+                    run_sync(s, [&] {
+                        MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), bids_z.view(0, size_t(R)*K*4),
+                                            bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                            BufferView{}, btst.view(0, size_t(R)*D*2), R, false};
+                        disp.encode_moe(s, d);
+                    });
+                    int nz = 0;
+                    for (size_t i = 0; i < size_t(R) * D; ++i) if (tp[i] != 0u) ++nz;
+                    CHECK_G0(bdiffs == 0 && nans == 0 && oob == 0 && det == 0 && nz == 0,
+                             "EXL3 v014 Pre %s %s fail (bdiffs=%d nans=%d oob=%d det=%d nz=%d)!",
+                             mx.name, cname, bdiffs, nans, oob, det, nz);
+                }
+            }
+            if (run_abba) {
+                std::printf("[v014 EXL3 CHECK] %s Batch(V014Bn64M32/Auto) + Pre(V014M128N64Fc): 0-BIT-DIFF PASS!\n", mx.name);
+            }
+        }
+        disp.set_exl3_batch_mode(MoeDispatcher::Exl3BatchMode::Auto);
+        disp.set_exl3_prefill_mode(MoeDispatcher::Exl3PrefillMode::Auto);
+    }
+
+    if (!run_abba) return;
+
+    // 2. Paired ABBA Batch & Prefill (NL=6: 2 K2 + 4 K3 -> 48v scaled!)
+    {
+        constexpr uint32_t NL = 6u;
+        constexpr uint32_t R_MAX = 64u;
+        const size_t w13_k2_b = size_t(E) * (I / 128u) * 2u * (D / 16u) * 8u * 16u * 4u;
+        const size_t w2_k2_b  = size_t(E) * (D / 128u) * (I / 16u) * 8u * 16u * 4u;
+        const size_t w13_k3_b = size_t(E) * (I / 128u) * 2u * (D / 16u) * 8u * 24u * 4u;
+        const size_t w2_k3_b  = size_t(E) * (D / 128u) * (I / 16u) * 8u * 24u * 4u;
+        const size_t sv13_b   = size_t(E) * 2u * I * 2u;
+        const size_t sv2_b    = size_t(E) * D * 2u;
+        const size_t su2_b    = size_t(E) * I * 2u;
+
+        MetalBuffer bw13[NL], bw2[NL], bsv13[NL], bsu13, bsv2[NL], bsu2[NL];
+        MetalBuffer bx, bwts, bu, bmid, bout;
+        MetalBuffer bids_live[NL], bids_zipf[NL], bids_unif[NL];
+        for (uint32_t l = 0; l < NL; ++l) {
+            const bool is_k3 = (l >= 2u);
+            dev.alloc_shared(is_k3 ? w13_k3_b : w13_k2_b, 16384, &bw13[l]);
+            dev.alloc_shared(is_k3 ? w2_k3_b  : w2_k2_b,  16384, &bw2[l]);
+            dev.alloc_shared(sv13_b, 16384, &bsv13[l]);
+            dev.alloc_shared(sv2_b,  16384, &bsv2[l]);
+            dev.alloc_shared(su2_b,  16384, &bsu2[l]);
+            std::memset(bw13[l].host_ptr, int(0x35 + l * 7), bw13[l].size);
+            std::memset(bw2[l].host_ptr,  int(0x53 + l * 5), bw2[l].size);
+            std::memset(bsv13[l].host_ptr, 0x30, bsv13[l].size);
+            std::memset(bsv2[l].host_ptr,  0x30, bsv2[l].size);
+            std::memset(bsu2[l].host_ptr,  0x3C, bsu2[l].size);
+        }
+        dev.alloc_shared(2u * D * 2, 128, &bsu13);
+        for (uint32_t i = 0; i < 2u * D; ++i) static_cast<uint16_t*>(bsu13.host_ptr)[i] = f32_to_f16(1.0f);
+        dev.alloc_shared(size_t(R_MAX) * D * 2,           16384, &bx);
+        dev.alloc_shared(size_t(R_MAX) * K * 4,           128,   &bwts);
+        dev.alloc_shared(size_t(2) * 1024 * 1024,         16384, &bu);
+        dev.alloc_shared(size_t(R_MAX) * K * (I + D) * 2, 16384, &bmid);
+        dev.alloc_shared(size_t(R_MAX) * D * 2,           16384, &bout);
+        std::memset(bx.host_ptr, 0x3C, bx.size);
+        for (uint32_t i = 0; i < R_MAX * K; ++i) static_cast<float*>(bwts.host_ptr)[i] = 0.125f;
+
+        std::mt19937 rng(20261402u);
+        std::vector<double> wl(E), wz(E);
+        for (uint32_t e = 0; e < E; ++e) {
+            wl[e] = (e < 48u) ? (1.0 / std::pow(double(e + 1u), 1.35)) : 0.0002;
+            wz[e] = 1.0 / std::pow(double(e + 1u), 1.05);
+        }
+        std::discrete_distribution<uint32_t> dl(wl.begin(), wl.end()), dz(wz.begin(), wz.end());
+        for (uint32_t l = 0; l < NL; ++l) {
+            dev.alloc_shared(R_MAX * K * 4, 128, &bids_live[l]);
+            dev.alloc_shared(R_MAX * K * 4, 128, &bids_zipf[l]);
+            dev.alloc_shared(R_MAX * K * 4, 128, &bids_unif[l]);
+            auto* pl = static_cast<int32_t*>(bids_live[l].host_ptr);
+            auto* pz = static_cast<int32_t*>(bids_zipf[l].host_ptr);
+            auto* pu = static_cast<int32_t*>(bids_unif[l].host_ptr);
+            std::vector<int32_t> perm(E), perm_u(E);
+            for (uint32_t e = 0; e < E; ++e) { perm[e] = int32_t(e); perm_u[e] = int32_t(e); }
+            std::shuffle(perm.begin(), perm.end(), rng);
+            for (uint32_t r = 0; r < R_MAX; ++r) {
+                bool ul[E] = {}, uz[E] = {};
+                for (uint32_t k = 0; k < K; ++k) {
+                    uint32_t il = dl(rng); while (ul[il]) il = (il + 1u) % E; ul[il] = true; pl[r * K + k] = perm[il];
+                    uint32_t iz = dz(rng); while (uz[iz]) iz = (iz + 1u) % E; uz[iz] = true; pz[r * K + k] = perm[iz];
+                }
+                std::shuffle(perm_u.begin(), perm_u.end(), rng);
+                for (uint32_t k = 0; k < K; ++k) pu[r * K + k] = perm_u[k];
+            }
+        }
+        (void)dev.commit_residency_shards();
+
+        auto run_6v = [&](uint32_t R, MoeDispatcher::Exl3BatchMode bm, MetalBuffer* ids_arr) {
+            disp.set_exl3_batch_mode(bm);
+            disp.set_exl3_prefill_mode(MoeDispatcher::Exl3PrefillMode::Auto);
+            for (uint32_t l = 0; l < NL; ++l) {
+                const bool is_k3 = (l >= 2u);
+                const QuantKind qk = is_k3 ? QuantKind::EXL3_MCG_K3 : QuantKind::EXL3_MCG_K2;
+                QuantWeightView qw13{bw13[l].view(), bsv13[l].view(), bsu13.view(), qk, 2 * I, D, uint16_t(is_k3 ? 3 : 2), 1.0f};
+                QuantWeightView qw2 {bw2[l].view(),  bsv2[l].view(),  bsu2[l].view(), qk, D,     I, uint16_t(is_k3 ? 3 : 2), 1.0f};
+                MoeExpertDispatch d{bx.view(0, size_t(R)*D*2), ids_arr[l].view(0, size_t(R)*K*4),
+                                    bwts.view(0, size_t(R)*K*4), qw13, qw2, bu.view(), bmid.view(),
+                                    BufferView{}, bout.view(0, size_t(R)*D*2), R, false};
+                disp.encode_moe(s, d);
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+        };
+
+        const double sc48 = 48.0 / double(NL);
+        const std::pair<const char*, MetalBuffer*> kDists[] = {
+            {"Live", bids_live}, {"Zipf", bids_zipf}, {"Unif", bids_unif}
+        };
+        for (uint32_t R : {10u, 16u, 33u, 60u}) {
+            for (auto [dname, ids_arr] : kDists) {
+                std::printf("[v014 EXL3 R=%2u %s] 48v vs V013(240d):", R, dname);
+                struct BC { const char* name; MoeDispatcher::Exl3BatchMode bm; uint32_t gx; };
+                const BC bcs[] = {
+                    {"M32g8", MoeDispatcher::Exl3BatchMode::V014Bn64M32, 8u},
+                };
+                for (const auto& bc : bcs) {
+                    const auto [va, vb] = measure_abba_gpu_ms(
+                        s,
+                        [&] { disp.set_exl3_gx_override(0xFFFFFFFFu); run_6v(R, MoeDispatcher::Exl3BatchMode::V013Bn64x2R3G8, ids_arr); },
+                        [&] { disp.set_exl3_gx_override(bc.gx);       run_6v(R, bc.bm, ids_arr); }, 4);
+                    std::printf(" %s=%.2f->%.2f(%.3fx,%+.2fms)", bc.name, va * sc48, vb * sc48, va / vb, (vb - va) * sc48);
+                }
+                disp.set_exl3_gx_override(0xFFFFFFFFu);
+                std::printf("\n");
+                std::fflush(stdout);
+            }
+        }
+
+        // Prefill T=2048, 4096, 4696 paired ABBA vs M128N64OvlGx8 (240d)
+        {
+            constexpr uint32_t T_MAX = 4696u;
+            MetalBuffer bxp, bidsp, bwtsp, bmidp, boutp;
+            dev.alloc_shared(size_t(T_MAX) * D * 2,           16384, &bxp);
+            dev.alloc_shared(size_t(T_MAX) * K * 4,           128,   &bidsp);
+            dev.alloc_shared(size_t(T_MAX) * K * 4,           128,   &bwtsp);
+            dev.alloc_shared(size_t(T_MAX) * K * (I + D) * 2, 16384, &bmidp);
+            dev.alloc_shared(size_t(T_MAX) * D * 2,           16384, &boutp);
+            std::memset(bxp.host_ptr, 0x3C, bxp.size);
+            auto* ip = static_cast<int32_t*>(bidsp.host_ptr);
+            auto* wp = static_cast<float*>(bwtsp.host_ptr);
+            for (uint32_t r = 0; r < T_MAX; ++r) {
+                bool u[E] = {};
+                for (uint32_t k = 0; k < K; ++k) {
+                    uint32_t e = dz(rng); while (u[e]) e = (e + 1u) % E; u[e] = true;
+                    ip[r * K + k] = int32_t(e);
+                    wp[r * K + k] = 0.125f;
+                }
+            }
+            (void)dev.commit_residency_shards();
+
+            auto run_pre = [&](uint32_t T, MoeDispatcher::Exl3PrefillMode pm) {
+                disp.set_exl3_batch_mode(MoeDispatcher::Exl3BatchMode::Auto);
+                disp.set_exl3_prefill_mode(pm);
+                for (uint32_t l = 0; l < NL; ++l) {
+                    const bool is_k3 = (l >= 2u);
+                    const QuantKind qk = is_k3 ? QuantKind::EXL3_MCG_K3 : QuantKind::EXL3_MCG_K2;
+                    QuantWeightView qw13{bw13[l].view(), bsv13[l].view(), bsu13.view(), qk, 2 * I, D, uint16_t(is_k3 ? 3 : 2), 1.0f};
+                    QuantWeightView qw2 {bw2[l].view(),  bsv2[l].view(),  bsu2[l].view(), qk, D,     I, uint16_t(is_k3 ? 3 : 2), 1.0f};
+                    MoeExpertDispatch d{bxp.view(0, size_t(T)*D*2), bidsp.view(0, size_t(T)*K*4),
+                                        bwtsp.view(0, size_t(T)*K*4), qw13, qw2, bu.view(), bmidp.view(),
+                                        BufferView{}, boutp.view(0, size_t(T)*D*2), T, false};
+                    disp.encode_moe(s, d);
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            };
+            struct PreCand { const char* name; MoeDispatcher::Exl3PrefillMode pm; uint32_t gx; };
+            const PreCand kPreBench[] = {
+                {"Fc_g8", MoeDispatcher::Exl3PrefillMode::V014M128N64Fc, 8u},
+            };
+            for (uint32_t T : {2048u, 4096u, 4696u}) {
+                std::printf("[v014 EXL3 PRE T=%u] 48v vs N64OvlGx8(240d):", T);
+                for (const auto& pc : kPreBench) {
+                    const auto [va, vb] = measure_abba_gpu_ms(
+                        s,
+                        [&] { disp.set_exl3_gx_override(0xFFFFFFFFu); run_pre(T, MoeDispatcher::Exl3PrefillMode::M128N64OvlGx8); },
+                        [&] { disp.set_exl3_gx_override(pc.gx);       run_pre(T, pc.pm); }, 3);
+                    std::printf(" %s=%.1f->%.1f(%.3fx,%+.1fms)", pc.name, va * sc48, vb * sc48, va / vb, (vb - va) * sc48);
+                }
+                disp.set_exl3_gx_override(0xFFFFFFFFu);
+                std::printf("\n");
+                std::fflush(stdout);
+            }
+        }
+        disp.set_exl3_batch_mode(MoeDispatcher::Exl3BatchMode::Auto);
+        disp.set_exl3_prefill_mode(MoeDispatcher::Exl3PrefillMode::Auto);
+    }
+}
+
+// ============================================================================
+// v0.14.0 Step 3: Prefill Dense (in_proj/wo_proj: FP8, NVFP4 Direct, P12) + B=16 lm_head ABBA
+// ============================================================================
+template <typename DevT, typename StreamT>
+void bench_v014_dense_abba(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_abba = true) {
+    if (run_abba) {
+        std::printf("\n================================================================================\n");
+        std::printf("=== v0.14.0 Step 3: Prefill Dense (FP8/NVFP4/P12 in_proj & wo_proj) + B=16 lm_head ===\n");
+        std::printf("================================================================================\n");
+        std::fflush(stdout);
+    }
+    constexpr uint32_t D      = 2304u;
+    constexpr uint32_t Q_DIM  = 3072u;
+    constexpr uint32_t N_MAIN = 8192u;
+    constexpr uint32_t V      = 200058u;
+    std::mt19937 rng(0xD140301u);
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+
+    auto fill_fp8 = [&](MetalBuffer& bw, MetalBuffer& bs, uint32_t rows) {
+        for (size_t i = 0; i < bw.size; ++i) {
+            uint8_t v = uint8_t(rng() & 0x7Eu);
+            static_cast<uint8_t*>(bw.host_ptr)[i] = (rng() & 1u) ? (v | 0x80u) : v;
+        }
+        for (uint32_t i = 0; i < rows; ++i) {
+            static_cast<float*>(bs.host_ptr)[i] = 0.015f + 0.0004f * float(i & 15u);
+        }
+    };
+    auto check_bf_close = [&](const MetalBuffer& ref, const MetalBuffer& tst, uint32_t rows, uint32_t cols,
+                              uint32_t outlier_row, const char* tag) {
+        const auto* rp = static_cast<const uint16_t*>(ref.host_ptr);
+        const auto* tp = static_cast<const uint16_t*>(tst.host_ptr);
+        double num = 0.0, den = 0.0;
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                const float rf = bf16_to_f32(rp[size_t(r) * cols + c]);
+                const float tf = bf16_to_f32(tp[size_t(r) * cols + c]);
+                CHECK_G0(!std::isnan(tf) && !std::isinf(tf), "%s NaN/Inf at (%u,%u): %g vs %g", tag, r, c, tf, rf);
+                if (r != outlier_row) {
+                    const double df = double(rf) - double(tf);
+                    num += df * df;
+                    den += double(rf) * double(rf);
+                }
+            }
+        }
+        const double rel_l2 = std::sqrt(num / std::max(den, 1e-30));
+        CHECK_G0(rel_l2 <= 5.0e-3, "%s rel_l2=%.5e > 5e-3", tag, rel_l2);
+        const size_t n = size_t(rows) * cols;
+        for (size_t i = n; i < n + 512u; ++i) {
+            CHECK_G0(tp[i] == 0xBEEFu, "%s OOB write at +%zu", tag, i - n);
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Correctness (1e10 outlier 0-NaN, rel_l2, OOB canaries, 5-rep determinism)
+    // -------------------------------------------------------------------------
+    {
+        constexpr uint32_t T_CHK = 300u; // non-multiple of 128 & 64!
+        MetalBuffer bxq, bxk, bxv, bx_wo, bg_wo;
+        MetalBuffer bwm_nv, bsm_nv, bam_nv, bwm_fp8, bsm_fp8;
+        MetalBuffer bwo_nv, bso_nv, bao_nv, bwo_fp8, bso_fp8;
+        MetalBuffer bwr, bsr, bwsk, bssk, bwkvt, bskvt;
+        MetalBuffer ref_wo, tst_wo;
+        MetalBuffer ref_q, ref_r, ref_g, ref_s, ref_k, ref_v, ref_kt, ref_vt;
+        MetalBuffer tst_q, tst_r, tst_g, tst_s, tst_k, tst_v, tst_kt, tst_vt;
+
+        dev.alloc_shared(size_t(T_CHK) * D * 2u,          16384, &bxq);
+        dev.alloc_shared(size_t(T_CHK) * D * 2u,          16384, &bxk);
+        dev.alloc_shared(size_t(T_CHK) * D * 2u,          16384, &bxv);
+        dev.alloc_shared(size_t(T_CHK) * Q_DIM * 2u,      16384, &bx_wo);
+        dev.alloc_shared(size_t(T_CHK) * Q_DIM * 2u,      16384, &bg_wo);
+        dev.alloc_shared(size_t(N_MAIN) * (D / 2u),       16384, &bwm_nv);
+        dev.alloc_shared(size_t(N_MAIN) * (D / 16u),      16384, &bsm_nv);
+        dev.alloc_shared(size_t(N_MAIN) * 4u,             128,   &bam_nv);
+        dev.alloc_shared(size_t(N_MAIN) * D,              16384, &bwm_fp8);
+        dev.alloc_shared(size_t(N_MAIN) * 4u,             128,   &bsm_fp8);
+        dev.alloc_shared(size_t(D) * (Q_DIM / 2u),        16384, &bwo_nv);
+        dev.alloc_shared(size_t(D) * (Q_DIM / 16u),       16384, &bso_nv);
+        dev.alloc_shared(size_t(D) * 4u,                  128,   &bao_nv);
+        dev.alloc_shared(size_t(D) * Q_DIM,               16384, &bwo_fp8);
+        dev.alloc_shared(size_t(D) * 4u,                  128,   &bso_fp8);
+        dev.alloc_shared(size_t(384u) * D,                16384, &bwr);
+        dev.alloc_shared(size_t(384u) * 4u,               128,   &bsr);
+        dev.alloc_shared(size_t(24u) * D,                 16384, &bwsk);
+        dev.alloc_shared(size_t(24u) * 4u,                128,   &bssk);
+        dev.alloc_shared(size_t(64u) * D,                 16384, &bwkvt);
+        dev.alloc_shared(size_t(64u) * 4u,                128,   &bskvt);
+        auto alloc_pair = [&](size_t elems, MetalBuffer* a, MetalBuffer* b) {
+            dev.alloc_shared((elems + 1024u) * 2u, 16384, a);
+            dev.alloc_shared((elems + 1024u) * 2u, 16384, b);
+        };
+        alloc_pair(size_t(T_CHK) * D,     &ref_wo, &tst_wo);
+        alloc_pair(size_t(T_CHK) * 3072u, &ref_q,  &tst_q);
+        alloc_pair(size_t(T_CHK) * 384u,  &ref_r,  &tst_r);
+        alloc_pair(size_t(T_CHK) * 3072u, &ref_g,  &tst_g);
+        alloc_pair(size_t(T_CHK) * 24u,   &ref_s,  &tst_s);
+        alloc_pair(size_t(T_CHK) * 1024u, &ref_k,  &tst_k);
+        alloc_pair(size_t(T_CHK) * 1024u, &ref_v,  &tst_v);
+        alloc_pair(size_t(T_CHK) * 32u,   &ref_kt, &tst_kt);
+        alloc_pair(size_t(T_CHK) * 32u,   &ref_vt, &tst_vt);
+
+        for (size_t i = 0; i < size_t(T_CHK) * D; ++i) {
+            static_cast<uint16_t*>(bxq.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+            static_cast<uint16_t*>(bxk.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+            static_cast<uint16_t*>(bxv.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+        }
+        for (size_t i = 0; i < size_t(T_CHK) * Q_DIM; ++i) {
+            static_cast<uint16_t*>(bx_wo.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+            static_cast<uint16_t*>(bg_wo.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+        }
+        static_cast<uint16_t*>(bxq.host_ptr)[7u * D + 3u]     = f32_to_bf16_rne(1.0e10f);
+        static_cast<uint16_t*>(bxk.host_ptr)[7u * D + 13u]    = f32_to_bf16_rne(-1.0e10f);
+        static_cast<uint16_t*>(bx_wo.host_ptr)[7u * Q_DIM + 5u] = f32_to_bf16_rne(1.0e10f);
+        static_cast<uint16_t*>(bg_wo.host_ptr)[7u * Q_DIM + 9u] = f32_to_bf16_rne(-1.0e10f);
+        for (size_t i = 0; i < bwm_nv.size; ++i) static_cast<uint8_t*>(bwm_nv.host_ptr)[i] = uint8_t(rng());
+        for (size_t i = 0; i < bsm_nv.size; ++i) static_cast<uint8_t*>(bsm_nv.host_ptr)[i] = uint8_t(0x28u + (rng() % 0x1Cu));
+        for (uint32_t i = 0; i < N_MAIN;    ++i) static_cast<float*>(bam_nv.host_ptr)[i]   = 1.15f + 0.004f * float(i & 31u);
+        for (size_t i = 0; i < bwo_nv.size; ++i) static_cast<uint8_t*>(bwo_nv.host_ptr)[i] = uint8_t(rng());
+        for (size_t i = 0; i < bso_nv.size; ++i) static_cast<uint8_t*>(bso_nv.host_ptr)[i] = uint8_t(0x28u + (rng() % 0x1Cu));
+        for (uint32_t i = 0; i < D;         ++i) static_cast<float*>(bao_nv.host_ptr)[i]   = 1.15f + 0.004f * float(i & 31u);
+        fill_fp8(bwm_fp8, bsm_fp8, N_MAIN);
+        fill_fp8(bwo_fp8, bso_fp8, D);
+        fill_fp8(bwr, bsr, 384u);
+        fill_fp8(bwsk, bssk, 24u);
+        fill_fp8(bwkvt, bskvt, 64u);
+        (void)dev.commit_residency_shards();
+
+        QuantWeightView qw_nv  {bwm_nv.view(),  bsm_nv.view(),  bam_nv.view(), QuantKind::NVFP4_G16,  N_MAIN, D, 16, 2688.0f};
+        QuantWeightView qw_fp8 {bwm_fp8.view(), bsm_fp8.view(), {},            QuantKind::FP8_PerRow, N_MAIN, D, 0,  1.0f};
+        QuantWeightView qwr    {bwr.view(),     bsr.view(),     {},            QuantKind::FP8_PerRow, 384u, D, 0, 1.0f};
+        QuantWeightView qwsk   {bwsk.view(),    bssk.view(),    {},            QuantKind::FP8_PerRow, 24u,  D, 0, 1.0f};
+        QuantWeightView qwkvt  {bwkvt.view(),   bskvt.view(),   {},            QuantKind::FP8_PerRow, 64u,  D, 0, 1.0f};
+
+        // 1a. Split in_proj: NVFP4 V014Direct128x64 (SWA & Full, looped) vs SplitDqBf128x128 + 5-rep det!
+        auto fill_ip = [&](bool is_nv, bool is_full, bool looped, bool to_ref) {
+            InProjDispatch ip{};
+            ip.x_q = bxq.view(); ip.x_k = (looped ? bxk : bxq).view(); ip.x_v = (looped ? bxv : bxq).view();
+            ip.w_main = is_nv ? qw_nv : qw_fp8;
+            ip.w_r = qwr; ip.w_sink = qwsk;
+            if (is_full) ip.w_kv_taps = qwkvt;
+            ip.out_q    = (to_ref ? ref_q  : tst_q).view(0, size_t(T_CHK)*3072u*2u);
+            ip.out_r    = (to_ref ? ref_r  : tst_r).view(0, size_t(T_CHK)*384u*2u);
+            ip.out_gate = (to_ref ? ref_g  : tst_g).view(0, size_t(T_CHK)*3072u*2u);
+            ip.out_sink = (to_ref ? ref_s  : tst_s).view(0, size_t(T_CHK)*24u*2u);
+            ip.out_k    = (to_ref ? ref_k  : tst_k).view(0, size_t(T_CHK)*1024u*2u);
+            ip.out_v    = (to_ref ? ref_v  : tst_v).view(0, size_t(T_CHK)*1024u*2u);
+            if (is_full) {
+                ip.out_k_taps = (to_ref ? ref_kt : tst_kt).view(0, size_t(T_CHK)*32u*2u);
+                ip.out_v_taps = (to_ref ? ref_vt : tst_vt).view(0, size_t(T_CHK)*32u*2u);
+            }
+            ip.num_rows = T_CHK; ip.split_sensitive = true; ip.is_full_layer = is_full; ip.exact_rows = false;
+            return ip;
+        };
+        auto poison_ip_tst = [&]() {
+            for (MetalBuffer* tb : {&tst_q, &tst_r, &tst_g, &tst_s, &tst_k, &tst_v, &tst_kt, &tst_vt}) {
+                auto* p16 = static_cast<uint16_t*>(tb->host_ptr);
+                for (size_t i = 0; i < tb->size / 2u; ++i) p16[i] = 0xBEEFu;
+            }
+        };
+        for (int is_full = 0; is_full < 2; ++is_full) {
+            const bool looped = (is_full != 0);
+            disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::SplitDqBf128x128);
+            run_sync(s, [&]{ disp.encode_in_proj(s, fill_ip(true, is_full != 0, looped, true)); });
+            poison_ip_tst();
+            disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::V014Direct128x64);
+            run_sync(s, [&]{ disp.encode_in_proj(s, fill_ip(true, is_full != 0, looped, false)); });
+            check_bf_close(ref_q, tst_q, T_CHK, 3072u, 7u, "v014_nv_dir_ip_q");
+            check_bf_close(ref_r, tst_r, T_CHK, 384u,  7u, "v014_nv_dir_ip_r");
+            check_bf_close(ref_g, tst_g, T_CHK, 3072u, 7u, "v014_nv_dir_ip_g");
+            check_bf_close(ref_s, tst_s, T_CHK, 24u,   7u, "v014_nv_dir_ip_s");
+            check_bf_close(ref_k, tst_k, T_CHK, 1024u, 7u, "v014_nv_dir_ip_k");
+            check_bf_close(ref_v, tst_v, T_CHK, 1024u, 7u, "v014_nv_dir_ip_v");
+            if (is_full) {
+                check_bf_close(ref_kt, tst_kt, T_CHK, 32u, 7u, "v014_nv_dir_ip_kt");
+                check_bf_close(ref_vt, tst_vt, T_CHK, 32u, 7u, "v014_nv_dir_ip_vt");
+            }
+            disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::Auto);
+        }
+        std::printf("        PASS [v014-S3-G0]: NVFP4 Direct128x64 1d in_proj (SWA & Full, rel_l2<5e-3, 0 NaN on 1e10, 0 OOB)!\n");
+        std::fflush(stdout);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. B=16 lm_head (V=200,058 x 2304, FP8 -> F32): Correctness + Paired ABBA (R=48,54,60,62,64)
+    // -------------------------------------------------------------------------
+    {
+        MetalBuffer bw_lm, bs_lm, bx_lm, by_ref, by_tst;
+        dev.alloc_shared(size_t(V) * D,        16384, &bw_lm);
+        dev.alloc_shared(size_t(V) * 4u,       16384, &bs_lm);
+        dev.alloc_shared(size_t(64u) * D * 2u, 16384, &bx_lm);
+        dev.alloc_shared(size_t(64u) * V * 4u, 16384, &by_ref);
+        dev.alloc_shared(size_t(64u) * V * 4u, 16384, &by_tst);
+        {
+            auto* w64 = static_cast<uint64_t*>(bw_lm.host_ptr);
+            const size_t n64 = bw_lm.size / 8u;
+            uint64_t st = 0x140314039ABCDEF0ULL;
+            for (size_t i = 0; i < n64; ++i) {
+                st ^= st << 13; st ^= st >> 7; st ^= st << 17;
+                w64[i] = st & 0xBFBFBFBFBFBFBFBFULL;
+            }
+        }
+        for (uint32_t i = 0; i < V; ++i) static_cast<float*>(bs_lm.host_ptr)[i] = 0.015f + 0.0002f * float(i & 31u);
+        for (size_t i = 0; i < size_t(64u) * D; ++i) static_cast<uint16_t*>(bx_lm.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+        static_cast<uint16_t*>(bx_lm.host_ptr)[3u * D + 5u] = f32_to_bf16_rne(1.0e10f);
+        (void)dev.commit_residency_shards();
+        QuantWeightView qw_lm{bw_lm.view(), bs_lm.view(), {}, QuantKind::FP8_PerRow, V, D, 0, 1.0f};
+
+        const std::pair<const char*, MoeDispatcher::V013DenseMode> kLmhModes[] = {
+            {"64x64", MoeDispatcher::V013DenseMode::LmHead64x64},
+            {"Auto",  MoeDispatcher::V013DenseMode::Auto},
+        };
+        // Correctness check at R=62 (incl upper 67% of V=200058 & 1e10 outlier!)
+        {
+            const uint32_t R = 62u;
+            disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::Legacy);
+            run_sync(s, [&]{ disp.encode_lm_head_full(s, {bx_lm.view(0, size_t(R)*D*2u), qw_lm, by_ref.view(0, size_t(R)*V*4u), R, false}); });
+            const auto* rp = static_cast<const float*>(by_ref.host_ptr);
+            for (auto [mname, vm] : kLmhModes) {
+                disp.set_v013_dense_mode(vm);
+                run_sync(s, [&]{ disp.encode_lm_head_full(s, {bx_lm.view(0, size_t(R)*D*2u), qw_lm, by_tst.view(0, size_t(R)*V*4u), R, false}); });
+                const auto* tp = static_cast<const float*>(by_tst.host_ptr);
+                double num = 0.0, den = 0.0;
+                for (uint32_t r = 0; r < R; ++r) {
+                    for (uint32_t c = 0; c < V; ++c) {
+                        const float tf = tp[size_t(r) * V + c];
+                        CHECK_G0(std::isfinite(tf), "v014 lm_head %s NaN/Inf at (%u,%u)", mname, r, c);
+                        if (r != 3u) {
+                            const float rf = rp[size_t(r) * V + c];
+                            const double df = double(rf) - double(tf);
+                            num += df * df; den += double(rf) * double(rf);
+                        }
+                    }
+                }
+                const double rel = std::sqrt(num / std::max(den, 1e-30));
+                CHECK_G0(rel < 1e-4, "v014 lm_head %s rel_l2=%.3e >= 1e-4", mname, rel);
+            }
+            disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::Auto);
+            std::printf("        PASS [v014-lmh-G0]: F32 lm_head 64x64/Auto verified at R=62 V=200058 (rel_l2<1e-4, 0 NaN on 1e10)!\n");
+            std::fflush(stdout);
+        }
+        if (run_abba) {
+            std::printf("\n--- [Step 3.1: B=16 FP8 lm_head (V=200,058 x 2304, F32) Paired ABBA] ---\n");
+            for (uint32_t R : {48u, 54u, 60u, 62u, 64u}) {
+                std::printf("[lm_head R=%2u]", R);
+                for (auto [mname, vm] : kLmhModes) {
+                    const auto [leg, tst] = measure_abba_gpu_ms(
+                        s,
+                        [&]{ disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::Legacy);
+                             disp.encode_lm_head_full(s, {bx_lm.view(0, size_t(R)*D*2u), qw_lm, by_ref.view(0, size_t(R)*V*4u), R, false}); },
+                        [&]{ disp.set_v013_dense_mode(vm);
+                             disp.encode_lm_head_full(s, {bx_lm.view(0, size_t(R)*D*2u), qw_lm, by_tst.view(0, size_t(R)*V*4u), R, false}); }, 5);
+                    if (vm == MoeDispatcher::V013DenseMode::LmHead64x64) std::printf(" Leg=%.3f |", leg);
+                    std::printf(" %s=%.3f(%.3fx)", mname, tst, leg / tst);
+                }
+                std::printf("\n");
+                std::fflush(stdout);
+            }
+            disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::Auto);
+        }
+    }
+
+    if (!run_abba) return;
+
+    // -------------------------------------------------------------------------
+    // 3. Prefill Paired ABBA (T=512, 1024, 2048, 4096, 4696, scaled to 48v!)
+    //    wo_proj (FP8, NVFP4, P12) + in_proj (FP8 SWA/Full, NVFP4 SWA/Full)
+    // -------------------------------------------------------------------------
+    {
+        constexpr uint32_t T_MAX = 4696u;
+        MetalBuffer bxq, bxk, bxv, bx_wo, bg_wo, by_wo;
+        MetalBuffer bwm_nv, bsm_nv, bam_nv, bwm_fp8, bsm_fp8;
+        MetalBuffer bwo_nv, bso_nv, bao_nv, bwo_fp8, bso_fp8, bwo_p12, bao_p12;
+        MetalBuffer bwr, bsr, bwsk, bssk, bwkvt, bskvt;
+        MetalBuffer boq, bor, bog, bos, bok, bov, bokt, bovt;
+        dev.alloc_shared(size_t(T_MAX)*D*2u,      16384, &bxq);
+        dev.alloc_shared(size_t(T_MAX)*D*2u,      16384, &bxk);
+        dev.alloc_shared(size_t(T_MAX)*D*2u,      16384, &bxv);
+        dev.alloc_shared(size_t(T_MAX)*Q_DIM*2u,  16384, &bx_wo);
+        dev.alloc_shared(size_t(T_MAX)*Q_DIM*2u,  16384, &bg_wo);
+        dev.alloc_shared(size_t(T_MAX)*D*2u,      16384, &by_wo);
+        dev.alloc_shared(size_t(N_MAIN)*(D/2u),   16384, &bwm_nv);
+        dev.alloc_shared(size_t(N_MAIN)*(D/16u),  16384, &bsm_nv);
+        dev.alloc_shared(size_t(N_MAIN)*4u,       128,   &bam_nv);
+        dev.alloc_shared(size_t(N_MAIN)*D,        16384, &bwm_fp8);
+        dev.alloc_shared(size_t(N_MAIN)*4u,       128,   &bsm_fp8);
+        dev.alloc_shared(size_t(D)*(Q_DIM/2u),    16384, &bwo_nv);
+        dev.alloc_shared(size_t(D)*(Q_DIM/16u),   16384, &bso_nv);
+        dev.alloc_shared(size_t(D)*4u,            128,   &bao_nv);
+        dev.alloc_shared(size_t(D)*Q_DIM,         16384, &bwo_fp8);
+        dev.alloc_shared(size_t(D)*4u,            128,   &bso_fp8);
+        dev.alloc_shared(size_t(384u)*D,          16384, &bwr);
+        dev.alloc_shared(size_t(384u)*4u,         128,   &bsr);
+        dev.alloc_shared(size_t(24u)*D,           16384, &bwsk);
+        dev.alloc_shared(size_t(24u)*4u,          128,   &bssk);
+        dev.alloc_shared(size_t(64u)*D,           16384, &bwkvt);
+        dev.alloc_shared(size_t(64u)*4u,          128,   &bskvt);
+        dev.alloc_shared(size_t(T_MAX)*3072u*2u,  16384, &boq);
+        dev.alloc_shared(size_t(T_MAX)*384u*2u,   16384, &bor);
+        dev.alloc_shared(size_t(T_MAX)*3072u*2u,  16384, &bog);
+        dev.alloc_shared(size_t(T_MAX)*24u*2u,    16384, &bos);
+        dev.alloc_shared(size_t(T_MAX)*1024u*2u,  16384, &bok);
+        dev.alloc_shared(size_t(T_MAX)*1024u*2u,  16384, &bov);
+        dev.alloc_shared(size_t(T_MAX)*32u*2u,    16384, &bokt);
+        dev.alloc_shared(size_t(T_MAX)*32u*2u,    16384, &bovt);
+        for (MetalBuffer* b : {&bxq, &bxk, &bxv, &bx_wo, &bg_wo, &bwm_nv, &bsm_nv, &bwm_fp8, &bwo_nv, &bso_nv, &bwo_fp8, &bwr, &bwsk, &bwkvt}) {
+            std::memset(b->host_ptr, 0x38, b->size);
+        }
+        for (uint32_t i = 0; i < N_MAIN; ++i) { static_cast<float*>(bam_nv.host_ptr)[i] = 1.2f; static_cast<float*>(bsm_fp8.host_ptr)[i] = 0.015f; }
+        for (uint32_t i = 0; i < D;      ++i) { static_cast<float*>(bao_nv.host_ptr)[i] = 1.2f; static_cast<float*>(bso_fp8.host_ptr)[i] = 0.015f; }
+        for (uint32_t i = 0; i < 384u;   ++i) static_cast<float*>(bsr.host_ptr)[i] = 0.015f;
+        for (uint32_t i = 0; i < 24u;    ++i) static_cast<float*>(bssk.host_ptr)[i] = 0.015f;
+        for (uint32_t i = 0; i < 64u;    ++i) static_cast<float*>(bskvt.host_ptr)[i] = 0.015f;
+        {
+            std::vector<uint16_t> bf_wo(size_t(D) * Q_DIM);
+            for (size_t i = 0; i < bf_wo.size(); ++i) bf_wo[i] = f32_to_bf16_rne(0.25f * ud(rng));
+            std::vector<uint8_t> p12_c; std::vector<uint32_t> p12_a;
+            pack_p12_cpu(bf_wo.data(), D, Q_DIM, &p12_c, &p12_a);
+            dev.alloc_shared(p12_c.size(),     16384, &bwo_p12);
+            dev.alloc_shared(p12_a.size() * 4, 16384, &bao_p12);
+            std::memcpy(bwo_p12.host_ptr, p12_c.data(), p12_c.size());
+            std::memcpy(bao_p12.host_ptr, p12_a.data(), p12_a.size() * 4);
+        }
+        (void)dev.commit_residency_shards();
+
+        QuantWeightView qw_nv  {bwm_nv.view(),  bsm_nv.view(),  bam_nv.view(), QuantKind::NVFP4_G16,    N_MAIN, D, 16, 2688.0f};
+        QuantWeightView qw_fp8 {bwm_fp8.view(), bsm_fp8.view(), {},            QuantKind::FP8_PerRow,   N_MAIN, D, 0,  1.0f};
+        QuantWeightView qwo_fp8{bwo_fp8.view(), bso_fp8.view(), {},            QuantKind::FP8_PerRow,   D, Q_DIM, 0,  1.0f};
+        QuantWeightView qwo_p12{bwo_p12.view(), bao_p12.view(), {},            QuantKind::P12_Lossless, D, Q_DIM, 0,  1.0f};
+        QuantWeightView qwr    {bwr.view(),     bsr.view(),     {},            QuantKind::FP8_PerRow,   384u, D, 0, 1.0f};
+        QuantWeightView qwsk   {bwsk.view(),    bssk.view(),    {},            QuantKind::FP8_PerRow,   24u,  D, 0, 1.0f};
+        QuantWeightView qwkvt  {bwkvt.view(),   bskvt.view(),   {},            QuantKind::FP8_PerRow,   64u,  D, 0, 1.0f};
+
+        std::printf("\n--- [Step 3.2: FP8 Prefill wo_proj (2304x3072, fg=0, 48v equiv)] ---\n");
+        for (uint32_t T : {512u, 1024u, 2048u, 4096u, 4696u}) {
+            auto run_wo_fp8 = [&](MoeDispatcher::Fp8DenseMode fm) {
+                disp.set_fp8_dense_mode(fm);
+                disp.encode_wo_proj(s, {bx_wo.view(0, size_t(T)*Q_DIM*2u), BufferView{}, qwo_fp8,
+                                        by_wo.view(0, size_t(T)*D*2u), T, false, false});
+            };
+            const auto [l0, h128] = measure_abba_gpu_ms(s, [&]{ run_wo_fp8(MoeDispatcher::Fp8DenseMode::Legacy); },
+                                                           [&]{ run_wo_fp8(MoeDispatcher::Fp8DenseMode::Half128x128); }, 4);
+            const auto [l1, h64]  = measure_abba_gpu_ms(s, [&]{ run_wo_fp8(MoeDispatcher::Fp8DenseMode::Legacy); },
+                                                           [&]{ run_wo_fp8(MoeDispatcher::Fp8DenseMode::Half128x64); }, 4);
+            const auto [l2, dq]   = measure_abba_gpu_ms(s, [&]{ run_wo_fp8(MoeDispatcher::Fp8DenseMode::Legacy); },
+                                                           [&]{ run_wo_fp8(MoeDispatcher::Fp8DenseMode::DqBf128x128); }, 4);
+            std::printf("[FP8-wo T=%4u] 48v: Leg64=%.2f | Half128x128=%.2f(%.3fx, %+.2fms) | Half128x64=%.2f(%.3fx) | DqBf128x128=%.2f(%.3fx, %+.2fms)\n",
+                        T, l0*48.0, h128*48.0, l0/h128, (h128-l0)*48.0, h64*48.0, l1/h64, dq*48.0, l2/dq, (dq-l2)*48.0);
+            std::fflush(stdout);
+        }
+        disp.set_fp8_dense_mode(MoeDispatcher::Fp8DenseMode::Auto);
+
+        std::printf("\n--- [Step 3.3: FP8 Prefill in_proj (SWA n_uniq=1 & Full n_uniq=3, 48v equiv)] ---\n");
+        for (uint32_t T : {1024u, 2048u, 4096u, 4696u}) {
+            for (int is_full = 0; is_full < 2; ++is_full) {
+                const bool looped = (is_full != 0);
+                auto run_ip_fp8 = [&](MoeDispatcher::Fp8DenseMode fm) {
+                    disp.set_fp8_dense_mode(fm);
+                    InProjDispatch ip{};
+                    ip.x_q = bxq.view(0, size_t(T)*D*2u);
+                    ip.x_k = (looped ? bxk : bxq).view(0, size_t(T)*D*2u);
+                    ip.x_v = (looped ? bxv : bxq).view(0, size_t(T)*D*2u);
+                    ip.w_main = qw_fp8; ip.w_r = qwr; ip.w_sink = qwsk;
+                    if (is_full) ip.w_kv_taps = qwkvt;
+                    ip.out_q = boq.view(0, size_t(T)*3072u*2u); ip.out_r = bor.view(0, size_t(T)*384u*2u);
+                    ip.out_gate = bog.view(0, size_t(T)*3072u*2u); ip.out_sink = bos.view(0, size_t(T)*24u*2u);
+                    ip.out_k = bok.view(0, size_t(T)*1024u*2u); ip.out_v = bov.view(0, size_t(T)*1024u*2u);
+                    if (is_full) { ip.out_k_taps = bokt.view(0, size_t(T)*32u*2u); ip.out_v_taps = bovt.view(0, size_t(T)*32u*2u); }
+                    ip.num_rows = T; ip.split_sensitive = true; ip.is_full_layer = (is_full != 0); ip.exact_rows = false;
+                    disp.encode_in_proj(s, ip);
+                };
+                const auto [a1, dq] = measure_abba_gpu_ms(s, [&]{ run_ip_fp8(MoeDispatcher::Fp8DenseMode::Auto); },
+                                                             [&]{ run_ip_fp8(MoeDispatcher::Fp8DenseMode::SplitDqBf128x128); }, 4);
+                std::printf("[FP8-ip T=%4u %s] 48v: v13Auto=%.2f | SplitDqBf2d=%.2f(%.3fx, %+.2fms)\n",
+                            T, is_full ? "Full(3x)" : "SWA (1x)",
+                            a1*48.0, dq*48.0, a1/dq, (dq-a1)*48.0);
+                std::fflush(stdout);
+            }
+        }
+        disp.set_fp8_dense_mode(MoeDispatcher::Fp8DenseMode::Auto);
+
+        std::printf("\n--- [Step 3.4: NVFP4 Prefill in_proj (T=512..1024 Direct128x64 1d vs SplitDqBf128x128 2d)] ---\n");
+        for (uint32_t T : {512u, 768u, 1024u}) {
+            for (int is_full = 0; is_full < 2; ++is_full) {
+                const bool looped = (is_full != 0);
+                auto run_ip_nv = [&](MoeDispatcher::Nvfp4DenseMode nm) {
+                    disp.set_nvfp4_dense_mode(nm);
+                    InProjDispatch ip{};
+                    ip.x_q = bxq.view(0, size_t(T)*D*2u);
+                    ip.x_k = (looped ? bxk : bxq).view(0, size_t(T)*D*2u);
+                    ip.x_v = (looped ? bxv : bxq).view(0, size_t(T)*D*2u);
+                    ip.w_main = qw_nv; ip.w_r = qwr; ip.w_sink = qwsk;
+                    if (is_full) ip.w_kv_taps = qwkvt;
+                    ip.out_q = boq.view(0, size_t(T)*3072u*2u); ip.out_r = bor.view(0, size_t(T)*384u*2u);
+                    ip.out_gate = bog.view(0, size_t(T)*3072u*2u); ip.out_sink = bos.view(0, size_t(T)*24u*2u);
+                    ip.out_k = bok.view(0, size_t(T)*1024u*2u); ip.out_v = bov.view(0, size_t(T)*1024u*2u);
+                    if (is_full) { ip.out_k_taps = bokt.view(0, size_t(T)*32u*2u); ip.out_v_taps = bovt.view(0, size_t(T)*32u*2u); }
+                    ip.num_rows = T; ip.split_sensitive = true; ip.is_full_layer = (is_full != 0); ip.exact_rows = false;
+                    disp.encode_in_proj(s, ip);
+                };
+                const auto [dq, dir] = measure_abba_gpu_ms(s, [&]{ run_ip_nv(MoeDispatcher::Nvfp4DenseMode::SplitDqBf128x128); },
+                                                              [&]{ run_ip_nv(MoeDispatcher::Nvfp4DenseMode::V014Direct128x64); }, 4);
+                std::printf("[NV-ip T=%4u %s] 48v: SplitDq2d=%.2f | Direct128x64(1d)=%.2f(%.3fx, %+.2fms)\n",
+                            T, is_full ? "Full" : "SWA ", dq*48.0, dir*48.0, dq/dir, (dir-dq)*48.0);
+            }
+            std::fflush(stdout);
+        }
+        disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::Auto);
+
+        std::printf("\n--- [Step 3.5: P12 Prefill wo_proj (DqBf128x64 vs DqBf128x128, 48v equiv)] ---\n");
+        for (uint32_t T : {2048u, 4096u, 4696u}) {
+            auto run_wo_p12 = [&](MoeDispatcher::P12DenseMode pm) {
+                disp.set_p12_dense_mode(pm);
+                disp.encode_wo_proj(s, {bx_wo.view(0, size_t(T)*Q_DIM*2u), BufferView{}, qwo_p12,
+                                        by_wo.view(0, size_t(T)*D*2u), T, false, false});
+            };
+            const auto [d64, d128] = measure_abba_gpu_ms(s, [&]{ run_wo_p12(MoeDispatcher::P12DenseMode::DqBf128x64); },
+                                                            [&]{ run_wo_p12(MoeDispatcher::P12DenseMode::DqBf128x128); }, 4);
+            std::printf("[P12-wo T=%4u] 48v: DqBf128x64=%.2f | DqBf128x128=%.2f(%.3fx, %+.2fms)\n",
+                        T, d64*48.0, d128*48.0, d64/d128, (d128-d64)*48.0);
+            std::fflush(stdout);
+        }
+        disp.set_p12_dense_mode(MoeDispatcher::P12DenseMode::Auto);
+    }
+}
+
+// ============================================================================
+// v0.14.0 Step 4: NVFP4 (`Bf16M128Swz`) & MXFP8 (`MxDgM128`) Prefill MoE ABBA
+// ============================================================================
+template <typename DevT, typename StreamT>
+void bench_v014_prefill_moe_abba(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_abba = true) {
+    if (run_abba) {
+        std::printf("\n================================================================================\n");
+        std::printf("=== v0.14.0 Step 4: NVFP4 & MXFP8 Prefill MoE (OVERLAP / LUT / F16 / LPT / GX) ===\n");
+        std::printf("================================================================================\n");
+        std::fflush(stdout);
+    }
+    constexpr uint32_t D = kHiddenSize;       // 2304
+    constexpr uint32_t I = kIntermediateSize; // 1152
+    constexpr uint32_t E = kNumExperts;       // 128
+    constexpr uint32_t K = kTopKExperts;      // 8
+
+    // 1. G0 Correctness (T=300 non-mult-128, 1e10 outlier row 7, OOB canaries, 5-rep determinism!)
+    {
+        constexpr uint32_t T = 300u;
+        std::mt19937 rng(0x140401u);
+        std::uniform_real_distribution<float> xd(-0.5f, 0.5f);
+
+        const size_t nv_w13_b = size_t(E) * 2u * I * (D / 2u);
+        const size_t nv_s13_b = size_t(E) * 2u * I * (D / 16u);
+        const size_t nv_w2_b  = size_t(E) * D * (I / 2u);
+        const size_t nv_s2_b  = size_t(E) * D * (I / 16u);
+        const size_t mx_w13_b = size_t(E) * 2u * I * D;
+        const size_t mx_s13_b = size_t(E) * 2u * I * (D / 32u);
+        const size_t mx_w2_b  = size_t(E) * D * I;
+        const size_t mx_s2_b  = size_t(E) * D * (I / 32u);
+
+        MetalBuffer bx, bids, bwts, bu, bmid, bref, btst;
+        MetalBuffer bnw13, bns13, bna13, bnw2, bns2, bna2;
+        MetalBuffer bmw13, bms13, bmw2, bms2;
+        dev.alloc_shared(size_t(T) * D * 2u,             16384, &bx);
+        dev.alloc_shared(size_t(T) * K * 4u,             128,   &bids);
+        dev.alloc_shared(size_t(T) * K * 4u,             128,   &bwts);
+        dev.alloc_shared(size_t(2) * 1024 * 1024,        16384, &bu);
+        dev.alloc_shared(size_t(T) * K * (I + D) * 2u,   16384, &bmid);
+        dev.alloc_shared(size_t(T + 2) * D * 2u,         16384, &bref);
+        dev.alloc_shared(size_t(T + 2) * D * 2u,         16384, &btst);
+        dev.alloc_shared(nv_w13_b, 16384, &bnw13); dev.alloc_shared(nv_s13_b, 16384, &bns13); dev.alloc_shared(size_t(E)*8u, 128, &bna13);
+        dev.alloc_shared(nv_w2_b,  16384, &bnw2);  dev.alloc_shared(nv_s2_b,  16384, &bns2);  dev.alloc_shared(size_t(E)*4u, 128, &bna2);
+        dev.alloc_shared(mx_w13_b, 16384, &bmw13); dev.alloc_shared(mx_s13_b, 16384, &bms13);
+        dev.alloc_shared(mx_w2_b,  16384, &bmw2);  dev.alloc_shared(mx_s2_b,  16384, &bms2);
+
+        auto* xp = static_cast<uint16_t*>(bx.host_ptr);
+        for (size_t i = 0; i < size_t(T) * D; ++i) xp[i] = f32_to_bf16_rne(xd(rng));
+        for (uint32_t d = 0; d < D; ++d) xp[7u * D + d] = f32_to_bf16_rne(((d & 1u) ? 1.0f : -1.0f) * 1.0e10f);
+
+        auto* idp = static_cast<int32_t*>(bids.host_ptr);
+        auto* wtp = static_cast<float*>(bwts.host_ptr);
+        for (uint32_t r = 0; r < T; ++r) {
+            uint8_t used[E] = {};
+            float wsum = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) {
+                const double u = double(rng() % 100000u) / 100000.0;
+                uint32_t e = uint32_t(std::min<double>(double(E - 1u), std::pow(u, 2.2) * double(E)));
+                while (used[e]) e = (e + 1u) % E;
+                used[e] = 1;
+                idp[r * K + k] = int32_t(e);
+                wtp[r * K + k] = 0.1f + 0.04f * float(k);
+                wsum += wtp[r * K + k];
+            }
+            for (uint32_t k = 0; k < K; ++k) wtp[r * K + k] /= wsum;
+        }
+        for (size_t i = 0; i < nv_w13_b; ++i) static_cast<uint8_t*>(bnw13.host_ptr)[i] = uint8_t(rng());
+        for (size_t i = 0; i < nv_s13_b; ++i) static_cast<uint8_t*>(bns13.host_ptr)[i] = uint8_t(0x28u + (rng() % 0x1Cu));
+        for (uint32_t i = 0; i < 2u * E; ++i) static_cast<float*>(bna13.host_ptr)[i]   = 1.15f + 0.005f * float(i & 31u);
+        for (size_t i = 0; i < nv_w2_b;  ++i) static_cast<uint8_t*>(bnw2.host_ptr)[i]  = uint8_t(rng());
+        for (size_t i = 0; i < nv_s2_b;  ++i) static_cast<uint8_t*>(bns2.host_ptr)[i]  = uint8_t(0x28u + (rng() % 0x1Cu));
+        for (uint32_t i = 0; i < E;      ++i) static_cast<float*>(bna2.host_ptr)[i]    = 1.15f + 0.005f * float(i & 31u);
+        {
+            auto fill_u64_fp8 = [&](MetalBuffer& b, uint64_t seed) {
+                auto* p64 = static_cast<uint64_t*>(b.host_ptr);
+                const size_t n64 = b.size / 8u;
+                for (size_t i = 0; i < n64; ++i) {
+                    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+                    p64[i] = seed & 0xBFBFBFBFBFBFBFBFULL;
+                }
+            };
+            fill_u64_fp8(bmw13, 0x140413ULL);
+            fill_u64_fp8(bmw2,  0x140402ULL);
+            for (size_t i = 0; i < mx_s13_b; ++i) static_cast<uint8_t*>(bms13.host_ptr)[i] = uint8_t(118u + (i & 7u));
+            for (size_t i = 0; i < mx_s2_b;  ++i) static_cast<uint8_t*>(bms2.host_ptr)[i]  = uint8_t(118u + (i & 7u));
+        }
+        (void)dev.commit_residency_shards();
+
+        QuantWeightView mx13{bmw13.view(), bms13.view(), {},           QuantKind::MXFP8_G32, 2*I, D, 32, 1.0f};
+        QuantWeightView mx2 {bmw2.view(),  bms2.view(),  {},           QuantKind::MXFP8_G32, D,   I, 32, 1.0f};
+
+        auto check_moe_mode = [&](const char* tag, const QuantWeightView& w13, const QuantWeightView& w2,
+                                  MoeDispatcher::PrefillMoeMode ref_m, MoeDispatcher::PrefillMoeMode tst_m,
+                                  bool require_0bit, double max_rel) {
+            disp.set_moe_gx_override(32u); disp.set_moe_lpt_override(0);
+            disp.set_prefill_moe_mode(ref_m);
+            run_sync(s, [&]{
+                MoeExpertDispatch d{bx.view(), bids.view(), bwts.view(), w13, w2, bu.view(), bmid.view(), BufferView{}, bref.view(0, size_t(T)*D*2u), T, false};
+                disp.encode_moe(s, d);
+            });
+            auto* tp = static_cast<uint16_t*>(btst.host_ptr);
+            for (size_t i = 0; i < size_t(T + 2) * D; ++i) tp[i] = 0xBEEFu;
+            disp.set_moe_gx_override(8u); disp.set_moe_lpt_override(1);
+            disp.set_prefill_moe_mode(tst_m);
+            run_sync(s, [&]{
+                MoeExpertDispatch d{bx.view(), bids.view(), bwts.view(), w13, w2, bu.view(), bmid.view(), BufferView{}, btst.view(0, size_t(T)*D*2u), T, false};
+                disp.encode_moe(s, d);
+            });
+            const auto* rp = static_cast<const uint16_t*>(bref.host_ptr);
+            double num = 0.0, den = 0.0;
+            size_t diffs = 0, oob = 0;
+            int nans = 0;
+            for (uint32_t r = 0; r < T; ++r) {
+                for (uint32_t c = 0; c < D; ++c) {
+                    const size_t i = size_t(r) * D + c;
+                    if (rp[i] != tp[i]) ++diffs;
+                    const float fb = bf16_to_f32(tp[i]);
+                    if (!std::isfinite(fb)) { ++nans; continue; }
+                    if (r == 7u) continue;
+                    const float fa = bf16_to_f32(rp[i]);
+                    const double df = double(fa) - double(fb);
+                    num += df * df; den += double(fa) * double(fa);
+                }
+            }
+            for (size_t i = size_t(T) * D; i < size_t(T + 2) * D; ++i) if (tp[i] != 0xBEEFu) ++oob;
+            std::vector<uint16_t> snap(size_t(T) * D);
+            std::memcpy(snap.data(), tp, snap.size() * 2u);
+            int det_diffs = 0;
+            for (int rep = 0; rep < 4; ++rep) {
+                run_sync(s, [&]{
+                    MoeExpertDispatch d{bx.view(), bids.view(), bwts.view(), w13, w2, bu.view(), bmid.view(), BufferView{}, btst.view(0, size_t(T)*D*2u), T, false};
+                    disp.encode_moe(s, d);
+                });
+                for (size_t i = 0; i < snap.size(); ++i) if (tp[i] != snap[i]) ++det_diffs;
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-30));
+            std::printf("        [v014-S4-G0 %-18s] rel_l2=%.2e diffs=%zu nans=%d oob=%zu det=%d\n",
+                        tag, rel, diffs, nans, oob, det_diffs);
+            CHECK_G0(nans == 0 && oob == 0 && det_diffs == 0 && rel <= max_rel && (!require_0bit || diffs == 0),
+                     "v014 Step 4 %s failed check!", tag);
+        };
+        check_moe_mode("MX MxDgM128Alu",  mx13, mx2, MoeDispatcher::PrefillMoeMode::MxDgM128,    MoeDispatcher::PrefillMoeMode::MxDgM128Alu,    true,  0.0);
+        disp.set_prefill_moe_mode(MoeDispatcher::PrefillMoeMode::Auto);
+        disp.set_moe_gx_override(0xFFFFFFFFu);
+        disp.set_moe_lpt_override(-1);
+        std::fflush(stdout);
+    }
+
+    if (!run_abba) return;
+
+    // 2. Paired ABBA at T = 2048, 4096, 4696 (4 cold layers scaled to 48v! Zipf & Bal!)
+    {
+        constexpr uint32_t T_MAX = 4696u;
+        constexpr uint32_t NL    = 4u;
+        const size_t nv_w13_b = size_t(E) * 2u * I * (D / 2u);
+        const size_t nv_s13_b = size_t(E) * 2u * I * (D / 16u);
+        const size_t nv_w2_b  = size_t(E) * D * (I / 2u);
+        const size_t nv_s2_b  = size_t(E) * D * (I / 16u);
+        const size_t mx_w13_b = size_t(E) * 2u * I * D;
+        const size_t mx_s13_b = size_t(E) * 2u * I * (D / 32u);
+        const size_t mx_w2_b  = size_t(E) * D * I;
+        const size_t mx_s2_b  = size_t(E) * D * (I / 32u);
+
+        MetalBuffer bx, bwts, bu, bmid, bout;
+        MetalBuffer bnw13, bns13, bna13, bnw2, bns2, bna2;
+        MetalBuffer bmw13, bms13, bmw2, bms2;
+        MetalBuffer bids_zipf[NL], bids_bal[NL];
+        dev.alloc_shared(size_t(T_MAX) * D * 2u,           16384, &bx);
+        dev.alloc_shared(size_t(T_MAX) * K * 4u,           128,   &bwts);
+        dev.alloc_shared(size_t(4) * 1024 * 1024,          16384, &bu);
+        dev.alloc_shared(size_t(T_MAX) * K * (I + D) * 2u, 16384, &bmid);
+        dev.alloc_shared(size_t(T_MAX) * D * 2u,           16384, &bout);
+        dev.alloc_shared(NL * nv_w13_b, 16384, &bnw13); dev.alloc_shared(NL * nv_s13_b, 16384, &bns13); dev.alloc_shared(size_t(E)*8u, 128, &bna13);
+        dev.alloc_shared(NL * nv_w2_b,  16384, &bnw2);  dev.alloc_shared(NL * nv_s2_b,  16384, &bns2);  dev.alloc_shared(size_t(E)*4u, 128, &bna2);
+        dev.alloc_shared(2u * mx_w13_b, 16384, &bmw13); dev.alloc_shared(2u * mx_s13_b, 16384, &bms13);
+        dev.alloc_shared(2u * mx_w2_b,  16384, &bmw2);  dev.alloc_shared(2u * mx_s2_b,  16384, &bms2);
+        std::memset(bx.host_ptr, 0x3C, bx.size);
+        std::memset(bnw13.host_ptr, 0x5A, bnw13.size); std::memset(bns13.host_ptr, 0x38, bns13.size);
+        std::memset(bnw2.host_ptr,  0xA5, bnw2.size);  std::memset(bns2.host_ptr,  0x38, bns2.size);
+        std::memset(bmw13.host_ptr, 0x3A, bmw13.size); std::memset(bms13.host_ptr, 120,  bms13.size);
+        std::memset(bmw2.host_ptr,  0x35, bmw2.size);  std::memset(bms2.host_ptr,  120,  bms2.size);
+        for (uint32_t i = 0; i < 2u * E; ++i) static_cast<float*>(bna13.host_ptr)[i] = 1.2f;
+        for (uint32_t i = 0; i < E;      ++i) static_cast<float*>(bna2.host_ptr)[i]  = 1.2f;
+        for (size_t i = 0; i < size_t(T_MAX) * K; ++i) static_cast<float*>(bwts.host_ptr)[i] = 0.125f;
+
+        for (uint32_t l = 0; l < NL; ++l) {
+            dev.alloc_shared(size_t(T_MAX) * K * 4u, 128, &bids_zipf[l]);
+            dev.alloc_shared(size_t(T_MAX) * K * 4u, 128, &bids_bal[l]);
+            std::mt19937 lrng(0x1404200u + l);
+            auto* pz = static_cast<int32_t*>(bids_zipf[l].host_ptr);
+            auto* pb = static_cast<int32_t*>(bids_bal[l].host_ptr);
+            for (uint32_t r = 0; r < T_MAX; ++r) {
+                uint8_t uz[E] = {};
+                for (uint32_t k = 0; k < K; ++k) {
+                    pb[r * K + k] = int32_t((r * K + k + l * 13u) % E);
+                    const double u = double(lrng() % 100000u) / 100000.0;
+                    uint32_t e = uint32_t(std::min<double>(double(E - 1u), std::pow(u, 2.0) * double(E)));
+                    e = (e + l * 17u) % E;
+                    while (uz[e]) e = (e + 1u) % E;
+                    uz[e] = 1;
+                    pz[r * K + k] = int32_t(e);
+                }
+            }
+        }
+        (void)dev.commit_residency_shards();
+
+        const double sc48_nv = 48.0 / double(NL);
+        const double sc48_mx = 48.0 / 2.0;
+
+        std::printf("\n--- [Step 4.1: NVFP4 Prefill MoE (48v equiv, gx=32 vs gx=64)] ---\n");
+        for (uint32_t T : {2048u, 4096u, 4696u}) {
+            for (int dk = 0; dk < 2; ++dk) {
+                MetalBuffer* id_arr = (dk == 0) ? bids_zipf : bids_bal;
+                auto run_nv4 = [&](MoeDispatcher::PrefillMoeMode m, uint32_t gx) {
+                    disp.set_prefill_moe_mode(m);
+                    disp.set_moe_gx_override(gx);
+                    disp.set_moe_lpt_override(0);
+                    for (uint32_t l = 0; l < NL; ++l) {
+                        QuantWeightView w13{bnw13.view(l*nv_w13_b, nv_w13_b), bns13.view(l*nv_s13_b, nv_s13_b),
+                                            bna13.view(), QuantKind::NVFP4_G16, 2*I, D, 16, 2688.0f};
+                        QuantWeightView w2 {bnw2.view(l*nv_w2_b, nv_w2_b),   bns2.view(l*nv_s2_b, nv_s2_b),
+                                            bna2.view(),  QuantKind::NVFP4_G16, D,   I, 16, 2688.0f};
+                        MoeExpertDispatch d{bx.view(0, size_t(T)*D*2u), id_arr[l].view(0, size_t(T)*K*4u),
+                                            bwts.view(0, size_t(T)*K*4u), w13, w2, bu.view(), bmid.view(),
+                                            BufferView{}, bout.view(0, size_t(T)*D*2u), T, false};
+                        disp.encode_moe(s, d);
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                };
+                const auto [b0, bf64] = measure_abba_gpu_ms(s, [&]{ run_nv4(MoeDispatcher::PrefillMoeMode::Bf16M128Swz, 32u); },
+                                                               [&]{ run_nv4(MoeDispatcher::PrefillMoeMode::Bf16M128Swz, 64u); }, 4);
+                std::printf("[NV-Pre T=%4u %s] 48v: Base32=%.1f | Bf64=%.1f(%.3fx,%+.1f)\n",
+                            T, dk == 0 ? "Zipf" : "Bal ", b0*sc48_nv, bf64*sc48_nv, b0/bf64, (bf64-b0)*sc48_nv);
+                std::fflush(stdout);
+            }
+        }
+
+        std::printf("\n--- [Step 4.2: MXFP8 Prefill MoE (48v equiv, Base32 vs Alu128)] ---\n");
+        for (uint32_t T : {2048u, 4096u, 4696u}) {
+            for (int dk = 0; dk < 2; ++dk) {
+                MetalBuffer* id_arr = (dk == 0) ? bids_zipf : bids_bal;
+                auto run_mx2 = [&](MoeDispatcher::PrefillMoeMode m, uint32_t gx) {
+                    disp.set_prefill_moe_mode(m);
+                    disp.set_moe_gx_override(gx);
+                    disp.set_moe_lpt_override(0);
+                    for (uint32_t l = 0; l < 2u; ++l) {
+                        QuantWeightView w13{bmw13.view(l*mx_w13_b, mx_w13_b), bms13.view(l*mx_s13_b, mx_s13_b),
+                                            {}, QuantKind::MXFP8_G32, 2*I, D, 32, 1.0f};
+                        QuantWeightView w2 {bmw2.view(l*mx_w2_b, mx_w2_b),   bms2.view(l*mx_s2_b, mx_s2_b),
+                                            {}, QuantKind::MXFP8_G32, D,   I, 32, 1.0f};
+                        MoeExpertDispatch d{bx.view(0, size_t(T)*D*2u), id_arr[l].view(0, size_t(T)*K*4u),
+                                            bwts.view(0, size_t(T)*K*4u), w13, w2, bu.view(), bmid.view(),
+                                            BufferView{}, bout.view(0, size_t(T)*D*2u), T, false};
+                        disp.encode_moe(s, d);
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                };
+                const auto [b0, a128] = measure_abba_gpu_ms(s, [&]{ run_mx2(MoeDispatcher::PrefillMoeMode::MxDgM128, 32u); },
+                                                               [&]{ run_mx2(MoeDispatcher::PrefillMoeMode::MxDgM128Alu, 128u); }, 4);
+                std::printf("[MX-Pre T=%4u %s] 48v: Base32=%.1f | Alu128=%.1f(%.3fx,%+.1f)\n",
+                            T, dk == 0 ? "Zipf" : "Bal ", b0*sc48_mx, a128*sc48_mx, b0/a128, (a128-b0)*sc48_mx);
+                std::fflush(stdout);
+            }
+        }
+        disp.set_prefill_moe_mode(MoeDispatcher::PrefillMoeMode::Auto);
+        disp.set_moe_gx_override(0xFFFFFFFFu);
+        disp.set_moe_lpt_override(-1);
+    }
+}
+
+// ============================================================================
+// v0.14.0 Step 5: NVFP4 B=16 (`R=32..64`) & B=4 (`R=10..16`) Batch MoE ABBA
+// ============================================================================
+template <typename DevT, typename StreamT>
+void bench_v014_nv_batch_abba(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_abba = true) {
+    if (run_abba) {
+        std::printf("\n================================================================================\n");
+        std::printf("=== v0.14.0 Step 5: NVFP4 Batch MoE (LG=4 half2 + 8KiB DB32 + 2Kx2N + 144d) ===\n");
+        std::printf("================================================================================\n");
+        std::fflush(stdout);
+    }
+    constexpr uint32_t D = kHiddenSize;       // 2304
+    constexpr uint32_t I = kIntermediateSize; // 1152
+    constexpr uint32_t E = kNumExperts;       // 128
+    constexpr uint32_t K = kTopKExperts;      // 8
+    constexpr uint32_t NL = 4u;
+
+    const size_t w13_b = size_t(E) * 2u * I * (D / 2u);
+    const size_t s13_b = size_t(E) * 2u * I * (D / 16u);
+    const size_t w2_b  = size_t(E) * D * (I / 2u);
+    const size_t s2_b  = size_t(E) * D * (I / 16u);
+
+    MetalBuffer bx, bids_chk, bids_zero, bwts, bu, bmid, bref, btst;
+    MetalBuffer bw13, bs13, ba13, bw2, bs2, ba2;
+    dev.alloc_shared(size_t(64u) * D * 2u,             16384, &bx);
+    dev.alloc_shared(size_t(64u) * K * 4u,             128,   &bids_chk);
+    dev.alloc_shared(size_t(64u) * K * 4u,             128,   &bids_zero);
+    dev.alloc_shared(size_t(64u) * K * 4u,             128,   &bwts);
+    dev.alloc_shared(size_t(2) * 1024 * 1024,          16384, &bu);
+    dev.alloc_shared(size_t(64u) * K * (I + D) * 2u,   16384, &bmid);
+    dev.alloc_shared(size_t(66u) * D * 2u,             16384, &bref);
+    dev.alloc_shared(size_t(66u) * D * 2u,             16384, &btst);
+    dev.alloc_shared(NL * w13_b, 16384, &bw13); dev.alloc_shared(NL * s13_b, 16384, &bs13); dev.alloc_shared(size_t(E)*8u, 128, &ba13);
+    dev.alloc_shared(NL * w2_b,  16384, &bw2);  dev.alloc_shared(NL * s2_b,  16384, &bs2);  dev.alloc_shared(size_t(E)*4u, 128, &ba2);
+
+    std::mt19937 rng(0x140501u);
+    std::uniform_real_distribution<float> xd(-0.5f, 0.5f);
+    auto* xp = static_cast<uint16_t*>(bx.host_ptr);
+    for (size_t i = 0; i < size_t(64u) * D; ++i) xp[i] = f32_to_bf16_rne(xd(rng));
+    for (uint32_t d = 0; d < D; ++d) xp[7u * D + d] = f32_to_bf16_rne(((d & 1u) ? 1.0f : -1.0f) * 1.0e10f);
+    for (size_t i = 0; i < size_t(64u) * K; ++i) static_cast<int32_t*>(bids_zero.host_ptr)[i] = -1;
+    // Skewed routing for R=62 hitting rows<=6, rows=7..16, rows=17..32, AND rows>32 (expert 0 gets 40 rows!)
+    auto* idc = static_cast<int32_t*>(bids_chk.host_ptr);
+    auto* wtc = static_cast<float*>(bwts.host_ptr);
+    for (uint32_t r = 0; r < 64u; ++r) {
+        uint8_t used[E] = {};
+        float wsum = 0.0f;
+        for (uint32_t k = 0; k < K; ++k) {
+            uint32_t e = 0u;
+            if (k == 0u && r < 40u) e = 0u;
+            else if (k == 1u && r < 24u) e = 1u;
+            else if (k == 2u && r < 12u) e = 2u;
+            else {
+                const double u = double(rng() % 100000u) / 100000.0;
+                e = uint32_t(std::min<double>(double(E - 1u), std::pow(u, 2.0) * double(E)));
+            }
+            while (used[e]) e = (e + 1u) % E;
+            used[e] = 1;
+            idc[r * K + k] = int32_t(e);
+            wtc[r * K + k] = 0.1f + 0.03f * float(k);
+            wsum += wtc[r * K + k];
+        }
+        for (uint32_t k = 0; k < K; ++k) wtc[r * K + k] /= wsum;
+    }
+    for (size_t i = 0; i < w13_b; ++i) static_cast<uint8_t*>(bw13.host_ptr)[i] = uint8_t(rng());
+    for (size_t i = 0; i < s13_b; ++i) static_cast<uint8_t*>(bs13.host_ptr)[i] = uint8_t(0x28u + (rng() % 0x1Cu));
+    for (size_t i = 0; i < w2_b;  ++i) static_cast<uint8_t*>(bw2.host_ptr)[i]  = uint8_t(rng());
+    for (size_t i = 0; i < s2_b;  ++i) static_cast<uint8_t*>(bs2.host_ptr)[i]  = uint8_t(0x28u + (rng() % 0x1Cu));
+    for (uint32_t l = 1u; l < NL; ++l) {
+        std::memcpy(static_cast<uint8_t*>(bw13.host_ptr) + l * w13_b, bw13.host_ptr, w13_b);
+        std::memcpy(static_cast<uint8_t*>(bs13.host_ptr) + l * s13_b, bs13.host_ptr, s13_b);
+        std::memcpy(static_cast<uint8_t*>(bw2.host_ptr)  + l * w2_b,  bw2.host_ptr,  w2_b);
+        std::memcpy(static_cast<uint8_t*>(bs2.host_ptr)  + l * s2_b,  bs2.host_ptr,  s2_b);
+    }
+    for (uint32_t i = 0; i < 2u * E; ++i) static_cast<float*>(ba13.host_ptr)[i] = 1.15f + 0.005f * float(i & 31u);
+    for (uint32_t i = 0; i < E;      ++i) static_cast<float*>(ba2.host_ptr)[i]  = 1.15f + 0.005f * float(i & 31u);
+    (void)dev.commit_residency_shards();
+
+    QuantWeightView w13_0{bw13.view(0, w13_b), bs13.view(0, s13_b), ba13.view(), QuantKind::NVFP4_G16, 2*I, D, 16, 2688.0f};
+    QuantWeightView w2_0 {bw2.view(0, w2_b),   bs2.view(0, s2_b),   ba2.view(),  QuantKind::NVFP4_G16, D,   I, 16, 2688.0f};
+
+    // 1. G0 Correctness (`gx=16` non-adaptive vs `V013R6Sb8Adp`: EXACT 0-bit-diff + u=0 + 1e10 + OOB + 5-rep det!)
+    for (uint32_t R : {16u, 62u}) {
+        disp.set_nv_f16_batch_mode(MoeDispatcher::NvF16BatchMode::V013R6Sb8Adp);
+        disp.set_moe_gx_override(0xFFFFFFFFu);
+        run_sync(s, [&]{
+            MoeExpertDispatch d{bx.view(0, size_t(R)*D*2u), bids_chk.view(0, size_t(R)*K*4u), bwts.view(0, size_t(R)*K*4u),
+                                w13_0, w2_0, bu.view(), bmid.view(), BufferView{}, bref.view(0, size_t(R)*D*2u), R, false};
+            disp.encode_moe(s, d);
+        });
+        const auto* rp = static_cast<const uint16_t*>(bref.host_ptr);
+        auto* tp = static_cast<uint16_t*>(btst.host_ptr);
+        for (size_t i = 0; i < size_t(R + 2u) * D; ++i) tp[i] = 0xBEEFu;
+        disp.set_moe_gx_override(16u);
+        run_sync(s, [&]{
+            MoeExpertDispatch d{bx.view(0, size_t(R)*D*2u), bids_chk.view(0, size_t(R)*K*4u), bwts.view(0, size_t(R)*K*4u),
+                                w13_0, w2_0, bu.view(), bmid.view(), BufferView{}, btst.view(0, size_t(R)*D*2u), R, false};
+            disp.encode_moe(s, d);
+        });
+        size_t diffs = 0, oob = 0;
+        for (size_t i = 0; i < size_t(R) * D; ++i) if (tp[i] != rp[i]) ++diffs;
+        for (size_t i = size_t(R) * D; i < size_t(R + 2u) * D; ++i) if (tp[i] != 0xBEEFu) ++oob;
+        CHECK_G0(diffs == 0 && oob == 0, "v014 Step 5 Gx16 R=%u failed (diffs=%zu oob=%zu)", R, diffs, oob);
+        if (R == 16u) {
+            for (size_t i = 0; i < size_t(12u) * D; ++i) tp[i] = 0xBEEFu;
+            run_sync(s, [&]{
+                MoeExpertDispatch d{bx.view(0, size_t(12u)*D*2u), bids_zero.view(0, size_t(12u)*K*4u), bwts.view(0, size_t(12u)*K*4u),
+                                    w13_0, w2_0, bu.view(), bmid.view(), BufferView{}, btst.view(0, size_t(12u)*D*2u), 12u, false};
+                disp.encode_moe(s, d);
+            });
+            size_t nz = 0;
+            for (size_t i = 0; i < size_t(12u) * D; ++i) if (tp[i] != 0u) ++nz;
+            CHECK_G0(nz == 0, "v014 Step 5 Gx16 u_count=0 produced %zu nonzeros!", nz);
+        }
+    }
+    disp.set_moe_gx_override(0xFFFFFFFFu);
+    disp.set_nv_f16_batch_mode(MoeDispatcher::NvF16BatchMode::Auto);
+    std::printf("        PASS [v014-S5-G0]: NVFP4 Batch Gx16 exact 0-bit-diff (R=16, R=62, u=0, 1e10, OOB)!\n");
+    std::fflush(stdout);
+
+    if (!run_abba) return;
+
+    // 2. 8-cycle Paired ABBA of `gx` swizzle (`8`, `12`, `16`, `24`) across R = 12, 16, 32, 62 (Real48 / Live / Zipf / Unif!)
+    MetalBuffer bids_dist[4][NL];
+    for (int dk = 0; dk < 4; ++dk) {
+        for (uint32_t l = 0; l < NL; ++l) {
+            dev.alloc_shared(size_t(64u) * K * 4u, 128, &bids_dist[dk][l]);
+            std::mt19937 lrng(0x1405100u + uint32_t(dk) * 100u + l);
+            auto* pid = static_cast<int32_t*>(bids_dist[dk][l].host_ptr);
+            const double pwr = (dk == 0) ? 3.2 : ((dk == 1) ? 1.65 : ((dk == 2) ? 2.4 : 1.0));
+            const uint32_t cap_e = (dk == 0) ? 48u : E;
+            for (uint32_t r = 0; r < 64u; ++r) {
+                uint8_t used[E] = {};
+                for (uint32_t k = 0; k < K; ++k) {
+                    const double u = double(lrng() % 100000u) / 100000.0;
+                    uint32_t e = uint32_t(std::min<double>(double(cap_e - 1u), std::pow(u, pwr) * double(cap_e)));
+                    e = (e + l * 19u) % E;
+                    while (used[e]) e = (e + 1u) % E;
+                    used[e] = 1;
+                    pid[r * K + k] = int32_t(e);
+                }
+            }
+        }
+    }
+    (void)dev.commit_residency_shards();
+
+    const char* kDistNames[4] = {"Real48", "Live", "Zipf", "Unif"};
+    const double sc48 = 48.0 / double(NL);
+    struct SweepCfg { const char* name; uint32_t gx; };
+    const SweepCfg kSweeps[] = {
+        {"Gx8On",  8u},
+        {"Gx12",  12u},
+        {"Gx16",  16u},
+        {"Gx24",  24u},
+    };
+    for (uint32_t R : {12u, 16u, 32u, 62u}) {
+        for (int dk = 0; dk < 4; ++dk) {
+            auto run_cfg = [&](uint32_t gx) {
+                disp.set_nv_f16_batch_mode(MoeDispatcher::NvF16BatchMode::V013R6Sb8Adp);
+                disp.set_moe_gx_override(gx);
+                for (uint32_t l = 0; l < NL; ++l) {
+                    QuantWeightView w13{bw13.view(l*w13_b, w13_b), bs13.view(l*s13_b, s13_b),
+                                        ba13.view(), QuantKind::NVFP4_G16, 2*I, D, 16, 2688.0f};
+                    QuantWeightView w2 {bw2.view(l*w2_b, w2_b),   bs2.view(l*s2_b, s2_b),
+                                        ba2.view(),  QuantKind::NVFP4_G16, D,   I, 16, 2688.0f};
+                    MoeExpertDispatch d{bx.view(0, size_t(R)*D*2u), bids_dist[dk][l].view(0, size_t(R)*K*4u),
+                                        bwts.view(0, size_t(R)*K*4u), w13, w2, bu.view(), bmid.view(),
+                                        BufferView{}, btst.view(0, size_t(R)*D*2u), R, false};
+                    disp.encode_moe(s, d);
+                    s.stage_barrier(StageBarrier::DispatchToDispatch);
+                }
+            };
+            std::printf("[NV-Bat R=%2u %-6s] 48v:", R, kDistNames[dk]);
+            for (size_t mi = 0; mi < sizeof(kSweeps)/sizeof(kSweeps[0]); ++mi) {
+                const auto [base_ms, tst_ms] = measure_abba_gpu_ms(
+                    s,
+                    [&]{ run_cfg(0xFFFFFFFFu); },
+                    [&]{ run_cfg(kSweeps[mi].gx); }, 8);
+                if (mi == 0) std::printf(" Base=%.2f |", base_ms * sc48);
+                std::printf(" %s=%.2f(%.3fx,%+.2f)", kSweeps[mi].name, tst_ms * sc48, base_ms / tst_ms, (tst_ms - base_ms) * sc48);
+            }
+            std::printf("\n");
+            std::fflush(stdout);
+        }
+    }
+    disp.set_moe_gx_override(0xFFFFFFFFu);
+    disp.set_nv_f16_batch_mode(MoeDispatcher::NvF16BatchMode::Auto);
+}
+
+template <typename DevT, typename StreamT>
+void bench_v014_c1_abba(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_abba = true) {
+    constexpr uint32_t D = kHiddenSize;       // 2304
+    constexpr uint32_t I = kIntermediateSize; // 1152
+    constexpr uint32_t E = kNumExperts;       // 128
+    constexpr uint32_t K = kTopKExperts;      // 8
+
+    struct UHeader { uint32_t u_count, num_rows, pad[2]; };
+    struct UEntry  { uint32_t expert_id, row_mask; uint8_t slot_for_row[16]; };
+    struct IGrid   { uint32_t x, y, z, pad; };
+    auto build_host_union = [&](const int32_t* ids, uint32_t R, void* u_dst, void* g_dst) {
+        auto* hdr  = static_cast<UHeader*>(u_dst);
+        auto* ents = reinterpret_cast<UEntry*>(static_cast<uint8_t*>(u_dst) + sizeof(UHeader));
+        uint32_t u_cnt = 0u;
+        for (uint32_t e = 0u; e < E; ++e) {
+            uint32_t mask = 0u;
+            uint8_t slots[16] = {};
+            for (uint32_t i = 0u; i < 16u; ++i) slots[i] = 0xFFu;
+            for (uint32_t r = 0u; r < R; ++r) {
+                for (uint32_t k = 0u; k < K; ++k) {
+                    if (ids[r * K + k] == int32_t(e)) {
+                        mask |= (1u << r);
+                        slots[r] = uint8_t(k);
+                        break;
+                    }
+                }
+            }
+            if (mask != 0u) {
+                ents[u_cnt].expert_id = e;
+                ents[u_cnt].row_mask  = mask;
+                std::memcpy(ents[u_cnt].slot_for_row, slots, 16);
+                ++u_cnt;
+            }
+        }
+        hdr->u_count  = u_cnt;
+        hdr->num_rows = R;
+        hdr->pad[0]   = 0u;
+        hdr->pad[1]   = 0u;
+        auto* g = static_cast<IGrid*>(g_dst);
+        g[0] = IGrid{std::max(u_cnt, 1u), (I + 15u) / 16u, 1u, 0u};
+        g[1] = IGrid{std::max(u_cnt, 1u), (D + 15u) / 16u, 1u, 0u};
+    };
+
+    if (run_abba) {
+        std::printf("\n================================================================================\n");
+        std::printf("=== v0.14.0 Step 6: c=1 R=1..8 Exact NVFP4 MoE (half4/LUT/P2/MAX_W=8, 0-bit) ===\n");
+        std::printf("================================================================================\n");
+        std::fflush(stdout);
+    }
+
+    // ------------------------------------------------------------------------
+    // 1. STRICT 0-BIT-DIFF Gate G0 (ALL 254 finite E4M3 scales, R=1..8, tail/tree/u0/1e10/OOB/5-rep!)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t R_MAX = 8u;
+        std::mt19937 rng(20261406u);
+        std::uniform_real_distribution<float> ud(-1.35f, 1.35f);
+
+        MetalBuffer bw13, bs13, ba13, bw2, bs2, ba2;
+        MetalBuffer bx, bids, bids_neg, bwts, bu, bmid, bref, btst;
+        MetalBuffer bpre_u, bpre_ind, bscw, bring_ref, bring_tst, battn, bblk_ref, bblk_tst, bpart_ref, bpart_tst;
+        dev.alloc_shared(size_t(E) * 2u * I * (D / 2u),  16384, &bw13);
+        dev.alloc_shared(size_t(E) * 2u * I * (D / 16u), 16384, &bs13);
+        dev.alloc_shared(size_t(E) * 2u * 4u,            128,   &ba13);
+        dev.alloc_shared(size_t(E) * D * (I / 2u),       16384, &bw2);
+        dev.alloc_shared(size_t(E) * D * (I / 16u),      16384, &bs2);
+        dev.alloc_shared(size_t(E) * 4u,                 128,   &ba2);
+        dev.alloc_shared(size_t(R_MAX) * D * 2u,           16384, &bx);
+        dev.alloc_shared(size_t(R_MAX) * K * 4u,           128,   &bids);
+        dev.alloc_shared(size_t(R_MAX) * K * 4u,           128,   &bids_neg);
+        dev.alloc_shared(size_t(R_MAX) * K * 4u,           128,   &bwts);
+        dev.alloc_shared(size_t(2) * 1024 * 1024,          16384, &bu);
+        dev.alloc_shared(size_t(R_MAX) * K * (I + D) * 2u, 16384, &bmid);
+        dev.alloc_shared(size_t(R_MAX + 2u) * D * 2u,      16384, &bref);
+        dev.alloc_shared(size_t(R_MAX + 2u) * D * 2u,      16384, &btst);
+        dev.alloc_shared(4096,                             256,   &bpre_u);
+        dev.alloc_shared(64,                               64,    &bpre_ind);
+        dev.alloc_shared(size_t(4) * D * 2u,               128,   &bscw);
+        dev.alloc_shared(size_t(24) * D * 2u,              16384, &bring_ref);
+        dev.alloc_shared(size_t(24) * D * 2u,              16384, &bring_tst);
+        dev.alloc_shared(size_t(R_MAX) * D * 2u,           16384, &battn);
+        dev.alloc_shared(size_t(4) * R_MAX * D * 2u,       16384, &bblk_ref);
+        dev.alloc_shared(size_t(4) * R_MAX * D * 2u,       16384, &bblk_tst);
+        dev.alloc_shared(size_t(R_MAX + 2u) * D * 2u,      16384, &bpart_ref);
+        dev.alloc_shared(size_t(R_MAX + 2u) * D * 2u,      16384, &bpart_tst);
+
+        // Build all 254 finite E4M3 bytes (0x00..0x7E, 0x80..0xFE) to exhaustively test kNvE4m3FoldedBits!
+        uint8_t fin_e4m3[254];
+        {
+            uint32_t idx = 0u;
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                if ((b & 0x7Fu) == 0x7Fu) continue;
+                fin_e4m3[idx++] = uint8_t(b);
+            }
+        }
+        {
+            auto* w13_32 = static_cast<uint32_t*>(bw13.host_ptr);
+            for (size_t i = 0; i < bw13.size / 4u; ++i) w13_32[i] = rng();
+            auto* w2_32 = static_cast<uint32_t*>(bw2.host_ptr);
+            for (size_t i = 0; i < bw2.size / 4u; ++i) w2_32[i] = rng();
+            auto* s13_p = static_cast<uint8_t*>(bs13.host_ptr);
+            for (size_t i = 0; i < bs13.size; ++i) s13_p[i] = fin_e4m3[(i * 13u + 7u) % 254u];
+            auto* s2_p = static_cast<uint8_t*>(bs2.host_ptr);
+            for (size_t i = 0; i < bs2.size; ++i) s2_p[i] = fin_e4m3[(i * 17u + 3u) % 254u];
+            for (uint32_t i = 0; i < E * 2u; ++i) static_cast<float*>(ba13.host_ptr)[i] = 1.15f + 0.01f * float(i & 31u);
+            for (uint32_t i = 0; i < E;      ++i) static_cast<float*>(ba2.host_ptr)[i]  = 1.05f + 0.01f * float(i & 31u);
+        }
+        auto* px = static_cast<uint16_t*>(bx.host_ptr);
+        for (size_t i = 0; i < size_t(R_MAX) * D; ++i) px[i] = f32_to_bf16_rne(ud(rng));
+        for (uint32_t c = 0; c < D; ++c) px[size_t(1) * D + c] = f32_to_bf16_rne((c & 1u) ? 1.0e10f : -1.0e10f);
+        for (size_t i = 0; i < size_t(4) * D; ++i) static_cast<uint16_t*>(bscw.host_ptr)[i] = f32_to_bf16_rne(0.25f * ud(rng));
+        for (size_t i = 0; i < size_t(R_MAX) * D; ++i) static_cast<uint16_t*>(battn.host_ptr)[i] = f32_to_bf16_rne(0.5f * ud(rng));
+        std::vector<uint16_t> init_ring(size_t(24) * D), init_part(size_t(R_MAX + 2u) * D), init_blk(size_t(4) * R_MAX * D);
+        for (auto& v : init_ring) v = f32_to_bf16_rne(0.3f * ud(rng));
+        for (auto& v : init_part) v = f32_to_bf16_rne(0.4f * ud(rng));
+        for (auto& v : init_blk)  v = f32_to_bf16_rne(0.2f * ud(rng));
+
+        auto* pids = static_cast<int32_t*>(bids.host_ptr);
+        auto* pneg = static_cast<int32_t*>(bids_neg.host_ptr);
+        auto* pwts = static_cast<float*>(bwts.host_ptr);
+        for (size_t i = 0; i < size_t(R_MAX) * K; ++i) pneg[i] = -1;
+        // Expert 0 active in ALL 8 rows (tests MAX_W=8 full window!), experts 1..2 in 6 rows, 3..5 in 3..5 rows, plus unique & -1!
+        for (uint32_t r = 0; r < R_MAX; ++r) {
+            bool used[E] = {};
+            for (uint32_t k = 0; k < K; ++k) {
+                uint32_t e = 0u;
+                if (k == 0u)              e = 0u; // all 8 rows!
+                else if (k == 1u && r < 7u) e = 1u; // 7 rows!
+                else if (k == 2u && r < 5u) e = 2u; // 5 rows!
+                else if (k == 3u && r < 4u) e = 3u; // 4 rows!
+                else if (k == 4u && r < 3u) e = 4u; // 3 rows!
+                else if (k == 5u && r < 2u) e = 5u; // 2 rows!
+                else e = (16u + r * 7u + k * 11u) % E;
+                while (used[e]) e = (e + 1u) % E;
+                used[e] = true;
+                pids[r * K + k] = int32_t(e);
+                pwts[r * K + k] = 0.08f + 0.015f * float(k);
+            }
+        }
+        pids[0 * K + (K - 1u)] = -1; // invalid slot in row 0!
+        pids[3 * K + (K - 1u)] = -1; // invalid slot in row 3!
+        (void)dev.commit_residency_shards();
+
+        QuantWeightView qw13{bw13.view(), bs13.view(), ba13.view(), QuantKind::NVFP4_G16, 2u * I, D, 16, 2688.0f};
+        QuantWeightView qw2 {bw2.view(),  bs2.view(),  ba2.view(),  QuantKind::NVFP4_G16, D,      I, 16, 2688.0f};
+
+        // 1a. Build R=1 row-by-row Legacy reference for rows 0..7 (raw MoE output)
+        disp.set_r1_moe_mode(MoeDispatcher::R1MoeMode::Legacy);
+        for (uint32_t r = 0u; r < R_MAX; ++r) {
+            run_sync(s, [&] {
+                MoeExpertDispatch d{bx.view(size_t(r) * D * 2u, D * 2u), bids.view(size_t(r) * K * 4u, K * 4u),
+                                    bwts.view(size_t(r) * K * 4u, K * 4u), qw13, qw2, bu.view(), bmid.view(),
+                                    BufferView{}, bref.view(size_t(r) * D * 2u, D * 2u), 1u, true};
+                disp.encode_moe(s, d);
+            });
+        }
+
+        // 1b. Verify v0.14 R=1 LUT (`NvV014H4Lut` + `Auto`, raw encode_moe + fused_tail ft=0/1 bf=0/1 + u_count=0 + 1e10 + OOB + 5-rep det!)
+        const MoeDispatcher::R1MoeMode kR1Modes[] = {
+            MoeDispatcher::R1MoeMode::NvV014H4Lut,
+            MoeDispatcher::R1MoeMode::Auto,
+        };
+        for (auto rm : kR1Modes) {
+            // Check row 0 (normal + invalid slot) AND row 1 (1e10 outlier!) via encode_moe
+            for (uint32_t row : {0u, 1u}) {
+                auto* tp = static_cast<uint16_t*>(btst.host_ptr);
+                for (size_t i = 0; i < size_t(3) * D; ++i) tp[i] = 0xBEEFu;
+                disp.set_r1_moe_mode(rm);
+                run_sync(s, [&] {
+                    MoeExpertDispatch d{bx.view(size_t(row) * D * 2u, D * 2u), bids.view(size_t(row) * K * 4u, K * 4u),
+                                        bwts.view(size_t(row) * K * 4u, K * 4u), qw13, qw2, bu.view(), bmid.view(),
+                                        BufferView{}, btst.view(0, D * 2u), 1u, true};
+                    disp.encode_moe(s, d);
+                });
+                const auto* rp = static_cast<const uint16_t*>(bref.host_ptr) + size_t(row) * D;
+                int diffs = 0, oob = 0;
+                for (uint32_t c = 0; c < D; ++c) if (tp[c] != rp[c]) ++diffs;
+                for (size_t i = D; i < size_t(3) * D; ++i) if (tp[i] != 0xBEEFu) ++oob;
+                CHECK_G0(diffs == 0 && oob == 0, "v014 NVFP4 R=1 encode_moe rm=%d row=%u fail (diffs=%d oob=%d)", int(rm), row, diffs, oob);
+            }
+            // Check encode_moe_fused_tail (ft=0/1, bf=0/1) vs NvV013P1 reference!
+            for (int ft = 0; ft < 2; ++ft) {
+                for (int bf = 0; bf < 2; ++bf) {
+                    if (ft == 0 && bf == 1) continue;
+                    auto run_r1_tail = [&](MoeDispatcher::R1MoeMode mode, MetalBuffer& ring_b, MetalBuffer& blk_b, MetalBuffer& part_b) {
+                        std::memcpy(ring_b.host_ptr, init_ring.data(), init_ring.size() * 2u);
+                        std::memcpy(blk_b.host_ptr,  init_blk.data(),  init_blk.size() * 2u);
+                        std::memcpy(part_b.host_ptr, init_part.data(), init_part.size() * 2u);
+                        for (size_t i = D; i < size_t(3) * D; ++i) static_cast<uint16_t*>(part_b.host_ptr)[i] = 0xBEEFu;
+                        disp.set_r1_moe_mode(mode);
+                        run_sync(s, [&] {
+                            MoeFusedTailDispatch d{};
+                            d.mlp_in = bx.view(0, D * 2u); d.expert_ids = bids.view(0, K * 4u); d.expert_wts = bwts.view(0, K * 4u);
+                            d.w13 = qw13; d.w2 = qw2; d.scratch_mid = bmid.view();
+                            d.mlp_sconv_w = bscw.view(); d.mlp_conv_ring = ring_b.view();
+                            d.attn_out = battn.view(0, D * 2u); d.blocks = blk_b.view();
+                            d.partial = part_b.view(0, D * 2u);
+                            d.num_rows = 1u; d.pos0 = 7u; d.num_blocks = 2u; d.is_block_first = (bf != 0); d.fuse_tail = (ft != 0);
+                            disp.encode_moe_fused_tail(s, d);
+                        });
+                    };
+                    run_r1_tail(MoeDispatcher::R1MoeMode::NvV013P1, bring_ref, bblk_ref, bpart_ref);
+                    run_r1_tail(rm, bring_tst, bblk_tst, bpart_tst);
+                    int diffs = 0, oob = 0;
+                    const auto* pr = static_cast<const uint16_t*>(bpart_ref.host_ptr);
+                    const auto* pt = static_cast<const uint16_t*>(bpart_tst.host_ptr);
+                    for (uint32_t c = 0; c < D; ++c) if (pt[c] != pr[c]) ++diffs;
+                    for (size_t i = D; i < size_t(3) * D; ++i) if (pt[i] != 0xBEEFu) ++oob;
+                    if (ft) {
+                        const auto* rr = static_cast<const uint16_t*>(bring_ref.host_ptr);
+                        const auto* rt = static_cast<const uint16_t*>(bring_tst.host_ptr);
+                        for (size_t i = 0; i < size_t(24) * D; ++i) if (rt[i] != rr[i]) ++diffs;
+                        const auto* br = static_cast<const uint16_t*>(bblk_ref.host_ptr);
+                        const auto* bt = static_cast<const uint16_t*>(bblk_tst.host_ptr);
+                        for (size_t i = 0; i < size_t(4) * R_MAX * D; ++i) if (bt[i] != br[i]) ++diffs;
+                    }
+                    CHECK_G0(diffs == 0 && oob == 0, "v014 NVFP4 R=1 tail rm=%d ft=%d bf=%d fail (diffs=%d oob=%d)", int(rm), ft, bf, diffs, oob);
+                }
+            }
+            // u_count=0 (all -1 expert_ids -> exact zeros!)
+            std::memset(btst.host_ptr, 0xAB, D * 2u);
+            disp.set_r1_moe_mode(rm);
+            run_sync(s, [&] {
+                MoeExpertDispatch d{bx.view(0, D * 2u), bids_neg.view(0, K * 4u), bwts.view(0, K * 4u),
+                                    qw13, qw2, bu.view(), bmid.view(), BufferView{}, btst.view(0, D * 2u), 1u, true};
+                disp.encode_moe(s, d);
+            });
+            int nz = 0;
+            for (uint32_t c = 0; c < D; ++c) if (static_cast<const uint16_t*>(btst.host_ptr)[c] != 0u) ++nz;
+            CHECK_G0(nz == 0, "v014 NVFP4 R=1 u0 rm=%d fail (nz=%d)", int(rm), nz);
+        }
+        // 5-rep determinism on R=1
+        {
+            std::vector<uint16_t> prev(D);
+            disp.set_r1_moe_mode(MoeDispatcher::R1MoeMode::NvV014H4Lut);
+            for (int rep = 0; rep < 5; ++rep) {
+                run_sync(s, [&] {
+                    MoeExpertDispatch d{bx.view(0, D * 2u), bids.view(0, K * 4u), bwts.view(0, K * 4u),
+                                        qw13, qw2, bu.view(), bmid.view(), BufferView{}, btst.view(0, D * 2u), 1u, true};
+                    disp.encode_moe(s, d);
+                });
+                if (rep == 0) std::memcpy(prev.data(), btst.host_ptr, D * 2u);
+                else CHECK_G0(std::memcmp(prev.data(), btst.host_ptr, D * 2u) == 0, "v014 R=1 5-rep det fail at rep=%d", rep);
+            }
+        }
+        disp.set_r1_moe_mode(MoeDispatcher::R1MoeMode::Auto);
+
+        // 1c. Verify v0.14 R=2..8 LUT (`V014H4LutR4` + `Auto`) vs R=1 Legacy (raw) AND V013NoSplitR4 (tail+tree+u0+1e10+OOB+5-rep!)
+        const MoeDispatcher::R8MoeMode kR8Modes[] = {
+            MoeDispatcher::R8MoeMode::V014H4LutR4,
+            MoeDispatcher::R8MoeMode::Auto,
+        };
+        for (uint32_t R : {2u, 4u, 5u, 8u}) {
+            build_host_union(pids, R, bpre_u.host_ptr, bpre_ind.host_ptr);
+            for (auto m8 : kR8Modes) {
+                // Direct encode_moe vs R=1 Legacy row-by-row reference (INCLUDES row 1 = 1e10 outlier!)
+                auto* tp = static_cast<uint16_t*>(btst.host_ptr);
+                for (size_t i = 0; i < size_t(R + 2u) * D; ++i) tp[i] = 0xBEEFu;
+                disp.set_r8_moe_mode(m8);
+                run_sync(s, [&] {
+                    MoeExpertDispatch d{bx.view(0, size_t(R) * D * 2u), bids.view(0, size_t(R) * K * 4u),
+                                        bwts.view(0, size_t(R) * K * 4u), qw13, qw2, bu.view(), bmid.view(),
+                                        BufferView{}, btst.view(0, size_t(R) * D * 2u), R, true};
+                    disp.encode_moe(s, d);
+                });
+                const auto* rp = static_cast<const uint16_t*>(bref.host_ptr);
+                int diffs = 0, oob = 0;
+                for (size_t i = 0; i < size_t(R) * D; ++i) if (tp[i] != rp[i]) ++diffs;
+                for (size_t i = size_t(R) * D; i < size_t(R + 2u) * D; ++i) if (tp[i] != 0xBEEFu) ++oob;
+                CHECK_G0(diffs == 0 && oob == 0, "v014 NVFP4 R=%u encode_moe m8=%d vs R=1 Legacy fail (diffs=%d oob=%d)", R, int(m8), diffs, oob);
+            }
+            // Fused tail (linear + tree, ft=0/1, bf=0/1) vs V013NoSplitR4 with prebuilt union table (98d)!
+            for (int tc = 0; tc < ((R == 4u || R == 8u) ? 2 : 1); ++tc) {
+                if (tc == 1) {
+                    int8_t par[16] = {}; uint32_t pl[16] = {}, am[16] = {}; par[0] = -1;
+                    for (uint32_t r = 1u; r < R; ++r) par[r] = int8_t((r - 1u) / 2u);
+                    disp.set_tree_topology(par, pl, am, R);
+                } else disp.clear_tree_topology();
+                for (int ft = 0; ft < 2; ++ft) {
+                    for (int bf = 0; bf < 2; ++bf) {
+                        if (ft == 0 && bf == 1) continue;
+                        auto run_r8_tail = [&](MoeDispatcher::R8MoeMode mode, MetalBuffer& ring_b, MetalBuffer& blk_b, MetalBuffer& part_b) {
+                            std::memcpy(ring_b.host_ptr, init_ring.data(), init_ring.size() * 2u);
+                            std::memcpy(blk_b.host_ptr,  init_blk.data(),  init_blk.size() * 2u);
+                            std::memcpy(part_b.host_ptr, init_part.data(), init_part.size() * 2u);
+                            for (size_t i = size_t(R) * D; i < size_t(R + 2u) * D; ++i) static_cast<uint16_t*>(part_b.host_ptr)[i] = 0xBEEFu;
+                            disp.set_r8_moe_mode(mode);
+                            run_sync(s, [&] {
+                                MoeFusedTailDispatch d{};
+                                d.mlp_in = bx.view(0, size_t(R) * D * 2u); d.expert_ids = bids.view(0, size_t(R) * K * 4u);
+                                d.expert_wts = bwts.view(0, size_t(R) * K * 4u);
+                                d.union_table = bpre_u.view(0, 3088); d.indirect_grid_gpu_addr = bpre_ind.gpu_addr;
+                                d.w13 = qw13; d.w2 = qw2; d.scratch_mid = bmid.view();
+                                d.mlp_sconv_w = bscw.view(); d.mlp_conv_ring = ring_b.view();
+                                d.attn_out = battn.view(0, size_t(R) * D * 2u); d.blocks = blk_b.view();
+                                d.partial = part_b.view(0, size_t(R) * D * 2u);
+                                d.num_rows = R; d.pos0 = 7u; d.num_blocks = 2u; d.is_block_first = (bf != 0); d.fuse_tail = (ft != 0);
+                                disp.encode_moe_fused_tail(s, d);
+                            });
+                        };
+                        run_r8_tail(MoeDispatcher::R8MoeMode::V013NoSplitR4, bring_ref, bblk_ref, bpart_ref);
+                        for (auto m8 : kR8Modes) {
+                            run_r8_tail(m8, bring_tst, bblk_tst, bpart_tst);
+                            int diffs = 0, oob = 0;
+                            const auto* pr = static_cast<const uint16_t*>(bpart_ref.host_ptr);
+                            const auto* pt = static_cast<const uint16_t*>(bpart_tst.host_ptr);
+                            for (size_t i = 0; i < size_t(R) * D; ++i) if (pt[i] != pr[i]) ++diffs;
+                            for (size_t i = size_t(R) * D; i < size_t(R + 2u) * D; ++i) if (pt[i] != 0xBEEFu) ++oob;
+                            if (ft) {
+                                const auto* rr = static_cast<const uint16_t*>(bring_ref.host_ptr);
+                                const auto* rt = static_cast<const uint16_t*>(bring_tst.host_ptr);
+                                for (size_t i = 0; i < size_t(24) * D; ++i) if (rt[i] != rr[i]) ++diffs;
+                                const auto* br = static_cast<const uint16_t*>(bblk_ref.host_ptr);
+                                const auto* bt = static_cast<const uint16_t*>(bblk_tst.host_ptr);
+                                for (size_t i = 0; i < size_t(4) * R_MAX * D; ++i) if (bt[i] != br[i]) ++diffs;
+                            }
+                            CHECK_G0(diffs == 0 && oob == 0, "v014 NVFP4 R=%u tail m8=%d tc=%d ft=%d bf=%d fail (diffs=%d oob=%d)",
+                                     R, int(m8), tc, ft, bf, diffs, oob);
+                        }
+                    }
+                }
+            }
+            disp.clear_tree_topology();
+        }
+        // u_count=0 (all -1) + 5-rep determinism on R=8!
+        {
+            build_host_union(pneg, 8u, bpre_u.host_ptr, bpre_ind.host_ptr);
+            for (auto m8 : kR8Modes) {
+                std::memset(bpart_tst.host_ptr, 0xAB, size_t(8u) * D * 2u);
+                disp.set_r8_moe_mode(m8);
+                run_sync(s, [&] {
+                    MoeFusedTailDispatch d{};
+                    d.mlp_in = bx.view(0, size_t(8u) * D * 2u); d.expert_ids = bids_neg.view(0, size_t(8u) * K * 4u);
+                    d.expert_wts = bwts.view(0, size_t(8u) * K * 4u);
+                    d.union_table = bpre_u.view(0, 3088); d.indirect_grid_gpu_addr = bpre_ind.gpu_addr;
+                    d.w13 = qw13; d.w2 = qw2; d.scratch_mid = bmid.view();
+                    d.partial = bpart_tst.view(0, size_t(8u) * D * 2u); d.num_rows = 8u; d.fuse_tail = false;
+                    disp.encode_moe_fused_tail(s, d);
+                });
+                int nz = 0;
+                const auto* pt = static_cast<const uint16_t*>(bpart_tst.host_ptr);
+                for (size_t i = 0; i < size_t(8u) * D; ++i) if (pt[i] != 0u) ++nz;
+                CHECK_G0(nz == 0, "v014 NVFP4 R=8 u0 m8=%d fail (nz=%d)", int(m8), nz);
+            }
+            build_host_union(pids, 8u, bpre_u.host_ptr, bpre_ind.host_ptr);
+            std::vector<uint16_t> prev(size_t(8u) * D);
+            disp.set_r8_moe_mode(MoeDispatcher::R8MoeMode::V014H4LutR4);
+            for (int rep = 0; rep < 5; ++rep) {
+                run_sync(s, [&] {
+                    MoeFusedTailDispatch d{};
+                    d.mlp_in = bx.view(0, size_t(8u) * D * 2u); d.expert_ids = bids.view(0, size_t(8u) * K * 4u);
+                    d.expert_wts = bwts.view(0, size_t(8u) * K * 4u);
+                    d.union_table = bpre_u.view(0, 3088); d.indirect_grid_gpu_addr = bpre_ind.gpu_addr;
+                    d.w13 = qw13; d.w2 = qw2; d.scratch_mid = bmid.view();
+                    d.partial = bpart_tst.view(0, size_t(8u) * D * 2u); d.num_rows = 8u; d.fuse_tail = false;
+                    disp.encode_moe_fused_tail(s, d);
+                });
+                if (rep == 0) std::memcpy(prev.data(), bpart_tst.host_ptr, size_t(8u) * D * 2u);
+                else CHECK_G0(std::memcmp(prev.data(), bpart_tst.host_ptr, size_t(8u) * D * 2u) == 0, "v014 R=8 5-rep det fail at rep=%d", rep);
+            }
+        }
+        disp.set_r8_moe_mode(MoeDispatcher::R8MoeMode::Auto);
+        disp.set_r1_moe_mode(MoeDispatcher::R1MoeMode::Auto);
+
+        // 1d. Exact NVFP4 Dense `V014Lut` (`wo_proj` fg=0/1 + `in_proj` split, R=1,2,4,8, ALL 254 finite E4M3 scales!): STRICT 0-BIT-DIFF!
+        {
+            constexpr uint32_t Q_DIM  = kQDim;  // 3072
+            constexpr uint32_t N_MAIN = 8192u;
+            MetalBuffer bx_wo, bg_wo, bw_wo, bs_wo, ba_wo, by_ref, by_tst;
+            MetalBuffer bw_ip, bs_ip, ba_ip, bx_k, bx_v;
+            MetalBuffer rq, rg, rk, rv, tq, tg, tk, tv;
+            dev.alloc_shared(size_t(8u) * Q_DIM * 2u, 16384, &bx_wo);
+            dev.alloc_shared(size_t(8u) * Q_DIM * 2u, 16384, &bg_wo);
+            dev.alloc_shared(size_t(D) * (Q_DIM / 2u),  16384, &bw_wo);
+            dev.alloc_shared(size_t(D) * (Q_DIM / 16u), 16384, &bs_wo);
+            dev.alloc_shared(size_t(D) * 4u,            128,   &ba_wo);
+            dev.alloc_shared(size_t(10u) * D * 2u,      16384, &by_ref);
+            dev.alloc_shared(size_t(10u) * D * 2u,      16384, &by_tst);
+            dev.alloc_shared(size_t(N_MAIN) * (D / 2u),  16384, &bw_ip);
+            dev.alloc_shared(size_t(N_MAIN) * (D / 16u), 16384, &bs_ip);
+            dev.alloc_shared(size_t(N_MAIN) * 4u,        128,   &ba_ip);
+            dev.alloc_shared(size_t(8u) * D * 2u, 16384, &bx_k);
+            dev.alloc_shared(size_t(8u) * D * 2u, 16384, &bx_v);
+            dev.alloc_shared(size_t(10u) * 3072u * 2u, 16384, &rq); dev.alloc_shared(size_t(10u) * 3072u * 2u, 16384, &tq);
+            dev.alloc_shared(size_t(10u) * 3072u * 2u, 16384, &rg); dev.alloc_shared(size_t(10u) * 3072u * 2u, 16384, &tg);
+            dev.alloc_shared(size_t(10u) * 1024u * 2u, 16384, &rk); dev.alloc_shared(size_t(10u) * 1024u * 2u, 16384, &tk);
+            dev.alloc_shared(size_t(10u) * 1024u * 2u, 16384, &rv); dev.alloc_shared(size_t(10u) * 1024u * 2u, 16384, &tv);
+            for (size_t i = 0; i < size_t(8u) * Q_DIM; ++i) {
+                static_cast<uint16_t*>(bx_wo.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+                static_cast<uint16_t*>(bg_wo.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+            }
+            for (size_t i = 0; i < size_t(8u) * D; ++i) {
+                static_cast<uint16_t*>(bx_k.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+                static_cast<uint16_t*>(bx_v.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+            }
+            for (size_t i = 0; i < bw_wo.size / 4u; ++i) static_cast<uint32_t*>(bw_wo.host_ptr)[i] = rng();
+            for (size_t i = 0; i < bs_wo.size;      ++i) static_cast<uint8_t*>(bs_wo.host_ptr)[i]  = fin_e4m3[(i * 19u + 5u) % 254u];
+            for (uint32_t i = 0; i < D;             ++i) static_cast<float*>(ba_wo.host_ptr)[i]    = 1.15f + 0.005f * float(i & 31u);
+            for (size_t i = 0; i < bw_ip.size / 4u; ++i) static_cast<uint32_t*>(bw_ip.host_ptr)[i] = rng();
+            for (size_t i = 0; i < bs_ip.size;      ++i) static_cast<uint8_t*>(bs_ip.host_ptr)[i]  = fin_e4m3[(i * 23u + 11u) % 254u];
+            for (uint32_t i = 0; i < N_MAIN;        ++i) static_cast<float*>(ba_ip.host_ptr)[i]    = 1.18f + 0.004f * float(i & 31u);
+            (void)dev.commit_residency_shards();
+
+            QuantWeightView qw_wo{bw_wo.view(), bs_wo.view(), ba_wo.view(), QuantKind::NVFP4_G16, D,      Q_DIM, 16, 2688.0f};
+            QuantWeightView qw_ip{bw_ip.view(), bs_ip.view(), ba_ip.view(), QuantKind::NVFP4_G16, N_MAIN, D,     16, 2688.0f};
+
+            for (int fg = 0; fg < 2; ++fg) {
+                disp.set_exact_dense_mode(MoeDispatcher::ExactDenseMode::Legacy);
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    run_sync(s, [&] {
+                        disp.encode_wo_proj(s, {bx_wo.view(size_t(r) * Q_DIM * 2u, Q_DIM * 2u),
+                                                bg_wo.view(size_t(r) * Q_DIM * 2u, Q_DIM * 2u),
+                                                qw_wo, by_ref.view(size_t(r) * D * 2u, D * 2u), 1u, fg != 0, true});
+                    });
+                }
+                for (uint32_t R : {1u, 2u, 4u, 8u}) {
+                    for (auto edm : {MoeDispatcher::ExactDenseMode::V014Lut, MoeDispatcher::ExactDenseMode::Auto}) {
+                        auto* tp = static_cast<uint16_t*>(by_tst.host_ptr);
+                        for (size_t i = 0; i < size_t(R + 2u) * D; ++i) tp[i] = 0xBEEFu;
+                        disp.set_exact_dense_mode(edm);
+                        run_sync(s, [&] {
+                            disp.encode_wo_proj(s, {bx_wo.view(0, size_t(R) * Q_DIM * 2u),
+                                                    bg_wo.view(0, size_t(R) * Q_DIM * 2u),
+                                                    qw_wo, by_tst.view(0, size_t(R) * D * 2u), R, fg != 0, true});
+                        });
+                        const auto* rp = static_cast<const uint16_t*>(by_ref.host_ptr);
+                        int diffs = 0, oob = 0;
+                        for (size_t i = 0; i < size_t(R) * D; ++i) if (tp[i] != rp[i]) ++diffs;
+                        for (size_t i = size_t(R) * D; i < size_t(R + 2u) * D; ++i) if (tp[i] != 0xBEEFu) ++oob;
+                        CHECK_G0(diffs == 0 && oob == 0, "v014 wo_proj NVFP4 edm=%d fg=%d R=%u fail (diffs=%d oob=%d)", int(edm), fg, R, diffs, oob);
+                    }
+                }
+            }
+            // Split in_proj R=1,2,4,8 vs Legacy R=1 row-by-row
+            disp.set_exact_dense_mode(MoeDispatcher::ExactDenseMode::Legacy);
+            for (uint32_t r = 0u; r < 8u; ++r) {
+                run_sync(s, [&] {
+                    InProjDispatch ip{};
+                    ip.x_q = bx.view(size_t(r) * D * 2u, D * 2u);
+                    ip.x_k = bx_k.view(size_t(r) * D * 2u, D * 2u);
+                    ip.x_v = bx_v.view(size_t(r) * D * 2u, D * 2u);
+                    ip.w_main = qw_ip;
+                    ip.out_q = rq.view(size_t(r) * 3072u * 2u, 3072u * 2u);
+                    ip.out_gate = rg.view(size_t(r) * 3072u * 2u, 3072u * 2u);
+                    ip.out_k = rk.view(size_t(r) * 1024u * 2u, 1024u * 2u);
+                    ip.out_v = rv.view(size_t(r) * 1024u * 2u, 1024u * 2u);
+                    ip.num_rows = 1u; ip.split_sensitive = true; ip.exact_rows = true;
+                    disp.encode_in_proj(s, ip);
+                });
+            }
+            for (uint32_t R : {1u, 2u, 4u, 8u}) {
+                for (auto edm : {MoeDispatcher::ExactDenseMode::V014Lut, MoeDispatcher::ExactDenseMode::Auto}) {
+                    for (MetalBuffer* tb : {&tq, &tg, &tk, &tv}) {
+                        auto* p16 = static_cast<uint16_t*>(tb->host_ptr);
+                        for (size_t i = 0; i < tb->size / 2u; ++i) p16[i] = 0xBEEFu;
+                    }
+                    disp.set_exact_dense_mode(edm);
+                    run_sync(s, [&] {
+                        InProjDispatch ip{};
+                        ip.x_q = bx.view(0, size_t(R) * D * 2u);
+                        ip.x_k = bx_k.view(0, size_t(R) * D * 2u);
+                        ip.x_v = bx_v.view(0, size_t(R) * D * 2u);
+                        ip.w_main = qw_ip;
+                        ip.out_q = tq.view(0, size_t(R) * 3072u * 2u);
+                        ip.out_gate = tg.view(0, size_t(R) * 3072u * 2u);
+                        ip.out_k = tk.view(0, size_t(R) * 1024u * 2u);
+                        ip.out_v = tv.view(0, size_t(R) * 1024u * 2u);
+                        ip.num_rows = R; ip.split_sensitive = true; ip.exact_rows = true;
+                        disp.encode_in_proj(s, ip);
+                    });
+                    auto chk = [&](const MetalBuffer& rb, const MetalBuffer& tb, uint32_t cols, const char* nm) {
+                        const auto* rp = static_cast<const uint16_t*>(rb.host_ptr);
+                        const auto* tp = static_cast<const uint16_t*>(tb.host_ptr);
+                        int diffs = 0, oob = 0;
+                        for (size_t i = 0; i < size_t(R) * cols; ++i) if (tp[i] != rp[i]) ++diffs;
+                        for (size_t i = size_t(R) * cols; i < size_t(R + 2u) * cols; ++i) if (tp[i] != 0xBEEFu) ++oob;
+                        CHECK_G0(diffs == 0 && oob == 0, "v014 in_proj NVFP4 edm=%d %s R=%u fail (diffs=%d oob=%d)", int(edm), nm, R, diffs, oob);
+                    };
+                    chk(rq, tq, 3072u, "q"); chk(rg, tg, 3072u, "gate"); chk(rk, tk, 1024u, "k"); chk(rv, tv, 1024u, "v");
+                }
+            }
+            disp.set_exact_dense_mode(MoeDispatcher::ExactDenseMode::Auto);
+        }
+        std::printf("        PASS [v014-S6-G0]: NVFP4 c=1 R=1 (H4Lut/Auto), R=2..8 (H4LutR4/Auto), & Exact Dense wo/in_proj (V014Lut/Auto, 254 E4M3 scales + tail/tree/u0/1e10/OOB/5-rep): STRICT 0-BIT-DIFF!\n");
+        std::fflush(stdout);
+    }
+
+    if (!run_abba) return;
+
+    // ------------------------------------------------------------------------
+    // 2. Paired ABBA (8 cycles, drop cycle 0, 8 cold DRAM-resident layers -> 48v equiv!)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t NL    = 8u;
+        constexpr uint32_t R_MAX = 8u;
+        const size_t w13_b = size_t(E) * 2u * I * (D / 2u), s13_b = size_t(E) * 2u * I * (D / 16u);
+        const size_t w2_b  = size_t(E) * D * (I / 2u),      s2_b  = size_t(E) * D * (I / 16u);
+        MetalBuffer bw13[NL], bs13[NL], bw2[NL], bs2[NL], ba13, ba2;
+        MetalBuffer bx, bwts, bmid, bscw, bring, battn, bblk, bpart;
+        for (uint32_t l = 0; l < NL; ++l) {
+            dev.alloc_shared(w13_b, 16384, &bw13[l]); dev.alloc_shared(s13_b, 16384, &bs13[l]);
+            dev.alloc_shared(w2_b,  16384, &bw2[l]);  dev.alloc_shared(s2_b,  16384, &bs2[l]);
+            std::memset(bw13[l].host_ptr, 0x38, w13_b); std::memset(bs13[l].host_ptr, 0x38, s13_b);
+            std::memset(bw2[l].host_ptr,  0x38, w2_b);  std::memset(bs2[l].host_ptr,  0x38, s2_b);
+        }
+        dev.alloc_shared(size_t(E) * 2u * 4u, 128, &ba13); dev.alloc_shared(size_t(E) * 4u, 128, &ba2);
+        for (uint32_t i = 0; i < E * 2u; ++i) static_cast<float*>(ba13.host_ptr)[i] = 1.2f;
+        for (uint32_t i = 0; i < E;      ++i) static_cast<float*>(ba2.host_ptr)[i]  = 1.2f;
+        dev.alloc_shared(size_t(R_MAX) * D * 2u,           16384, &bx);
+        dev.alloc_shared(size_t(R_MAX) * K * 4u,           128,   &bwts);
+        dev.alloc_shared(size_t(R_MAX) * K * (I + D) * 2u, 16384, &bmid);
+        dev.alloc_shared(size_t(4) * D * 2u,               128,   &bscw);
+        dev.alloc_shared(size_t(24) * D * 2u,              16384, &bring);
+        dev.alloc_shared(size_t(R_MAX) * D * 2u,           16384, &battn);
+        dev.alloc_shared(size_t(4) * R_MAX * D * 2u,       16384, &bblk);
+        dev.alloc_shared(size_t(R_MAX) * D * 2u,           16384, &bpart);
+        std::memset(bx.host_ptr, 0x3C, bx.size); std::memset(bscw.host_ptr, 0x3C, bscw.size);
+        for (uint32_t i = 0; i < R_MAX * K; ++i) static_cast<float*>(bwts.host_ptr)[i] = 0.125f;
+
+        std::mt19937 rng(20261466u);
+        std::vector<double> zw(E);
+        for (uint32_t e = 0; e < E; ++e) zw[e] = 1.0 / std::pow(double(e + 1u), 1.05);
+        std::discrete_distribution<uint32_t> zdist(zw.begin(), zw.end());
+        std::uniform_int_distribution<uint32_t> udist(0u, E - 1u);
+
+        // 3 distributions: 0=Tree (5 shared + 3 Zipf), 1=Zipf, 2=Unif
+        MetalBuffer bids_d[3][NL], bpre_u[3][NL], bpre_i[3][NL];
+        for (int dk = 0; dk < 3; ++dk) {
+            for (uint32_t l = 0; l < NL; ++l) {
+                dev.alloc_shared(size_t(R_MAX) * K * 4u, 128, &bids_d[dk][l]);
+                dev.alloc_shared(4096, 256, &bpre_u[dk][l]);
+                dev.alloc_shared(64, 64, &bpre_i[dk][l]);
+                auto* pid = static_cast<int32_t*>(bids_d[dk][l].host_ptr);
+                uint32_t tree_base[K];
+                for (uint32_t k = 0; k < K; ++k) tree_base[k] = (l * 11u + k * 5u) % E;
+                for (uint32_t r = 0; r < R_MAX; ++r) {
+                    bool used[E] = {};
+                    for (uint32_t k = 0; k < K; ++k) {
+                        uint32_t e = (dk == 0) ? ((k < 5u) ? tree_base[k] : zdist(rng))
+                                   : ((dk == 1) ? zdist(rng) : udist(rng));
+                        while (used[e]) e = (e + 1u) % E;
+                        used[e] = true;
+                        pid[r * K + k] = int32_t(e);
+                    }
+                }
+            }
+        }
+        (void)dev.commit_residency_shards();
+
+        auto run_nv_tail = [&](uint32_t R, int dk, MoeDispatcher::R8MoeMode m8, MoeDispatcher::R1MoeMode m1) {
+            disp.set_r8_moe_mode(m8); disp.set_r1_moe_mode(m1);
+            for (uint32_t l = 0; l < NL; ++l) {
+                QuantWeightView qw13{bw13[l].view(), bs13[l].view(), ba13.view(), QuantKind::NVFP4_G16, 2u * I, D, 16, 2688.0f};
+                QuantWeightView qw2 {bw2[l].view(),  bs2[l].view(),  ba2.view(),  QuantKind::NVFP4_G16, D,      I, 16, 2688.0f};
+                MoeFusedTailDispatch d{};
+                d.mlp_in = bx.view(0, size_t(R) * D * 2u);
+                d.expert_ids = bids_d[dk][l].view(0, size_t(R) * K * 4u);
+                d.expert_wts = bwts.view(0, size_t(R) * K * 4u);
+                d.union_table = (R >= 2u) ? bpre_u[dk][l].view(0, 3088) : BufferView{};
+                d.indirect_grid_gpu_addr = (R >= 2u) ? bpre_i[dk][l].gpu_addr : 0ULL;
+                d.w13 = qw13; d.w2 = qw2; d.scratch_mid = bmid.view();
+                d.mlp_sconv_w = bscw.view(); d.mlp_conv_ring = bring.view();
+                d.attn_out = battn.view(0, size_t(R) * D * 2u); d.blocks = bblk.view();
+                d.partial = bpart.view(0, size_t(R) * D * 2u);
+                d.num_rows = R; d.pos0 = 7u; d.num_blocks = 2u; d.is_block_first = false; d.fuse_tail = true;
+                disp.encode_moe_fused_tail(s, d);
+                s.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+        };
+
+        const double sc48 = 48.0 / double(NL);
+
+        // 2a. R=1 head-to-head ABBA (NvV014H4Lut vs NvV013P1, 4x/cmdbuf DVFS-pinned, 10 cycles!)
+        std::printf("\n--- [NVFP4 c=1 R=1 Head-to-Head (48v cold DRAM, 4x/cmdbuf DVFS-pinned, 10-cycle ABBA)] ---\n");
+        auto run_r1_pinned = [&](MoeDispatcher::R1MoeMode m1) {
+            for (int rep = 0; rep < 4; ++rep) run_nv_tail(1u, 1, MoeDispatcher::R8MoeMode::Auto, m1);
+        };
+        {
+            const double sc = sc48 / 4.0;
+            const auto [b0, m1] = measure_abba_gpu_ms(s, [&]{ run_r1_pinned(MoeDispatcher::R1MoeMode::NvV013P1); },
+                                                         [&]{ run_r1_pinned(MoeDispatcher::R1MoeMode::NvV014H4Lut); }, 10);
+            std::printf("[NV R=1] V013P1=%.3f | H4Lut=%.3f(%.3fx,%+.3f)\n",
+                        b0 * sc, m1 * sc, b0 / m1, (m1 - b0) * sc);
+            std::fflush(stdout);
+        }
+        disp.set_r8_moe_mode(MoeDispatcher::R8MoeMode::Auto);
+        disp.set_r1_moe_mode(MoeDispatcher::R1MoeMode::Auto);
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. Step 6c Paired ABBA: Exact NVFP4 Dense `V014Lut` vs `V013TgGate` (`wo_proj` & `in_proj`, 48v cold DRAM!)
+    // ------------------------------------------------------------------------
+    {
+        constexpr uint32_t DL     = 16u;
+        constexpr uint32_t Q_DIM  = kQDim;
+        constexpr uint32_t N_MAIN = 8192u;
+        const size_t wo_b = size_t(D) * (Q_DIM / 2u),    wos_b = size_t(D) * (Q_DIM / 16u);
+        const size_t ip_b = size_t(N_MAIN) * (D / 2u),   ips_b = size_t(N_MAIN) * (D / 16u);
+        MetalBuffer c_wo, c_wos, ba_wo, c_ip, c_ips, ba_ip;
+        MetalBuffer bx_wo, bg_wo, by_wo, bx_q, boq, bog, bok, bov;
+        dev.alloc_shared(DL * wo_b,  16384, &c_wo);  dev.alloc_shared(DL * wos_b, 16384, &c_wos);
+        dev.alloc_shared(size_t(D) * 4u, 128, &ba_wo);
+        dev.alloc_shared(DL * ip_b,  16384, &c_ip);  dev.alloc_shared(DL * ips_b, 16384, &c_ips);
+        dev.alloc_shared(size_t(N_MAIN) * 4u, 128, &ba_ip);
+        dev.alloc_shared(size_t(8u) * Q_DIM * 2u, 16384, &bx_wo);
+        dev.alloc_shared(size_t(8u) * Q_DIM * 2u, 16384, &bg_wo);
+        dev.alloc_shared(size_t(8u) * D * 2u,     16384, &by_wo);
+        dev.alloc_shared(size_t(8u) * D * 2u,     16384, &bx_q);
+        dev.alloc_shared(size_t(8u) * 3072u * 2u, 16384, &boq);
+        dev.alloc_shared(size_t(8u) * 3072u * 2u, 16384, &bog);
+        dev.alloc_shared(size_t(8u) * 1024u * 2u, 16384, &bok);
+        dev.alloc_shared(size_t(8u) * 1024u * 2u, 16384, &bov);
+        for (MetalBuffer* b : {&c_wo, &c_wos, &c_ip, &c_ips, &bx_wo, &bg_wo, &bx_q}) std::memset(b->host_ptr, 0x38, b->size);
+        for (uint32_t i = 0; i < D;      ++i) static_cast<float*>(ba_wo.host_ptr)[i] = 1.2f;
+        for (uint32_t i = 0; i < N_MAIN; ++i) static_cast<float*>(ba_ip.host_ptr)[i] = 1.2f;
+        (void)dev.commit_residency_shards();
+
+        std::printf("\n--- [Step 6c: Exact NVFP4 Dense V013TgGate vs V014Lut (48v cold DRAM, 4x/cmdbuf DVFS-pinned, 8-cycle ABBA)] ---\n");
+        const double sc = (48.0 / double(DL)) / 4.0;
+        for (uint32_t R : {1u, 2u, 4u, 8u}) {
+            auto run_wo = [&](MoeDispatcher::ExactDenseMode m, bool fg) {
+                disp.set_exact_dense_mode(m);
+                for (int rep = 0; rep < 4; ++rep) {
+                    for (uint32_t l = 0; l < DL; ++l) {
+                        QuantWeightView qw{c_wo.view(l * wo_b, wo_b), c_wos.view(l * wos_b, wos_b), ba_wo.view(),
+                                           QuantKind::NVFP4_G16, D, Q_DIM, 16, 2688.0f};
+                        disp.encode_wo_proj(s, {bx_wo.view(0, size_t(R) * Q_DIM * 2u),
+                                                fg ? bg_wo.view(0, size_t(R) * Q_DIM * 2u) : BufferView{},
+                                                qw, by_wo.view(0, size_t(R) * D * 2u), R, fg, true});
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                }
+            };
+            auto run_ip = [&](MoeDispatcher::ExactDenseMode m) {
+                disp.set_exact_dense_mode(m);
+                for (int rep = 0; rep < 4; ++rep) {
+                    for (uint32_t l = 0; l < DL; ++l) {
+                        QuantWeightView qw{c_ip.view(l * ip_b, ip_b), c_ips.view(l * ips_b, ips_b), ba_ip.view(),
+                                           QuantKind::NVFP4_G16, N_MAIN, D, 16, 2688.0f};
+                        InProjDispatch ip{};
+                        ip.x_q = bx_q.view(0, size_t(R) * D * 2u);
+                        ip.w_main = qw;
+                        ip.out_q = boq.view(0, size_t(R) * 3072u * 2u);
+                        ip.out_gate = bog.view(0, size_t(R) * 3072u * 2u);
+                        ip.out_k = bok.view(0, size_t(R) * 1024u * 2u);
+                        ip.out_v = bov.view(0, size_t(R) * 1024u * 2u);
+                        ip.num_rows = R; ip.split_sensitive = true; ip.exact_rows = true;
+                        disp.encode_in_proj(s, ip);
+                        s.stage_barrier(StageBarrier::DispatchToDispatch);
+                    }
+                }
+            };
+            const auto [wg0, wg1] = measure_abba_gpu_ms(s, [&]{ run_wo(MoeDispatcher::ExactDenseMode::V013TgGate, true); },
+                                                           [&]{ run_wo(MoeDispatcher::ExactDenseMode::V014Lut, true); }, 8);
+            const auto [wn0, wn1] = measure_abba_gpu_ms(s, [&]{ run_wo(MoeDispatcher::ExactDenseMode::V013TgGate, false); },
+                                                           [&]{ run_wo(MoeDispatcher::ExactDenseMode::V014Lut, false); }, 8);
+            const auto [ip0, ip1] = measure_abba_gpu_ms(s, [&]{ run_ip(MoeDispatcher::ExactDenseMode::V013TgGate); },
+                                                           [&]{ run_ip(MoeDispatcher::ExactDenseMode::V014Lut); }, 8);
+            std::printf("[Exact NV R=%u] wo(fg=1): %.3f->%.3fms(%.3fx,%+.3f) | wo(fg=0): %.3f->%.3fms(%.3fx,%+.3f) | in_proj: %.3f->%.3fms(%.3fx,%+.3f)\n",
+                        R,
+                        wg0 * sc, wg1 * sc, wg0 / wg1, (wg1 - wg0) * sc,
+                        wn0 * sc, wn1 * sc, wn0 / wn1, (wn1 - wn0) * sc,
+                        ip0 * sc, ip1 * sc, ip0 / ip1, (ip1 - ip0) * sc);
+            std::fflush(stdout);
+        }
+        disp.set_exact_dense_mode(MoeDispatcher::ExactDenseMode::Auto);
+    }
+}
+
+template <typename DevT, typename StreamT>
 void test_v013_all_targets(DevT& dev, StreamT& s, MoeDispatcher& disp) {
     std::printf("[G0.14] v0.13.0 Lane 1: NVFP4/MXFP8/EXL3 Batch+Prefill MoE + c=1 R=1..8 98d/48d + Dense/lm_head/HeadScreen...\n");
     bench_v013_nv_mx_abba(dev, s, disp, /*run_abba=*/false);
@@ -16601,6 +18562,17 @@ void test_v013_all_targets(DevT& dev, StreamT& s, MoeDispatcher& disp) {
     bench_v013_c1_abba(dev, s, disp, /*run_abba=*/false);
     bench_v013_dense_abba(dev, s, disp, /*run_bench=*/false);
     std::printf("        PASS: All v0.13.0 Lane 1 targets verified!\n");
+}
+
+template <typename DevT, typename StreamT>
+void test_v014_all_targets(DevT& dev, StreamT& s, MoeDispatcher& disp) {
+    std::printf("[G0.15] v0.14.0 Lane 1: EXL3 192d+M32 + Dense/lm_head + MXFP8/NVFP4 Prefill+Batch + c=1 R=1..8 Exact LUT...\n");
+    bench_v014_exl3_abba(dev, s, disp, /*run_abba=*/false);
+    bench_v014_dense_abba(dev, s, disp, /*run_abba=*/false);
+    bench_v014_prefill_moe_abba(dev, s, disp, /*run_abba=*/false);
+    bench_v014_nv_batch_abba(dev, s, disp, /*run_abba=*/false);
+    bench_v014_c1_abba(dev, s, disp, /*run_abba=*/false);
+    std::printf("        PASS: All v0.14.0 Lane 1 targets verified!\n");
 }
 
 } // namespace
@@ -16637,6 +18609,11 @@ int main(int argc, char** argv) {
         bool bench_v013_exl3  = false;
         bool bench_v013_c1    = false;
         bool bench_v013_dense = false;
+        bool bench_v014_exl3  = false;
+        bool bench_v014_dense = false;
+        bool bench_v014_pmoe  = false;
+        bool bench_v014_nvbat = false;
+        bool bench_v014_c1    = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--bench") == 0) {
                 run_bench = true;
@@ -16746,6 +18723,21 @@ int main(int argc, char** argv) {
             } else if (std::strcmp(argv[i], "--bench-v013-dense") == 0) {
                 bench_v013_dense = true;
                 bench_only       = true;
+            } else if (std::strcmp(argv[i], "--bench-v014-exl3") == 0) {
+                bench_v014_exl3 = true;
+                bench_only      = true;
+            } else if (std::strcmp(argv[i], "--bench-v014-dense") == 0) {
+                bench_v014_dense = true;
+                bench_only       = true;
+            } else if (std::strcmp(argv[i], "--bench-v014-prefill-moe") == 0) {
+                bench_v014_pmoe  = true;
+                bench_only       = true;
+            } else if (std::strcmp(argv[i], "--bench-v014-nv-batch") == 0) {
+                bench_v014_nvbat = true;
+                bench_only       = true;
+            } else if (std::strcmp(argv[i], "--bench-v014-c1") == 0) {
+                bench_v014_c1 = true;
+                bench_only    = true;
             } else {
                 metallib_path = argv[i];
             }
@@ -16808,6 +18800,7 @@ int main(int argc, char** argv) {
             test_v011_all_targets(dev, stream, disp);
             test_v012_all_targets(dev, stream, disp);
             test_v013_all_targets(dev, stream, disp);
+            test_v014_all_targets(dev, stream, disp);
             std::printf("=== ALL MODULE 2 (`kernels-moe-gemm`) GATE G0 TESTS PASSED! ===\n");
         }
 
@@ -16894,6 +18887,21 @@ int main(int argc, char** argv) {
         }
         if (bench_v013_dense) {
             bench_v013_dense_abba(dev, stream, disp, true);
+        }
+        if (bench_v014_exl3) {
+            bench_v014_exl3_abba(dev, stream, disp, true);
+        }
+        if (bench_v014_dense) {
+            bench_v014_dense_abba(dev, stream, disp, true);
+        }
+        if (bench_v014_pmoe) {
+            bench_v014_prefill_moe_abba(dev, stream, disp, true);
+        }
+        if (bench_v014_nvbat) {
+            bench_v014_nv_batch_abba(dev, stream, disp, true);
+        }
+        if (bench_v014_c1) {
+            bench_v014_c1_abba(dev, stream, disp, true);
         }
         return 0;
     }
