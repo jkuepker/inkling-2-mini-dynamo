@@ -141,6 +141,18 @@ inline float dot8_u4(uint4 w, uint4 x) {
     return a;
 }
 
+inline float dot8_f4(float4 w0, float4 w1, float4 x0, float4 x1) {
+    float a = w0.x * x0.x;
+    a = fma(w0.y, x0.y, a);
+    a = fma(w0.z, x0.z, a);
+    a = fma(w0.w, x0.w, a);
+    a = fma(w1.x, x1.x, a);
+    a = fma(w1.y, x1.y, a);
+    a = fma(w1.z, x1.z, a);
+    a = fma(w1.w, x1.w, a);
+    return a;
+}
+
 inline uint4 load_uint4_tg(threadgroup const ushort* row, uint k8_idx) {
     uint2 lo = *(threadgroup const uint2*)(row + k8_idx * 8u);
     uint2 hi = *(threadgroup const uint2*)(row + k8_idx * 8u + 4u);
@@ -273,14 +285,35 @@ inline void nv_dense_unpack8_f4(uint v, thread float4& w0, thread float4& w1) {
     w1 = float4(c0.y, c1.y, c2.y, c3.y);
 }
 
-inline float nv_dense_dot16_u2(uint2 wv, float sb, uint4 x0, uint4 x1, float acc) {
-    float4 w0, w1, w2, w3;
-    nv_dense_unpack8_f4(wv.x, w0, w1);
-    nv_dense_unpack8_f4(wv.y, w2, w3);
+inline float nv_dense_dot16_f4(float4 w0, float4 w1, float4 w2, float4 w3, float sb, uint4 x0, uint4 x1, float acc) {
     float4 p = w0 * float4(lo_f(x0.x), hi_f(x0.x), lo_f(x0.y), hi_f(x0.y));
     p = fma(w1, float4(lo_f(x0.z), hi_f(x0.z), lo_f(x0.w), hi_f(x0.w)), p);
     p = fma(w2, float4(lo_f(x1.x), hi_f(x1.x), lo_f(x1.y), hi_f(x1.y)), p);
     p = fma(w3, float4(lo_f(x1.z), hi_f(x1.z), lo_f(x1.w), hi_f(x1.w)), p);
+    return fma((p.x + p.y) + (p.z + p.w), sb, acc);
+}
+
+inline float nv_dense_dot16_u2(uint2 wv, float sb, uint4 x0, uint4 x1, float acc) {
+    float4 w0, w1, w2, w3;
+    nv_dense_unpack8_f4(wv.x, w0, w1);
+    nv_dense_unpack8_f4(wv.y, w2, w3);
+    return nv_dense_dot16_f4(w0, w1, w2, w3, sb, x0, x1, acc);
+}
+
+inline void nv_dense_unpack8_h4(uint v, thread half4& h0, thread half4& h1) {
+    const half2 c0 = as_type<half2>(((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12));
+    const half2 c1 = as_type<half2>(((v & 0x00700070u) << 5) | ((v & 0x00800080u) <<  8));
+    const half2 c2 = as_type<half2>(((v & 0x07000700u) << 1) | ((v & 0x08000800u) <<  4));
+    const half2 c3 = as_type<half2>(((v & 0x70007000u) >> 3) |  (v & 0x80008000u));
+    h0 = half4(c0.x, c1.x, c2.x, c3.x);
+    h1 = half4(c0.y, c1.y, c2.y, c3.y);
+}
+
+inline float nv_dense_dot16_h4(half4 h0, half4 h1, half4 h2, half4 h3, float sb, uint4 x0, uint4 x1, float acc) {
+    float4 p = float4(h0) * float4(as_type<bfloat4>(x0.xy));
+    p = fma(float4(h1), float4(as_type<bfloat4>(x0.zw)), p);
+    p = fma(float4(h2), float4(as_type<bfloat4>(x1.xy)), p);
+    p = fma(float4(h3), float4(as_type<bfloat4>(x1.zw)), p);
     return fma((p.x + p.y) + (p.z + p.w), sb, acc);
 }
 
@@ -622,7 +655,7 @@ inline uint4 load_x_gated8(device const ushort* xr, device const ushort* gr, uin
     return out;
 }
 
-template <int MB, bool IS_P12>
+template <int MB, bool IS_P12, int P = 2>
 inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
                                   device const uint*   p12_aux,
                                   uint total_nrows,
@@ -634,7 +667,6 @@ inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
                                   uint m_valid,
                                   uint lane,
                                   thread float* out_totals) {
-    constexpr int P = 2;
     const uint k8 = K / 8u;
     const bool x_a16 = ((ulong(X) & 15ul) == 0ul) && ((K & 7u) == 0u);
     const bool g_a16 = (!fuse_gate) || (((ulong(G) & 15ul) == 0ul) && ((K & 7u) == 0u));
@@ -686,19 +718,23 @@ inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
         }
     } else {
         for (uint c = lane; c < k8; c += 32u) {
-            uint4 wv[P];
+            float4 w0[P], w1[P];
             _Pragma("clang loop unroll(full)")
             for (int q = 0; q < P; ++q) {
-                if constexpr (IS_P12) wv[q] = p12_load(pr[q], c);
-                else                  wv[q] = bf_load8(wr_bf16[q] + c * 8u, w_a16);
+                const uint4 wv = IS_P12 ? p12_load(pr[q], c) : bf_load8(wr_bf16[q] + c * 8u, w_a16);
+                w0[q] = float4(lo_f(wv.x), hi_f(wv.x), lo_f(wv.y), hi_f(wv.y));
+                w1[q] = float4(lo_f(wv.z), hi_f(wv.z), lo_f(wv.w), hi_f(wv.w));
             }
             _Pragma("clang loop unroll(full)")
             for (int m = 0; m < MB; ++m) {
                 if (uint(m) < m_valid) {
-                    const uint4 xv = load_x_gated8(X + ulong(m) * K, G ? (G + ulong(m) * K) : nullptr,
-                                                   c, x_a16, g_a16, fuse_gate);
+                    const uint4 xv = fuse_gate
+                        ? load_x_gated8(X + ulong(m) * K, G ? (G + ulong(m) * K) : nullptr, c, x_a16, g_a16, true)
+                        : bf_load8(X + ulong(m) * K + c * 8u, x_a16);
+                    const float4 x0 = float4(lo_f(xv.x), hi_f(xv.x), lo_f(xv.y), hi_f(xv.y));
+                    const float4 x1 = float4(lo_f(xv.z), hi_f(xv.z), lo_f(xv.w), hi_f(xv.w));
                     _Pragma("clang loop unroll(full)")
-                    for (int q = 0; q < P; ++q) acc[q][m] += dot8_u4(wv[q], xv);
+                    for (int q = 0; q < P; ++q) acc[q][m] += dot8_f4(w0[q], w1[q], x0, x1);
                 }
             }
         }
@@ -713,7 +749,7 @@ inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
     }
 }
 
-template <int MB>
+template <int MB, int P = 2>
 inline void dense_rows32_fp8(device const uchar*  w_fp8,
                              device const float*  row_scales,
                              uint total_nrows,
@@ -725,7 +761,6 @@ inline void dense_rows32_fp8(device const uchar*  w_fp8,
                              uint m_valid,
                              uint lane,
                              thread float* out_totals) {
-    constexpr int P = 2;
     const uint k8 = K / 8u;
     const bool x_a16 = ((ulong(X) & 15ul) == 0ul) && ((K & 7u) == 0u);
     const bool g_a16 = (!fuse_gate) || (((ulong(G) & 15ul) == 0ul) && ((K & 7u) == 0u));
@@ -1138,7 +1173,7 @@ kernel void ink_wo_postnorm_route_fused(
 // 1a-fast. 500+ GB/s Compile-Time Quant-Specialized 128-Thread (`0 B` TG SRAM!)
 //          Wo + AttnSconv + Ring (`ink_wo_postnorm_{bf16,p12,fp8,nvfp4}_{m1,m8}`)
 // ============================================================================
-template <int MB, uint Q_WO, bool ALLOW_GATE>
+template <int MB, uint Q_WO, bool ALLOW_GATE, typename OutConvPtr = coherent(device) device ushort*, int P = 2>
 inline void wo_postnorm_fast_impl(
     device const ushort*            attn_out,
     device const ushort*            gate,
@@ -1148,10 +1183,11 @@ inline void wo_postnorm_fast_impl(
     device const ushort*            attn_sconv_w,
     device ushort*                  attn_conv_ring,
     device ushort*                  out_proj,
-    coherent(device) device ushort* out_attn_conv,
+    OutConvPtr                      out_attn_conv,
     constant rn_util::RouterNormParams& p,
     threadgroup uint4*   s_xg,
-    uint tgid, uint tid, uint lane, uint sg, uint nsg = 4u) {
+    uint tgid, uint tid, uint lane, uint sg, uint nsg = 4u,
+    threadgroup ushort (*wo_hist_tg)[16] = nullptr) {
     const uint R = p.T;
     const uint D = p.D;        // 2304
     const uint K_wo = 3072u;   // 24 * 128
@@ -1249,7 +1285,7 @@ inline void wo_postnorm_fast_impl(
                     if ((p.flags & 16u) != 0u) attn_conv_ring[ulong(p.pos0 % p.Rr) * D + c] = wo_bf;
                 }
             } else if (c < D) {
-                ushort wo_hist[16];
+                const uint lrow = sg * 4u + (lane / LG);
                 const float r_gs = amax_per_row ? rn_util::nv_global_scale(wo_amax[c], p.wo_outer_denom) : gs;
                 for (uint m0 = 0u; m0 < R; m0 += uint(MB)) {
                     const uint mv = min(uint(MB), R - m0);
@@ -1265,18 +1301,44 @@ inline void wo_postnorm_fast_impl(
                                                   : (ushort(br[2u * cc]) | (ushort(br[2u * cc + 1u]) << 8));
                         const float sb0 = rn_util::nv_e4m3_scale(s16 & 0xFFu);
                         const float sb1 = rn_util::nv_e4m3_scale(s16 >> 8);
-                        _Pragma("clang loop unroll(full)")
-                        for (int m = 0; m < MB; ++m) {
-                            if (uint(m) < mv) {
-                                const ulong xoff = ulong(m0 + uint(m)) * K_wo;
-                                device const ushort* xm = attn_out + xoff;
-                                device const ushort* gm = gate ? (gate + xoff) : nullptr;
-                                const uint4 x0 = rn_util::load_x_gated8(xm, gm, 4u * cc + 0u, x_a16, g_a16, fuse_gate);
-                                const uint4 x1 = rn_util::load_x_gated8(xm, gm, 4u * cc + 1u, x_a16, g_a16, fuse_gate);
-                                const uint4 x2 = rn_util::load_x_gated8(xm, gm, 4u * cc + 2u, x_a16, g_a16, fuse_gate);
-                                const uint4 x3 = rn_util::load_x_gated8(xm, gm, 4u * cc + 3u, x_a16, g_a16, fuse_gate);
-                                acc[m] = rn_util::nv_dense_dot16_u2(w4.xy, sb0, x0, x1, acc[m]);
-                                acc[m] = rn_util::nv_dense_dot16_u2(w4.zw, sb1, x2, x3, acc[m]);
+                        if constexpr (!ALLOW_GATE) {
+                            half4 h0, h1, h2, h3;
+                            rn_util::nv_dense_unpack8_h4(w4.x, h0, h1);
+                            rn_util::nv_dense_unpack8_h4(w4.y, h2, h3);
+                            _Pragma("clang loop unroll(full)")
+                            for (int m = 0; m < MB; ++m) {
+                                if (uint(m) < mv) {
+                                    device const ushort* xm = attn_out + ulong(m0 + uint(m)) * K_wo;
+                                    const uint4 x0 = rn_util::bf_load8(xm + (4u * cc + 0u) * 8u, x_a16);
+                                    const uint4 x1 = rn_util::bf_load8(xm + (4u * cc + 1u) * 8u, x_a16);
+                                    acc[m] = rn_util::nv_dense_dot16_h4(h0, h1, h2, h3, sb0, x0, x1, acc[m]);
+                                }
+                            }
+                            rn_util::nv_dense_unpack8_h4(w4.z, h0, h1);
+                            rn_util::nv_dense_unpack8_h4(w4.w, h2, h3);
+                            _Pragma("clang loop unroll(full)")
+                            for (int m = 0; m < MB; ++m) {
+                                if (uint(m) < mv) {
+                                    device const ushort* xm = attn_out + ulong(m0 + uint(m)) * K_wo;
+                                    const uint4 x2 = rn_util::bf_load8(xm + (4u * cc + 2u) * 8u, x_a16);
+                                    const uint4 x3 = rn_util::bf_load8(xm + (4u * cc + 3u) * 8u, x_a16);
+                                    acc[m] = rn_util::nv_dense_dot16_h4(h0, h1, h2, h3, sb1, x2, x3, acc[m]);
+                                }
+                            }
+                        } else {
+                            _Pragma("clang loop unroll(full)")
+                            for (int m = 0; m < MB; ++m) {
+                                if (uint(m) < mv) {
+                                    const ulong xoff = ulong(m0 + uint(m)) * K_wo;
+                                    device const ushort* xm = attn_out + xoff;
+                                    device const ushort* gm = gate ? (gate + xoff) : nullptr;
+                                    const uint4 x0 = rn_util::load_x_gated8(xm, gm, 4u * cc + 0u, x_a16, g_a16, fuse_gate);
+                                    const uint4 x1 = rn_util::load_x_gated8(xm, gm, 4u * cc + 1u, x_a16, g_a16, fuse_gate);
+                                    const uint4 x2 = rn_util::load_x_gated8(xm, gm, 4u * cc + 2u, x_a16, g_a16, fuse_gate);
+                                    const uint4 x3 = rn_util::load_x_gated8(xm, gm, 4u * cc + 3u, x_a16, g_a16, fuse_gate);
+                                    acc[m] = rn_util::nv_dense_dot16_u2(w4.xy, sb0, x0, x1, acc[m]);
+                                    acc[m] = rn_util::nv_dense_dot16_u2(w4.zw, sb1, x2, x3, acc[m]);
+                                }
                             }
                         }
                     }
@@ -1287,14 +1349,14 @@ inline void wo_postnorm_fast_impl(
                             s += simd_shuffle_xor(s, 1);
                             s += simd_shuffle_xor(s, 2);
                             s += simd_shuffle_xor(s, 4);
-                            wo_hist[m0 + uint(m)] = rn_util::f2bf(s * r_gs);
+                            if (li == 0u) wo_hist_tg[lrow][m0 + uint(m)] = rn_util::f2bf(s * r_gs);
                         }
                     }
                 }
                 if (li == 0u) {
                     const bool has_tree_conv = (p.flags & 2048u) != 0u;
                     for (uint r = 0u; r < R; ++r) {
-                        const ushort wo_bf = wo_hist[r];
+                        const ushort wo_bf = wo_hist_tg[lrow][r];
                         if ((p.flags & 32u) != 0u) out_proj[ulong(r) * D + c] = wo_bf;
                         const long pp = long(p.pos0 + r);
                         int tcur = int(r);
@@ -1303,7 +1365,7 @@ inline void wo_postnorm_fast_impl(
                             float xv = 0.0f;
                             if (has_tree_conv) {
                                 if (tcur >= 0) {
-                                    xv = rn_util::bf2f(wo_hist[uint(tcur)]);
+                                    xv = rn_util::bf2f(wo_hist_tg[lrow][uint(tcur)]);
                                 } else {
                                     const int qp = int(p.pos0) + tcur;
                                     if (qp >= 0) xv = rn_util::bf2f(attn_conv_ring[ulong(uint(qp) % p.Rr) * D + c]);
@@ -1312,7 +1374,7 @@ inline void wo_postnorm_fast_impl(
                             } else {
                                 const long qp = pp - long(l);
                                 if (qp >= 0) {
-                                    xv = (uint(qp) >= p.pos0) ? rn_util::bf2f(wo_hist[uint(qp) - p.pos0])
+                                    xv = (uint(qp) >= p.pos0) ? rn_util::bf2f(wo_hist_tg[lrow][uint(qp) - p.pos0])
                                                               : rn_util::bf2f(attn_conv_ring[ulong(uint(qp) % p.Rr) * D + c]);
                                 }
                             }
@@ -1322,7 +1384,7 @@ inline void wo_postnorm_fast_impl(
                     }
                     if ((p.flags & 16u) != 0u) {
                         for (uint r = 0u; r < R; ++r) {
-                            if (r + p.Rr >= R) attn_conv_ring[ulong((p.pos0 + r) % p.Rr) * D + c] = wo_hist[r];
+                            if (r + p.Rr >= R) attn_conv_ring[ulong((p.pos0 + r) % p.Rr) * D + c] = wo_hist_tg[lrow][r];
                         }
                     }
                 }
@@ -1333,9 +1395,9 @@ inline void wo_postnorm_fast_impl(
         const uint k8 = K_wo / 8u;
         const bool w_a16 = ((ulong(wo_data) & 15ul) == 0ul);
         const bool w_a8  = ((ulong(wo_data) & 7ul) == 0ul);
-        const uint rows_per_tg = nsg * 2u;
+        const uint rows_per_tg = nsg * uint(P);
         for (uint c_base = tgid * rows_per_tg; c_base < D; c_base += p.n_wo_tgs * rows_per_tg) {
-            const uint row0 = c_base + sg * 2u;
+            const uint row0 = c_base + sg * uint(P);
 
             if constexpr (MB == 1) {
                 float totals[2] = {0.0f, 0.0f};
@@ -1439,33 +1501,35 @@ inline void wo_postnorm_fast_impl(
                     }
                 }
             } else if (row0 < D) {
-                ushort wo_hist[2][16];
+                const uint lrow0 = sg * uint(P);
                 for (uint m0 = 0u; m0 < R; m0 += uint(MB)) {
                     const uint mv = min(uint(MB), R - m0);
-                    float totals[2 * MB];
+                    float totals[P * MB];
                     device const ushort* xm = attn_out + ulong(m0) * K_wo;
                     device const ushort* gm = gate ? (gate + ulong(m0) * K_wo) : nullptr;
                     if constexpr (Q_WO == 0u) {
-                        rn_util::dense_rows32_bf16_p12<MB, false>(wo_data, (device const uint*)wo_scales, D, row0,
-                                                                  xm, gm, K_wo, fuse_gate, mv, lane, totals);
+                        rn_util::dense_rows32_bf16_p12<MB, false, P>(wo_data, (device const uint*)wo_scales, D, row0,
+                                                                     xm, gm, K_wo, fuse_gate, mv, lane, totals);
                     } else if constexpr (Q_WO == 3u) {
-                        rn_util::dense_rows32_bf16_p12<MB, true>(wo_data, (device const uint*)wo_scales, D, row0,
-                                                                 xm, gm, K_wo, fuse_gate, mv, lane, totals);
+                        rn_util::dense_rows32_bf16_p12<MB, true, P>(wo_data, (device const uint*)wo_scales, D, row0,
+                                                                    xm, gm, K_wo, fuse_gate, mv, lane, totals);
                     } else {
-                        rn_util::dense_rows32_fp8<MB>(wo_data, (device const float*)wo_scales, D, row0,
-                                                      xm, gm, K_wo, fuse_gate, mv, lane, totals);
+                        rn_util::dense_rows32_fp8<MB, P>(wo_data, (device const float*)wo_scales, D, row0,
+                                                         xm, gm, K_wo, fuse_gate, mv, lane, totals);
                     }
-                    for (uint q = 0u; q < 2u; ++q) {
-                        for (uint m = 0u; m < mv; ++m) wo_hist[q][m0 + m] = rn_util::f2bf(totals[q * uint(MB) + m]);
+                    if (lane == 0u) {
+                        for (uint q = 0u; q < uint(P); ++q) {
+                            for (uint m = 0u; m < mv; ++m) wo_hist_tg[lrow0 + q][m0 + m] = rn_util::f2bf(totals[q * uint(MB) + m]);
+                        }
                     }
                 }
                 if (lane == 0u) {
                     const bool has_tree_conv = (p.flags & 2048u) != 0u;
-                    for (uint q = 0u; q < 2u; ++q) {
+                    for (uint q = 0u; q < uint(P); ++q) {
                         const uint c = row0 + q;
                         if (c < D) {
                             for (uint r = 0u; r < R; ++r) {
-                                const ushort wo_bf = wo_hist[q][r];
+                                const ushort wo_bf = wo_hist_tg[lrow0 + q][r];
                                 if ((p.flags & 32u) != 0u) out_proj[ulong(r) * D + c] = wo_bf;
                                 const long pp = long(p.pos0 + r);
                                 int tcur = int(r);
@@ -1474,7 +1538,7 @@ inline void wo_postnorm_fast_impl(
                                     float xv = 0.0f;
                                     if (has_tree_conv) {
                                         if (tcur >= 0) {
-                                            xv = rn_util::bf2f(wo_hist[q][uint(tcur)]);
+                                            xv = rn_util::bf2f(wo_hist_tg[lrow0 + q][uint(tcur)]);
                                         } else {
                                             const int qp = int(p.pos0) + tcur;
                                             if (qp >= 0) xv = rn_util::bf2f(attn_conv_ring[ulong(uint(qp) % p.Rr) * D + c]);
@@ -1483,7 +1547,7 @@ inline void wo_postnorm_fast_impl(
                                     } else {
                                         const long qp = pp - long(l);
                                         if (qp >= 0) {
-                                            xv = (uint(qp) >= p.pos0) ? rn_util::bf2f(wo_hist[q][uint(qp) - p.pos0])
+                                            xv = (uint(qp) >= p.pos0) ? rn_util::bf2f(wo_hist_tg[lrow0 + q][uint(qp) - p.pos0])
                                                                       : rn_util::bf2f(attn_conv_ring[ulong(uint(qp) % p.Rr) * D + c]);
                                         }
                                     }
@@ -1493,7 +1557,7 @@ inline void wo_postnorm_fast_impl(
                             }
                             if ((p.flags & 16u) != 0u) {
                                 for (uint r = 0u; r < R; ++r) {
-                                    if (r + p.Rr >= R) attn_conv_ring[ulong((p.pos0 + r) % p.Rr) * D + c] = wo_hist[q][r];
+                                    if (r + p.Rr >= R) attn_conv_ring[ulong((p.pos0 + r) % p.Rr) * D + c] = wo_hist_tg[lrow0 + q][r];
                                 }
                             }
                         }
@@ -1531,15 +1595,15 @@ kernel void NAME(device const ushort* attn_out       [[buffer(0)]],             
                  device const ushort* attn_sconv_w   [[buffer(5)]],                              \
                  device ushort*       attn_conv_ring [[buffer(6)]],                              \
                  device ushort*       out_proj       [[buffer(7)]],                              \
-                 coherent(device) device ushort* out_attn_conv [[buffer(8)]],                    \
+                 device ushort*       out_attn_conv  [[buffer(8)]],                              \
                  constant rn_util::RouterNormParams& p [[buffer(9)]],                            \
                  uint tgid [[threadgroup_position_in_grid]],                                     \
                  uint tid  [[thread_position_in_threadgroup]],                                   \
                  uint lane [[thread_index_in_simdgroup]],                                        \
                  uint sg   [[simdgroup_index_in_threadgroup]]) {                                 \
-    wo_postnorm_fast_impl<MB, Q_WO, false>(attn_out, gate, wo_data, wo_scales, wo_amax,          \
-                                           attn_sconv_w, attn_conv_ring, out_proj, out_attn_conv,\
-                                           p, nullptr, tgid, tid, lane, sg, 4u);                 \
+    wo_postnorm_fast_impl<MB, Q_WO, false, device ushort*>(attn_out, gate, wo_data, wo_scales, wo_amax, \
+                                                           attn_sconv_w, attn_conv_ring, out_proj, out_attn_conv, \
+                                                           p, nullptr, tgid, tid, lane, sg, 4u); \
 }
 
 DEFINE_WO_POSTNORM_NOGATE(ink_wo_postnorm_bf16_m1,  1, 0u)
@@ -1556,15 +1620,37 @@ kernel void NAME(device const ushort* attn_out       [[buffer(0)]],             
                  device const ushort* attn_sconv_w   [[buffer(5)]],                              \
                  device ushort*       attn_conv_ring [[buffer(6)]],                              \
                  device ushort*       out_proj       [[buffer(7)]],                              \
-                 coherent(device) device ushort* out_attn_conv [[buffer(8)]],                    \
+                 device ushort*       out_attn_conv  [[buffer(8)]],                              \
                  constant rn_util::RouterNormParams& p [[buffer(9)]],                            \
                  uint tgid [[threadgroup_position_in_grid]],                                     \
                  uint tid  [[thread_position_in_threadgroup]],                                   \
                  uint lane [[thread_index_in_simdgroup]],                                        \
                  uint sg   [[simdgroup_index_in_threadgroup]]) {                                 \
-    wo_postnorm_fast_impl<MB, Q_WO, true>(attn_out, gate, wo_data, wo_scales, wo_amax,           \
-                                          attn_sconv_w, attn_conv_ring, out_proj, out_attn_conv, \
-                                          p, nullptr, tgid, tid, lane, sg, 4u);                  \
+    threadgroup ushort wo_hist_tg[16][16];                                                       \
+    wo_postnorm_fast_impl<MB, Q_WO, true, device ushort*, 2>(attn_out, gate, wo_data, wo_scales, wo_amax, \
+                                                             attn_sconv_w, attn_conv_ring, out_proj, out_attn_conv, \
+                                                             p, nullptr, tgid, tid, lane, sg, 4u, wo_hist_tg); \
+}
+
+#define DEFINE_WO_POSTNORM_MR_NOGATE(NAME, MB, Q_WO, P_V)                                        \
+kernel void NAME(device const ushort* attn_out       [[buffer(0)]],                              \
+                 device const ushort* gate           [[buffer(1)]],                              \
+                 device const uchar*  wo_data        [[buffer(2)]],                              \
+                 device const uchar*  wo_scales      [[buffer(3)]],                              \
+                 device const float*  wo_amax        [[buffer(4)]],                              \
+                 device const ushort* attn_sconv_w   [[buffer(5)]],                              \
+                 device ushort*       attn_conv_ring [[buffer(6)]],                              \
+                 device ushort*       out_proj       [[buffer(7)]],                              \
+                 device ushort*       out_attn_conv  [[buffer(8)]],                              \
+                 constant rn_util::RouterNormParams& p [[buffer(9)]],                            \
+                 uint tgid [[threadgroup_position_in_grid]],                                     \
+                 uint tid  [[thread_position_in_threadgroup]],                                   \
+                 uint lane [[thread_index_in_simdgroup]],                                        \
+                 uint sg   [[simdgroup_index_in_threadgroup]]) {                                 \
+    threadgroup ushort wo_hist_tg[16][16];                                                       \
+    wo_postnorm_fast_impl<MB, Q_WO, false, device ushort*, P_V>(attn_out, gate, wo_data, wo_scales, wo_amax, \
+                                                                attn_sconv_w, attn_conv_ring, out_proj, out_attn_conv, \
+                                                                p, nullptr, tgid, tid, lane, sg, 4u, wo_hist_tg); \
 }
 
 DEFINE_WO_POSTNORM_MR(ink_wo_postnorm_bf16_m4,  4, 0u)
@@ -1576,6 +1662,16 @@ DEFINE_WO_POSTNORM_MR(ink_wo_postnorm_bf16_m8,  8, 0u)
 DEFINE_WO_POSTNORM_MR(ink_wo_postnorm_p12_m8,   8, 3u)
 DEFINE_WO_POSTNORM_MR(ink_wo_postnorm_fp8_m8,   8, 4u)
 DEFINE_WO_POSTNORM_MR(ink_wo_postnorm_nvfp4_m8, 8, 6u)
+
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_bf16_m4_nogate,  4, 0u, 2)
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_p12_m4_nogate,   4, 3u, 2)
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_fp8_m4_nogate,   4, 4u, 2)
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_nvfp4_m4_nogate, 4, 6u, 2)
+
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_bf16_m8_nogate,  8, 0u, 1)
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_p12_m8_nogate,   8, 3u, 1)
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_fp8_m8_nogate,   8, 4u, 1)
+DEFINE_WO_POSTNORM_MR_NOGATE(ink_wo_postnorm_nvfp4_m8_nogate, 8, 6u, 1)
 
 kernel void ink_wo_postnorm_m1_gated(device const ushort* attn_out       [[buffer(0)]],
                                      device const ushort* gate           [[buffer(1)]],
@@ -3999,19 +4095,23 @@ kernel void ink_norm_route_from_y_m1(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (write_gm) {
+        {
             const uint d4 = D >> 2u;
-            for (uint r = 0u; r < R; ++r) {
-                const float inv = inv_s[r];
-                device const float4* yr4 = (device const float4*)(y_ws + ulong(r) * D);
-                device ushort4*      xm4 = (device ushort4*)(out_mlp_in + ulong(r) * D);
-                for (uint c4 = tid; c4 < d4; c4 += nsg * 32u) {
-                    const float4  y4 = yr4[c4];
-                    const ushort4 w4 = nw4[c4];
-                    xm4[c4] = ushort4(rn_util::f2bf((y4.x * inv) * rn_util::bf2f(w4.x)),
-                                      rn_util::f2bf((y4.y * inv) * rn_util::bf2f(w4.y)),
-                                      rn_util::f2bf((y4.z * inv) * rn_util::bf2f(w4.z)),
-                                      rn_util::f2bf((y4.w * inv) * rn_util::bf2f(w4.w)));
+            const uint tot_thr = ngrid * nsg * 32u;
+            const uint gtid = tgid * (nsg * 32u) + tid;
+            if (gtid < d4) {
+                for (uint r = 0u; r < R; ++r) {
+                    const float inv = inv_s[r];
+                    device const float4* yr4 = (device const float4*)(y_ws + ulong(r) * D);
+                    device ushort4*      xm4 = (device ushort4*)(out_mlp_in + ulong(r) * D);
+                    for (uint c4 = gtid; c4 < d4; c4 += tot_thr) {
+                        const float4  y4 = yr4[c4];
+                        const ushort4 w4 = nw4[c4];
+                        xm4[c4] = ushort4(rn_util::f2bf((y4.x * inv) * rn_util::bf2f(w4.x)),
+                                          rn_util::f2bf((y4.y * inv) * rn_util::bf2f(w4.y)),
+                                          rn_util::f2bf((y4.z * inv) * rn_util::bf2f(w4.z)),
+                                          rn_util::f2bf((y4.w * inv) * rn_util::bf2f(w4.w)));
+                    }
                 }
             }
         }
@@ -4021,22 +4121,18 @@ kernel void ink_norm_route_from_y_m1(
                 float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 for (uint c = lane; c < k8; c += 32u) {
                     const uint4 wv = rn_util::bf_load8(wr_s + c * 8u, w_a16);
-                    const ushort4 wa = nw4[2u * c + 0u];
-                    const ushort4 wb = nw4[2u * c + 1u];
-                    const float4 nfa = float4(rn_util::bf2f(wa.x), rn_util::bf2f(wa.y), rn_util::bf2f(wa.z), rn_util::bf2f(wa.w));
-                    const float4 nfb = float4(rn_util::bf2f(wb.x), rn_util::bf2f(wb.y), rn_util::bf2f(wb.z), rn_util::bf2f(wb.w));
+                    const float4 w0 = float4(rn_util::lo_f(wv.x), rn_util::hi_f(wv.x), rn_util::lo_f(wv.y), rn_util::hi_f(wv.y));
+                    const float4 w1 = float4(rn_util::lo_f(wv.z), rn_util::hi_f(wv.z), rn_util::lo_f(wv.w), rn_util::hi_f(wv.w));
+                    const float4 nfa = rn_util::ld_bf4(mlp_norm_w + c * 8u + 0u);
+                    const float4 nfb = rn_util::ld_bf4(mlp_norm_w + c * 8u + 4u);
                     #pragma unroll
                     for (uint lr = 0u; lr < 4u; ++lr) {
                         if (lr < R) {
                             const float inv = inv_s[lr];
                             device const float4* yp = (device const float4*)(y_ws + ulong(lr) * D) + 2u * c;
-                            const float4 ya = (yp[0] * inv) * nfa;
-                            const float4 yb = (yp[1] * inv) * nfb;
-                            const ushort4 ba = ushort4(rn_util::f2bf(ya.x), rn_util::f2bf(ya.y), rn_util::f2bf(ya.z), rn_util::f2bf(ya.w));
-                            const ushort4 bb = ushort4(rn_util::f2bf(yb.x), rn_util::f2bf(yb.y), rn_util::f2bf(yb.z), rn_util::f2bf(yb.w));
-                            const uint2 u0 = as_type<uint2>(ba);
-                            const uint2 u1 = as_type<uint2>(bb);
-                            acc[lr] += rn_util::dot8_u4(wv, uint4(u0.x, u0.y, u1.x, u1.y));
+                            const float4 x0 = rn_util::rA4((yp[0] * inv) * nfa);
+                            const float4 x1 = rn_util::rA4((yp[1] * inv) * nfb);
+                            acc[lr] += rn_util::dot8_f4(w0, w1, x0, x1);
                         }
                     }
                 }
@@ -4048,28 +4144,32 @@ kernel void ink_norm_route_from_y_m1(
                 for (uint r0 = 0u; r0 < R; r0 += 8u) {
                     const uint rc = min(8u, R - r0);
                     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+                    float inv_r[8];
+                    #pragma unroll
+                    for (uint lr = 0u; lr < 8u; ++lr) inv_r[lr] = (lr < rc) ? inv_s[r0 + lr] : 0.0f;
                     for (uint c = lane; c < k8; c += 32u) {
                         const uint4 wv = rn_util::bf_load8(wr_s + c * 8u, w_a16);
-                        const ushort4 wa = nw4[2u * c + 0u];
-                        const ushort4 wb = nw4[2u * c + 1u];
-                        const float4 nfa = float4(rn_util::bf2f(wa.x), rn_util::bf2f(wa.y), rn_util::bf2f(wa.z), rn_util::bf2f(wa.w));
-                        const float4 nfb = float4(rn_util::bf2f(wb.x), rn_util::bf2f(wb.y), rn_util::bf2f(wb.z), rn_util::bf2f(wb.w));
-                        for (uint lr = 0u; lr < rc; ++lr) {
-                            const uint r = r0 + lr;
-                            const float inv = inv_s[r];
-                            device const float4* yp = (device const float4*)(y_ws + ulong(r) * D) + 2u * c;
-                            const float4 ya = (yp[0] * inv) * nfa;
-                            const float4 yb = (yp[1] * inv) * nfb;
-                            const ushort4 ba = ushort4(rn_util::f2bf(ya.x), rn_util::f2bf(ya.y), rn_util::f2bf(ya.z), rn_util::f2bf(ya.w));
-                            const ushort4 bb = ushort4(rn_util::f2bf(yb.x), rn_util::f2bf(yb.y), rn_util::f2bf(yb.z), rn_util::f2bf(yb.w));
-                            const uint2 u0 = as_type<uint2>(ba);
-                            const uint2 u1 = as_type<uint2>(bb);
-                            acc[lr] += rn_util::dot8_u4(wv, uint4(u0.x, u0.y, u1.x, u1.y));
+                        const float4 w0 = float4(rn_util::lo_f(wv.x), rn_util::hi_f(wv.x), rn_util::lo_f(wv.y), rn_util::hi_f(wv.y));
+                        const float4 w1 = float4(rn_util::lo_f(wv.z), rn_util::hi_f(wv.z), rn_util::lo_f(wv.w), rn_util::hi_f(wv.w));
+                        const float4 nfa = rn_util::ld_bf4(mlp_norm_w + c * 8u + 0u);
+                        const float4 nfb = rn_util::ld_bf4(mlp_norm_w + c * 8u + 4u);
+                        #pragma unroll
+                        for (uint lr = 0u; lr < 8u; ++lr) {
+                            if (lr < rc) {
+                                const float inv = inv_r[lr];
+                                device const float4* yp = (device const float4*)(y_ws + ulong(r0 + lr) * D) + 2u * c;
+                                const float4 x0 = rn_util::rA4((yp[0] * inv) * nfa);
+                                const float4 x1 = rn_util::rA4((yp[1] * inv) * nfb);
+                                acc[lr] += rn_util::dot8_f4(w0, w1, x0, x1);
+                            }
                         }
                     }
-                    for (uint lr = 0u; lr < rc; ++lr) {
-                        const float lv = simd_sum(acc[lr]);
-                        if (lane == 0u) logits[ulong(r0 + lr) * p.E + e] = lv;
+                    #pragma unroll
+                    for (uint lr = 0u; lr < 8u; ++lr) {
+                        if (lr < rc) {
+                            const float lv = simd_sum(acc[lr]);
+                            if (lane == 0u) logits[ulong(r0 + lr) * p.E + e] = lv;
+                        }
                     }
                 }
             }
@@ -4120,6 +4220,172 @@ kernel void ink_norm_route_from_y_m1(
                 if (lane == 0u) logits[ulong(r) * p.E + e] = lv;
             }
             if (r + 1u < R) threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (!rn_util::rt_last(ctr, ngrid, tid, &last_flag)) return;
+
+    for (uint r = sg; r < R; r += nsg) {
+        float l4[4];
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint ee = lane + 32u * j;
+            l4[j] = (ee < p.E) ? logits[ulong(r) * p.E + ee] : 0.0f;
+        }
+        rn_util::route_topk8_sg(l4, router_bias,
+                                out_expert_ids + ulong(r) * p.K_top,
+                                out_expert_wts + ulong(r) * p.K_top,
+                                p.E, p.K_top, p.route_scale, lane);
+    }
+    if ((p.flags & 64u) == 0u) {
+        rn_util::build_union_table_par(out_expert_ids, out_union_table, out_indirect_grid,
+                                       R, p.E, p.K_top, p.grid_y_w13, p.grid_y_w2,
+                                       tid, lane, sg, nsg, sg_cnt);
+    }
+}
+
+// v0.12.0 K-tiled TG-SRAM multi-row (R=2..16) norm+route from (y_ws, ss_ws) (0-bit R=1 parity!).
+// Grid: (ceil(E/8)=16, 1, 1), 256 threads/TG (8 experts/TG, 12 KiB K-tiled x_tg[8][768]: computes f2bf ONCE
+// per TG instead of per warp, writes out_mlp_in cooperatively, single-pass 8-warp topk!).
+kernel void ink_norm_route_from_y_mr(
+    device const float*            y_ws              [[buffer(0)]],
+    device const float*            ss_ws             [[buffer(1)]],
+    device const ushort*           mlp_norm_w        [[buffer(2)]],
+    device const ushort*           router_w          [[buffer(3)]],
+    device const float*            router_bias       [[buffer(4)]],
+    device ushort*                 out_mlp_in        [[buffer(5)]],
+    device int*                    out_expert_ids    [[buffer(6)]],
+    device float*                  out_expert_wts    [[buffer(7)]],
+    device uchar*                  out_union_table   [[buffer(8)]],
+    device uint*                   out_indirect_grid [[buffer(9)]],
+    coherent(device) device float* logits            [[buffer(10)]],
+    device atomic_uint*            ctr               [[buffer(11)]],
+    constant rn_util::RouterNormParams& p            [[buffer(12)]],
+    uint tgid  [[threadgroup_position_in_grid]],
+    uint ngrid [[threadgroups_per_grid]],
+    uint tid   [[thread_position_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]],
+    uint sg    [[simdgroup_index_in_threadgroup]],
+    uint nsg   [[simdgroups_per_threadgroup]]) {
+    alignas(16) threadgroup ushort x_tg[8 * 768];
+    threadgroup float inv_s[16];
+    threadgroup uint  last_flag;
+    threadgroup uint  sg_cnt[8];
+
+    const uint R   = min(p.T, 16u);
+    const uint D   = p.D;
+    const uint ntx = (D + 31u) / 32u;
+    const uint k8  = D / 8u;
+    const uint e   = tgid * nsg + sg;
+    const bool e_valid = (e < p.E);
+    const bool w_a16   = ((ulong(router_w) & 15ul) == 0ul) && ((D & 7u) == 0u);
+    device const ushort* wr_s = e_valid ? (router_w + ulong(e) * D) : router_w;
+
+    for (uint r = sg; r < R; r += nsg) {
+        float t = 0.0f;
+        for (uint q = lane; q < ntx; q += 32u) t += ss_ws[ulong(r) * ntx + q];
+        t = simd_sum(t);
+        if (lane == 0u) inv_s[r] = precise::rsqrt(t / float(D) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (R <= 4u) {
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint c0_8 = 0u; c0_8 < k8; c0_8 += 96u) {
+            const uint blk_k8 = min(96u, k8 - c0_8);
+            const uint blk_d4 = blk_k8 * 2u; // <= 192 <= 256
+            if (tid < blk_d4) {
+                const uint c4 = c0_8 * 2u + tid;
+                const float4 nf = rn_util::ld_bf4(mlp_norm_w + c4 * 4u);
+                for (uint lr = 0u; lr < R; ++lr) {
+                    const float  inv = inv_s[lr];
+                    const float4 y4  = ((device const float4*)(y_ws + ulong(lr) * D))[c4];
+                    const ushort4 bf4 = ushort4(rn_util::f2bf((y4.x * inv) * nf.x),
+                                                rn_util::f2bf((y4.y * inv) * nf.y),
+                                                rn_util::f2bf((y4.z * inv) * nf.z),
+                                                rn_util::f2bf((y4.w * inv) * nf.w));
+                    ((threadgroup ushort4*)x_tg)[lr * 192u + tid] = bf4;
+                    if (tgid == (lr % ngrid)) ((device ushort4*)(out_mlp_in + ulong(lr) * D))[c4] = bf4;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (e_valid) {
+                for (uint u = lane; u < blk_k8; u += 32u) {
+                    const uint c = c0_8 + u;
+                    const uint4  wv = rn_util::bf_load8(wr_s + c * 8u, w_a16);
+                    const float4 w0 = float4(as_type<bfloat4>(wv.xy));
+                    const float4 w1 = float4(as_type<bfloat4>(wv.zw));
+                    #pragma unroll
+                    for (uint lr = 0u; lr < 4u; ++lr) {
+                        if (lr < R) {
+                            const uint4 xv = rn_util::load_uint4_tg(x_tg + lr * 768u, u);
+                            acc[lr] += rn_util::dot8_f4(w0, w1,
+                                                        float4(as_type<bfloat4>(xv.xy)),
+                                                        float4(as_type<bfloat4>(xv.zw)));
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (e_valid) {
+            #pragma unroll
+            for (uint lr = 0u; lr < 4u; ++lr) {
+                if (lr < R) {
+                    const float lv = simd_sum(acc[lr]);
+                    if (lane == 0u) logits[ulong(lr) * p.E + e] = lv;
+                }
+            }
+        }
+    } else {
+        for (uint r0 = 0u; r0 < R; r0 += 8u) {
+            const uint rc = min(8u, R - r0);
+            float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            for (uint c0_8 = 0u; c0_8 < k8; c0_8 += 96u) {
+                const uint blk_k8 = min(96u, k8 - c0_8);
+                const uint blk_d4 = blk_k8 * 2u; // <= 192 <= 256
+                if (tid < blk_d4) {
+                    const uint c4 = c0_8 * 2u + tid;
+                    const float4 nf = rn_util::ld_bf4(mlp_norm_w + c4 * 4u);
+                    for (uint lr = 0u; lr < rc; ++lr) {
+                        const float  inv = inv_s[r0 + lr];
+                        const float4 y4  = ((device const float4*)(y_ws + ulong(r0 + lr) * D))[c4];
+                        const ushort4 bf4 = ushort4(rn_util::f2bf((y4.x * inv) * nf.x),
+                                                    rn_util::f2bf((y4.y * inv) * nf.y),
+                                                    rn_util::f2bf((y4.z * inv) * nf.z),
+                                                    rn_util::f2bf((y4.w * inv) * nf.w));
+                        ((threadgroup ushort4*)x_tg)[lr * 192u + tid] = bf4;
+                        if (tgid == (lr % ngrid)) ((device ushort4*)(out_mlp_in + ulong(r0 + lr) * D))[c4] = bf4;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (e_valid) {
+                    for (uint u = lane; u < blk_k8; u += 32u) {
+                        const uint c = c0_8 + u;
+                        const uint4  wv = rn_util::bf_load8(wr_s + c * 8u, w_a16);
+                        const float4 w0 = float4(as_type<bfloat4>(wv.xy));
+                        const float4 w1 = float4(as_type<bfloat4>(wv.zw));
+                        #pragma unroll
+                        for (uint lr = 0u; lr < 8u; ++lr) {
+                            if (lr < rc) {
+                                const uint4 xv = rn_util::load_uint4_tg(x_tg + lr * 768u, u);
+                                acc[lr] += rn_util::dot8_f4(w0, w1,
+                                                            float4(as_type<bfloat4>(xv.xy)),
+                                                            float4(as_type<bfloat4>(xv.zw)));
+                            }
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            if (e_valid) {
+                #pragma unroll
+                for (uint lr = 0u; lr < 8u; ++lr) {
+                    if (lr < rc) {
+                        const float lv = simd_sum(acc[lr]);
+                        if (lane == 0u) logits[ulong(r0 + lr) * p.E + e] = lv;
+                    }
+                }
+            }
         }
     }
 

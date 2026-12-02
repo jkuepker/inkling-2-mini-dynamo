@@ -167,6 +167,18 @@ inline float dot8_u4(uint4 w, uint4 x) {
     return a;
 }
 
+inline float dot8_f4(float4 w0, float4 w1, float4 x0, float4 x1) {
+    float a = w0.x * x0.x;
+    a = fma(w0.y, x0.y, a);
+    a = fma(w0.z, x0.z, a);
+    a = fma(w0.w, x0.w, a);
+    a = fma(w1.x, x1.x, a);
+    a = fma(w1.y, x1.y, a);
+    a = fma(w1.z, x1.z, a);
+    a = fma(w1.w, x1.w, a);
+    return a;
+}
+
 inline uint4 load_uint4_tg(threadgroup const ushort* row, uint k8_idx) {
     uint2 lo = *(threadgroup const uint2*)(row + k8_idx * 8u);
     uint2 hi = *(threadgroup const uint2*)(row + k8_idx * 8u + 4u);
@@ -300,14 +312,35 @@ inline void nv_dense_unpack8_f4(uint v, thread float4& w0, thread float4& w1) {
     w1 = float4(c0.y, c1.y, c2.y, c3.y);
 }
 
-inline float nv_dense_dot16_u2(uint2 wv, float sb, uint4 x0, uint4 x1, float acc) {
-    float4 w0, w1, w2, w3;
-    nv_dense_unpack8_f4(wv.x, w0, w1);
-    nv_dense_unpack8_f4(wv.y, w2, w3);
+inline float nv_dense_dot16_f4(float4 w0, float4 w1, float4 w2, float4 w3, float sb, uint4 x0, uint4 x1, float acc) {
     float4 p = w0 * float4(ip_lo(x0.x), ip_hi(x0.x), ip_lo(x0.y), ip_hi(x0.y));
     p = fma(w1, float4(ip_lo(x0.z), ip_hi(x0.z), ip_lo(x0.w), ip_hi(x0.w)), p);
     p = fma(w2, float4(ip_lo(x1.x), ip_hi(x1.x), ip_lo(x1.y), ip_hi(x1.y)), p);
     p = fma(w3, float4(ip_lo(x1.z), ip_hi(x1.z), ip_lo(x1.w), ip_hi(x1.w)), p);
+    return fma((p.x + p.y) + (p.z + p.w), sb, acc);
+}
+
+inline float nv_dense_dot16_u2(uint2 wv, float sb, uint4 x0, uint4 x1, float acc) {
+    float4 w0, w1, w2, w3;
+    nv_dense_unpack8_f4(wv.x, w0, w1);
+    nv_dense_unpack8_f4(wv.y, w2, w3);
+    return nv_dense_dot16_f4(w0, w1, w2, w3, sb, x0, x1, acc);
+}
+
+inline void nv_dense_unpack8_h4(uint v, thread half4& h0, thread half4& h1) {
+    const half2 c0 = as_type<half2>(((v & 0x00070007u) << 9) | ((v & 0x00080008u) << 12));
+    const half2 c1 = as_type<half2>(((v & 0x00700070u) << 5) | ((v & 0x00800080u) <<  8));
+    const half2 c2 = as_type<half2>(((v & 0x07000700u) << 1) | ((v & 0x08000800u) <<  4));
+    const half2 c3 = as_type<half2>(((v & 0x70007000u) >> 3) |  (v & 0x80008000u));
+    h0 = half4(c0.x, c1.x, c2.x, c3.x);
+    h1 = half4(c0.y, c1.y, c2.y, c3.y);
+}
+
+inline float nv_dense_dot16_h4(half4 h0, half4 h1, half4 h2, half4 h3, float sb, uint4 x0, uint4 x1, float acc) {
+    float4 p = float4(h0) * float4(as_type<bfloat4>(x0.xy));
+    p = fma(float4(h1), float4(as_type<bfloat4>(x0.zw)), p);
+    p = fma(float4(h2), float4(as_type<bfloat4>(x1.xy)), p);
+    p = fma(float4(h3), float4(as_type<bfloat4>(x1.zw)), p);
     return fma((p.x + p.y) + (p.z + p.w), sb, acc);
 }
 
@@ -638,7 +671,7 @@ inline void sg_dot_rows(uint quant,
 // ---- 500+ GB/s Barrier-Free 128-Thread (4 SGs, P=2 rows/SG = 8 rows/TG) Dense GEMV Cores ----
 // Ported 1:1 from `shaders/dense_proj.metal` -> 0 TG SRAM (32/32 SGs/core = 100% occupancy)
 // and 0-bit identical FP32 accumulation order across R=1..16 AND vs `dense_proj.metal`!
-template <int MB, bool IS_P12>
+template <int MB, bool IS_P12, int P = 2>
 inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
                                   device const uint*   p12_aux,
                                   uint total_nrows,
@@ -650,7 +683,6 @@ inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
                                   uint m_valid,
                                   uint lane,
                                   thread float* out_totals) {
-    constexpr int P = 2;
     const uint k8 = K / 8u;
     const bool x_a16 = ((ulong(X) & 15ul) == 0ul) && ((K & 7u) == 0u);
     const bool w_a16 = ((ulong(w_bytes) & 15ul) == 0ul) && ((K & 7u) == 0u);
@@ -701,18 +733,21 @@ inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
         }
     } else {
         for (uint c = lane; c < k8; c += 32u) {
-            uint4 wv[P];
+            float4 w0[P], w1[P];
             _Pragma("clang loop unroll(full)")
             for (int q = 0; q < P; ++q) {
-                if constexpr (IS_P12) wv[q] = p12_load(pr[q], c);
-                else                  wv[q] = bf_load8(wr_bf16[q] + c * 8u, w_a16);
+                const uint4 wv = IS_P12 ? p12_load(pr[q], c) : bf_load8(wr_bf16[q] + c * 8u, w_a16);
+                w0[q] = float4(ip_lo(wv.x), ip_hi(wv.x), ip_lo(wv.y), ip_hi(wv.y));
+                w1[q] = float4(ip_lo(wv.z), ip_hi(wv.z), ip_lo(wv.w), ip_hi(wv.w));
             }
             _Pragma("clang loop unroll(full)")
             for (int m = 0; m < MB; ++m) {
                 if (uint(m) < m_valid) {
                     const uint4 xv = bf_load8(X + ulong(m) * K + c * 8u, x_a16);
+                    const float4 x0 = float4(ip_lo(xv.x), ip_hi(xv.x), ip_lo(xv.y), ip_hi(xv.y));
+                    const float4 x1 = float4(ip_lo(xv.z), ip_hi(xv.z), ip_lo(xv.w), ip_hi(xv.w));
                     _Pragma("clang loop unroll(full)")
-                    for (int q = 0; q < P; ++q) acc[q][m] += dot8_u4(wv[q], xv);
+                    for (int q = 0; q < P; ++q) acc[q][m] += dot8_f4(w0[q], w1[q], x0, x1);
                 }
             }
         }
@@ -727,7 +762,7 @@ inline void dense_rows32_bf16_p12(device const uchar*  w_bytes,
     }
 }
 
-template <int MB>
+template <int MB, int P = 2>
 inline void dense_rows32_fp8(device const uchar*  w_fp8,
                              device const float*  row_scales,
                              uint wrow_base,
@@ -738,7 +773,6 @@ inline void dense_rows32_fp8(device const uchar*  w_fp8,
                              uint m_valid,
                              uint lane,
                              thread float* out_totals) {
-    constexpr int P = 2;
     const uint k8 = K / 8u;
     const bool x_a16 = ((ulong(X) & 15ul) == 0ul) && ((K & 7u) == 0ul);
     const bool w_a8  = ((ulong(w_fp8) & 7ul) == 0ul) && ((K & 7u) == 0ul);
@@ -834,7 +868,7 @@ inline void dense_rows32_fp8(device const uchar*  w_fp8,
     }
 }
 
-template <int MB>
+template <int MB, bool HOIST_H4 = false>
 inline void dense_rows_nvfp4(device const uchar*  w_nv,
                              device const uchar*  s_e4m3,
                              float gs,
@@ -881,6 +915,41 @@ inline void dense_rows_nvfp4(device const uchar*  w_nv,
             const uint4 x3 = bf_load8(xm + 24u, x_a16);
             acc[0] = nv_dense_dot16_u2(w4.xy, nv_e4m3_scale(s16 & 0xFFu), x0, x1, acc[0]);
             acc[0] = nv_dense_dot16_u2(w4.zw, nv_e4m3_scale(s16 >> 8),    x2, x3, acc[0]);
+        }
+    } else if constexpr (HOIST_H4) {
+        for (uint c = li; c < nc32; c += LG) {
+            device const uchar* wp = wr + ulong(c) * 16ul;
+            const uint4 w4 = w_a16
+                ? *(device const uint4*)wp
+                : uint4(uint2(*(device const packed_uint2*)wp), uint2(*(device const packed_uint2*)(wp + 8u)));
+            const ushort s16 = s_even
+                ? *(device const ushort*)(br + 2u * c)
+                : (ushort(br[2u * c]) | (ushort(br[2u * c + 1u]) << 8));
+            const float sb0 = nv_e4m3_scale(s16 & 0xFFu);
+            const float sb1 = nv_e4m3_scale(s16 >> 8);
+            half4 h0, h1, h2, h3;
+            nv_dense_unpack8_h4(w4.x, h0, h1);
+            nv_dense_unpack8_h4(w4.y, h2, h3);
+            _Pragma("clang loop unroll(full)")
+            for (int m = 0; m < MB; ++m) {
+                if (uint(m) < m_valid) {
+                    device const ushort* xm = X + ulong(m) * K + c * 32u;
+                    const uint4 x0 = bf_load8(xm + 0u, x_a16);
+                    const uint4 x1 = bf_load8(xm + 8u, x_a16);
+                    acc[m] = nv_dense_dot16_h4(h0, h1, h2, h3, sb0, x0, x1, acc[m]);
+                }
+            }
+            nv_dense_unpack8_h4(w4.z, h0, h1);
+            nv_dense_unpack8_h4(w4.w, h2, h3);
+            _Pragma("clang loop unroll(full)")
+            for (int m = 0; m < MB; ++m) {
+                if (uint(m) < m_valid) {
+                    device const ushort* xm = X + ulong(m) * K + c * 32u + 16u;
+                    const uint4 x2 = bf_load8(xm + 0u, x_a16);
+                    const uint4 x3 = bf_load8(xm + 8u, x_a16);
+                    acc[m] = nv_dense_dot16_h4(h0, h1, h2, h3, sb1, x2, x3, acc[m]);
+                }
+            }
         }
     } else {
         for (uint c = li; c < nc32; c += LG) {
@@ -1738,7 +1807,7 @@ inline void attnres_row_compute_256(
         if (n < N_blocks) return ab_util::bf2f(blocks[(ulong(n) * T + t) * D + c]);
         const ulong row_idx = ulong(t) * D + c;
         if (is_first) {
-            return (n == N_blocks) ? ab_util::bf2f(last[row_idx]) : ab_util::bf2f(addend[row_idx]);
+            return (n == N_blocks) ? ab_util::bf2f(last[row_idx]) : (has_addend ? ab_util::bf2f(addend[row_idx]) : 0.0f);
         }
         float lv = ab_util::bf2f(last[row_idx]);
         if (has_addend) lv = lv + ab_util::bf2f(addend[row_idx]);
@@ -1837,8 +1906,17 @@ kernel void ink_loop_attnres_pair(
     }
 
     float mix[4][9];
-    attnres_row_compute_256(blocks, partial, addend, queries, R, r, D, p.N_blocks, p.Sd,
-                            p.flags & 5u, p.src_eps, part, red, tid, lane, sg, nsg, mix);
+    if ((p.flags & 8u) != 0u) {
+        device const ushort* pr_s = partial + ulong(r) * D;
+        for (int j = 0; j < NE; ++j) {
+            const uint c = tid + uint(j) * 256u;
+            const float v = (c < D) ? ab_util::bf2f(pr_s[c]) : 0.0f;
+            for (uint ds = 0u; ds < p.Sd; ++ds) mix[ds][j] = v;
+        }
+    } else {
+        attnres_row_compute_256(blocks, partial, addend, queries, R, r, D, p.N_blocks, p.Sd,
+                                p.flags & 5u, p.src_eps, part, red, tid, lane, sg, nsg, mix);
+    }
     for (uint ds = 0u; ds < p.Sd; ++ds) {
         for (int j = 0; j < NE; ++j) {
             const uint c = tid + uint(j) * 256u;
@@ -3534,7 +3612,7 @@ kernel void ink_in_proj_split_simt(
 //     Eliminates multi-quant register union -> identical <44 GPR footprint and
 //     32/32 SGs/core (100% occupancy) + 0-bit identical R=1..16 vs `dense_proj.metal`!
 // ============================================================================
-template <int MB, uint Q_MAIN>
+template <int MB, uint Q_MAIN, int P = 2>
 inline void in_proj_unified_fast_impl(
     device const ushort* x_q,
     device const ushort* x_k,
@@ -3567,7 +3645,7 @@ inline void in_proj_unified_fast_impl(
 
     constexpr bool IS_NV = (Q_MAIN == 1u || Q_MAIN == 6u);
     const uint row0 = IS_NV ? (tg.x * 16u + sg * 4u + (lane / 8u))
-                            : ((tg.x * 4u + sg) * 2u);
+                            : ((tg.x * 4u + sg) * uint(P));
     if (row0 >= n_total) return;
 
     device const ushort* xs = x_q;
@@ -3585,24 +3663,24 @@ inline void in_proj_unified_fast_impl(
     device const ushort* X_m0 = xs + ulong(m0) * K;
     if constexpr (IS_NV) {
         const float gs = ab_util::nv_global_scale(w_amax[0], p.outer_denom);
-        ab_util::dense_rows_nvfp4<MB>(w_data, w_scales, gs, wbase, srow, snrows, X_m0, Y, K, m0, m_valid, lane,
+        ab_util::dense_rows_nvfp4<MB, (P == 1)>(w_data, w_scales, gs, wbase, srow, snrows, X_m0, Y, K, m0, m_valid, lane,
                                       ((p.flags & 128u) != 0u) ? w_amax : nullptr, p.outer_denom);
         return;
     } else {
         (void)w_amax;
-        float totals[2 * MB];
+        float totals[P * MB];
         if constexpr (Q_MAIN == 0u) {
-            ab_util::dense_rows32_bf16_p12<MB, false>(w_data, (device const uint*)w_scales, n_total, wbase, srow, snrows,
-                                                      X_m0, K, m_valid, lane, totals);
+            ab_util::dense_rows32_bf16_p12<MB, false, P>(w_data, (device const uint*)w_scales, n_total, wbase, srow, snrows,
+                                                         X_m0, K, m_valid, lane, totals);
         } else if constexpr (Q_MAIN == 3u) {
-            ab_util::dense_rows32_bf16_p12<MB, true>(w_data, (device const uint*)w_scales, n_total, wbase, srow, snrows,
-                                                     X_m0, K, m_valid, lane, totals);
+            ab_util::dense_rows32_bf16_p12<MB, true, P>(w_data, (device const uint*)w_scales, n_total, wbase, srow, snrows,
+                                                        X_m0, K, m_valid, lane, totals);
         } else {
-            ab_util::dense_rows32_fp8<MB>(w_data, (device const float*)w_scales, wbase, srow, snrows,
-                                          X_m0, K, m_valid, lane, totals);
+            ab_util::dense_rows32_fp8<MB, P>(w_data, (device const float*)w_scales, wbase, srow, snrows,
+                                             X_m0, K, m_valid, lane, totals);
         }
         if (lane == 0u) {
-            for (uint q = 0u; q < 2u; ++q) {
+            for (uint q = 0u; q < uint(P); ++q) {
                 if (srow + q < snrows) {
                     for (uint m = 0u; m < m_valid; ++m) {
                         Y[ulong(m0 + m) * snrows + srow + q] = ab_util::f2bf(totals[q * MB + m]);
@@ -3847,7 +3925,7 @@ kernel void NAME(device ushort*       x_q      [[buffer(0)]],                   
     }                                                                                            \
 }
 
-#define DEFINE_INPROJ_FAST(NAME, MB, Q_MAIN)                                                     \
+#define DEFINE_INPROJ_FAST_P(NAME, MB, Q_MAIN, P_V)                                              \
 kernel void NAME(device const ushort* x_q      [[buffer(0)]],                                    \
                  device const ushort* x_k      [[buffer(1)]],                                    \
                  device const ushort* x_v      [[buffer(2)]],                                    \
@@ -3866,9 +3944,9 @@ kernel void NAME(device const ushort* x_q      [[buffer(0)]],                   
                  uint2 tg   [[threadgroup_position_in_grid]],                                    \
                  uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
                  uint  lane [[thread_index_in_simdgroup]]) {                                     \
-    in_proj_unified_fast_impl<MB, Q_MAIN>(x_q, x_k, x_v, w_data, w_scales, w_amax,               \
-                                          out_q, out_r, out_gate, out_sink, out_k, out_v,        \
-                                          out_kt, out_vt, p, tg, sg, lane);                      \
+    in_proj_unified_fast_impl<MB, Q_MAIN, P_V>(x_q, x_k, x_v, w_data, w_scales, w_amax,          \
+                                               out_q, out_r, out_gate, out_sink, out_k, out_v,   \
+                                               out_kt, out_vt, p, tg, sg, lane);                 \
 }
 
 DEFINE_INPROJ_M1_TG(ink_in_proj_bf16_m1,  0u)
@@ -3876,17 +3954,22 @@ DEFINE_INPROJ_M1_TG(ink_in_proj_p12_m1,   3u)
 DEFINE_INPROJ_M1_TG(ink_in_proj_fp8_m1,   4u)
 DEFINE_INPROJ_M1_TG(ink_in_proj_nvfp4_m1, 6u)
 
-DEFINE_INPROJ_FAST(ink_in_proj_bf16_m4,  4, 0u)
-DEFINE_INPROJ_FAST(ink_in_proj_p12_m4,   4, 3u)
-DEFINE_INPROJ_FAST(ink_in_proj_fp8_m4,   4, 4u)
-DEFINE_INPROJ_FAST(ink_in_proj_nvfp4_m4, 4, 6u)
+DEFINE_INPROJ_FAST_P(ink_in_proj_bf16_m4,  4, 0u, 2)
+DEFINE_INPROJ_FAST_P(ink_in_proj_p12_m4,   4, 3u, 2)
+DEFINE_INPROJ_FAST_P(ink_in_proj_fp8_m4,   4, 4u, 2)
+DEFINE_INPROJ_FAST_P(ink_in_proj_nvfp4_m4, 4, 6u, 2)
 
-DEFINE_INPROJ_FAST(ink_in_proj_bf16_m8,  8, 0u)
-DEFINE_INPROJ_FAST(ink_in_proj_p12_m8,   8, 3u)
-DEFINE_INPROJ_FAST(ink_in_proj_fp8_m8,   8, 4u)
-DEFINE_INPROJ_FAST(ink_in_proj_nvfp4_m8, 8, 6u)
+DEFINE_INPROJ_FAST_P(ink_in_proj_bf16_m8,  8, 0u, 2)
+DEFINE_INPROJ_FAST_P(ink_in_proj_p12_m8,   8, 3u, 2)
+DEFINE_INPROJ_FAST_P(ink_in_proj_fp8_m8,   8, 4u, 2)
+DEFINE_INPROJ_FAST_P(ink_in_proj_nvfp4_m8, 8, 6u, 2)
 
-template <int MB, uint Q_MAIN>
+DEFINE_INPROJ_FAST_P(ink_in_proj_bf16_m8_v12,  8, 0u, 1)
+DEFINE_INPROJ_FAST_P(ink_in_proj_p12_m8_v12,   8, 3u, 1)
+DEFINE_INPROJ_FAST_P(ink_in_proj_fp8_m8_v12,   8, 4u, 1)
+DEFINE_INPROJ_FAST_P(ink_in_proj_nvfp4_m8_v12, 8, 6u, 1)
+
+template <int MB, uint Q_MAIN, int P = 2>
 inline void in_proj_split_fast_impl(
     device const ushort* x_q,
     device const ushort* x_k,
@@ -3917,10 +4000,11 @@ inline void in_proj_split_fast_impl(
     const uint n_main = p.n_q + p.n_gate + p.n_k + p.n_v;
     const bool is_full = (p.flags & 4u) != 0u;
     constexpr bool MAIN_NV = (Q_MAIN == 1u || Q_MAIN == 6u);
-    const uint t_main = MAIN_NV ? ((n_main + 15u) / 16u) : ((n_main + 7u) / 8u);
-    const uint t_r    = (p.n_r    + 7u) / 8u;
-    const uint t_sink = (p.n_sink + 7u) / 8u;
-    const uint t_taps = is_full ? ((p.n_kt + p.n_vt + 7u) / 8u) : 0u;
+    constexpr uint RTG_P = 4u * uint(P);
+    const uint t_main = MAIN_NV ? ((n_main + 15u) / 16u) : ((n_main + RTG_P - 1u) / RTG_P);
+    const uint t_r    = (p.n_r    + RTG_P - 1u) / RTG_P;
+    const uint t_sink = (p.n_sink + RTG_P - 1u) / RTG_P;
+    const uint t_taps = is_full ? ((p.n_kt + p.n_vt + RTG_P - 1u) / RTG_P) : 0u;
 
     uint tx = tg.x;
     if (tx < t_main) {
@@ -3941,13 +4025,13 @@ inline void in_proj_split_fast_impl(
             }
             const uint ai = ((p.flags & 64u) != 0u) ? sub_idx : 0u;
             const float gs = ab_util::nv_global_scale(wm_amax[ai], p.outer_denom);
-            ab_util::dense_rows_nvfp4<MB>(wm_data, wm_scales, gs, wbase, srow, snrows,
+            ab_util::dense_rows_nvfp4<MB, (P == 1)>(wm_data, wm_scales, gs, wbase, srow, snrows,
                                           xs + ulong(m0) * K, Y, K, m0, m_valid, lane,
                                           ((p.flags & 128u) != 0u) ? wm_amax : nullptr, p.outer_denom);
             return;
         } else {
             (void)wm_amax;
-            const uint gr = (tx * 4u + sg) * 2u;
+            const uint gr = (tx * 4u + sg) * uint(P);
             if (gr >= n_main) return;
             uint wbase = 0u, srow = gr, snrows = p.n_q;
             device const ushort* xs = x_q;
@@ -3961,20 +4045,20 @@ inline void in_proj_split_fast_impl(
             } else {
                 wbase = p.n_q + p.n_gate + p.n_k; srow = gr - p.n_q - p.n_gate - p.n_k; snrows = p.n_v; xs = x_v; Y = out_v;
             }
-            float totals[2 * MB];
+            float totals[P * MB];
             device const ushort* X_m0 = xs + ulong(m0) * K;
             if constexpr (Q_MAIN == 0u) {
-                ab_util::dense_rows32_bf16_p12<MB, false>(wm_data, (device const uint*)wm_scales, n_main, wbase, srow, snrows,
-                                                          X_m0, K, m_valid, lane, totals);
+                ab_util::dense_rows32_bf16_p12<MB, false, P>(wm_data, (device const uint*)wm_scales, n_main, wbase, srow, snrows,
+                                                             X_m0, K, m_valid, lane, totals);
             } else if constexpr (Q_MAIN == 3u) {
-                ab_util::dense_rows32_bf16_p12<MB, true>(wm_data, (device const uint*)wm_scales, n_main, wbase, srow, snrows,
-                                                         X_m0, K, m_valid, lane, totals);
+                ab_util::dense_rows32_bf16_p12<MB, true, P>(wm_data, (device const uint*)wm_scales, n_main, wbase, srow, snrows,
+                                                            X_m0, K, m_valid, lane, totals);
             } else {
-                ab_util::dense_rows32_fp8<MB>(wm_data, (device const float*)wm_scales, wbase, srow, snrows,
-                                              X_m0, K, m_valid, lane, totals);
+                ab_util::dense_rows32_fp8<MB, P>(wm_data, (device const float*)wm_scales, wbase, srow, snrows,
+                                                 X_m0, K, m_valid, lane, totals);
             }
             if (lane == 0u) {
-                for (uint q = 0u; q < 2u; ++q) {
+                for (uint q = 0u; q < uint(P); ++q) {
                     if (srow + q < snrows) {
                         for (uint m = 0u; m < m_valid; ++m) Y[ulong(m0 + m) * snrows + srow + q] = ab_util::f2bf(totals[q * MB + m]);
                     }
@@ -3992,15 +4076,15 @@ inline void in_proj_split_fast_impl(
     uint qkind = p.quant_r, nrows_w = p.n_r, wbase = 0u, srow = 0u, snrows = p.n_r;
 
     if (tx < t_r) {
-        srow = (tx * 4u + sg) * 2u;
+        srow = (tx * 4u + sg) * uint(P);
         if (srow >= p.n_r) return;
     } else if ((tx -= t_r) < t_sink) {
         wd = ws_data; ws = ws_scales; qkind = p.quant_sink; nrows_w = p.n_sink;
-        srow = (tx * 4u + sg) * 2u; snrows = p.n_sink; Y = out_sink; xs = x_q;
+        srow = (tx * 4u + sg) * uint(P); snrows = p.n_sink; Y = out_sink; xs = x_q;
         if (srow >= p.n_sink) return;
     } else if ((tx -= t_sink) < t_taps) {
         wd = wt_data; ws = wt_scales; qkind = p.quant_taps; nrows_w = p.n_kt + p.n_vt;
-        const uint gr = (tx * 4u + sg) * 2u;
+        const uint gr = (tx * 4u + sg) * uint(P);
         if (gr >= nrows_w) return;
         if (gr < p.n_kt) {
             wbase = 0u; srow = gr; snrows = p.n_kt; xs = x_k; Y = out_kt;
@@ -4011,20 +4095,20 @@ inline void in_proj_split_fast_impl(
         return;
     }
 
-    float totals[2 * MB];
+    float totals[P * MB];
     device const ushort* X_m0 = xs + ulong(m0) * K;
     if (qkind == 3u) {
-        ab_util::dense_rows32_bf16_p12<MB, true>(wd, (device const uint*)ws, nrows_w, wbase, srow, snrows,
-                                                 X_m0, K, m_valid, lane, totals);
+        ab_util::dense_rows32_bf16_p12<MB, true, P>(wd, (device const uint*)ws, nrows_w, wbase, srow, snrows,
+                                                    X_m0, K, m_valid, lane, totals);
     } else if (qkind == 0u) {
-        ab_util::dense_rows32_bf16_p12<MB, false>(wd, (device const uint*)ws, nrows_w, wbase, srow, snrows,
-                                                  X_m0, K, m_valid, lane, totals);
+        ab_util::dense_rows32_bf16_p12<MB, false, P>(wd, (device const uint*)ws, nrows_w, wbase, srow, snrows,
+                                                     X_m0, K, m_valid, lane, totals);
     } else {
-        ab_util::dense_rows32_fp8<MB>(wd, (device const float*)ws, wbase, srow, snrows,
-                                      X_m0, K, m_valid, lane, totals);
+        ab_util::dense_rows32_fp8<MB, P>(wd, (device const float*)ws, wbase, srow, snrows,
+                                         X_m0, K, m_valid, lane, totals);
     }
     if (lane == 0u) {
-        for (uint q = 0u; q < 2u; ++q) {
+        for (uint q = 0u; q < uint(P); ++q) {
             if (srow + q < snrows) {
                 for (uint m = 0u; m < m_valid; ++m) Y[ulong(m0 + m) * snrows + srow + q] = ab_util::f2bf(totals[q * MB + m]);
             }
@@ -4168,7 +4252,7 @@ kernel void NAME(device ushort*       x_q       [[buffer(0)]],                  
     }                                                                                            \
 }
 
-#define DEFINE_INPROJ_SPLIT_FAST(NAME, MB, Q_MAIN)                                               \
+#define DEFINE_INPROJ_SPLIT_FAST_P(NAME, MB, Q_MAIN, P_V)                                        \
 kernel void NAME(device const ushort* x_q       [[buffer(0)]],                                   \
                  device const ushort* x_k       [[buffer(1)]],                                   \
                  device const ushort* x_v       [[buffer(2)]],                                   \
@@ -4193,10 +4277,10 @@ kernel void NAME(device const ushort* x_q       [[buffer(0)]],                  
                  uint2 tg   [[threadgroup_position_in_grid]],                                    \
                  uint  sg   [[simdgroup_index_in_threadgroup]],                                  \
                  uint  lane [[thread_index_in_simdgroup]]) {                                     \
-    in_proj_split_fast_impl<MB, Q_MAIN>(x_q, x_k, x_v, wm_data, wm_scales, wm_amax,              \
-                                        wr_data, wr_scales, ws_data, ws_scales,                  \
-                                        wt_data, wt_scales, out_q, out_r, out_gate, out_sink,    \
-                                        out_k, out_v, out_kt, out_vt, p, tg, sg, lane);          \
+    in_proj_split_fast_impl<MB, Q_MAIN, P_V>(x_q, x_k, x_v, wm_data, wm_scales, wm_amax,         \
+                                             wr_data, wr_scales, ws_data, ws_scales,             \
+                                             wt_data, wt_scales, out_q, out_r, out_gate, out_sink, \
+                                             out_k, out_v, out_kt, out_vt, p, tg, sg, lane);     \
 }
 
 DEFINE_INPROJ_SPLIT_M1_TG(ink_in_proj_split_bf16_m1,  0u)
@@ -4204,15 +4288,20 @@ DEFINE_INPROJ_SPLIT_M1_TG(ink_in_proj_split_p12_m1,   3u)
 DEFINE_INPROJ_SPLIT_M1_TG(ink_in_proj_split_fp8_m1,   4u)
 DEFINE_INPROJ_SPLIT_M1_TG(ink_in_proj_split_nvfp4_m1, 6u)
 
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_bf16_m4,  4, 0u)
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_p12_m4,   4, 3u)
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_fp8_m4,   4, 4u)
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_nvfp4_m4, 4, 6u)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_bf16_m4,  4, 0u, 2)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_p12_m4,   4, 3u, 2)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_fp8_m4,   4, 4u, 2)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_nvfp4_m4, 4, 6u, 2)
 
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_bf16_m8,  8, 0u)
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_p12_m8,   8, 3u)
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_fp8_m8,   8, 4u)
-DEFINE_INPROJ_SPLIT_FAST(ink_in_proj_split_nvfp4_m8, 8, 6u)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_bf16_m8,  8, 0u, 2)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_p12_m8,   8, 3u, 2)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_fp8_m8,   8, 4u, 2)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_nvfp4_m8, 8, 6u, 2)
+
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_bf16_m8_v12,  8, 0u, 1)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_p12_m8_v12,   8, 3u, 1)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_fp8_m8_v12,   8, 4u, 1)
+DEFINE_INPROJ_SPLIT_FAST_P(ink_in_proj_split_nvfp4_m8_v12, 8, 6u, 1)
 
 // ============================================================================
 // 5c. 1-LAUNCH MACRO-FUSED BASE `VisitPrep + InProj` (`R == 1`, `!looped_pass`, `512` threads = `16` warps/TG!)
@@ -6674,55 +6763,70 @@ kernel void ink_loop_gf_par_l2(device const float*  dest  [[buffer(0)]],
     for (uint i = tid; i < R * G; i += 256u) h_tg[i] = h_in[ulong(s) * R * G + i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    uint4 wg4(0u), wf4(0u);
-    uint2 wg2(0u), wf2(0u);
+    float4 wg0(0.0f), wg1(0.0f), wf0(0.0f), wf1(0.0f);
+    uint nm_g_row = 0u, nm_f_row = 0u;
     float g_mul = 1.0f, f_mul = 1.0f;
     if (on) {
-        if (p.q_gain == 0u) {
-            wg4 = ((device const uint4*)gd)[ulong(c) * k8 + sub];
-        } else if (p.q_gain == 3u) {
-            const ab_util::P12Row pr = ab_util::p12_row(gd, (device const uint*)gs, D, c, k8);
-            wg4 = ab_util::p12_load(pr, sub);
+        if (p.q_gain == 0u || p.q_gain == 3u) {
+            const uint4 wg4 = (p.q_gain == 0u)
+                ? ((device const uint4*)gd)[ulong(c) * k8 + sub]
+                : ab_util::p12_load(ab_util::p12_row(gd, (device const uint*)gs, D, c, k8), sub);
+            wg0 = float4(ab_util::ip_lo(wg4.x), ab_util::ip_hi(wg4.x), ab_util::ip_lo(wg4.y), ab_util::ip_hi(wg4.y));
+            wg1 = float4(ab_util::ip_lo(wg4.z), ab_util::ip_hi(wg4.z), ab_util::ip_lo(wg4.w), ab_util::ip_hi(wg4.w));
         } else {
-            wg2   = ((device const uint2*)gd)[ulong(c) * k8 + sub];
+            const uint2 wg2 = ((device const uint2*)gd)[ulong(c) * k8 + sub];
+            nm_g_row = ab_util::fp8_word_nan_mask(wg2.x) | ab_util::fp8_word_nan_mask(wg2.y);
+            const float2 ga0 = ab_util::fp8_x2(wg2.x), gb0 = ab_util::fp8_x2(wg2.x >> 8);
+            const float2 ga1 = ab_util::fp8_x2(wg2.y), gb1 = ab_util::fp8_x2(wg2.y >> 8);
+            wg0 = float4(ga0.x, gb0.x, ga0.y, gb0.y);
+            wg1 = float4(ga1.x, gb1.x, ga1.y, gb1.y);
             g_mul = ((device const float*)gs)[c] * 256.0f;
         }
-        if (p.q_forget == 0u) {
-            wf4 = ((device const uint4*)fd)[ulong(c) * k8 + sub];
-        } else if (p.q_forget == 3u) {
-            const ab_util::P12Row pr = ab_util::p12_row(fd, (device const uint*)fs, D, c, k8);
-            wf4 = ab_util::p12_load(pr, sub);
+        if (p.q_forget == 0u || p.q_forget == 3u) {
+            const uint4 wf4 = (p.q_forget == 0u)
+                ? ((device const uint4*)fd)[ulong(c) * k8 + sub]
+                : ab_util::p12_load(ab_util::p12_row(fd, (device const uint*)fs, D, c, k8), sub);
+            wf0 = float4(ab_util::ip_lo(wf4.x), ab_util::ip_hi(wf4.x), ab_util::ip_lo(wf4.y), ab_util::ip_hi(wf4.y));
+            wf1 = float4(ab_util::ip_lo(wf4.z), ab_util::ip_hi(wf4.z), ab_util::ip_lo(wf4.w), ab_util::ip_hi(wf4.w));
         } else {
-            wf2   = ((device const uint2*)fd)[ulong(c) * k8 + sub];
+            const uint2 wf2 = ((device const uint2*)fd)[ulong(c) * k8 + sub];
+            nm_f_row = ab_util::fp8_word_nan_mask(wf2.x) | ab_util::fp8_word_nan_mask(wf2.y);
+            const float2 fa0 = ab_util::fp8_x2(wf2.x), fb0 = ab_util::fp8_x2(wf2.x >> 8);
+            const float2 fa1 = ab_util::fp8_x2(wf2.y), fb1 = ab_util::fp8_x2(wf2.y >> 8);
+            wf0 = float4(fa0.x, fb0.x, fa0.y, fb0.y);
+            wf1 = float4(fa1.x, fb1.x, fa1.y, fb1.y);
             f_mul = ((device const float*)fs)[c] * 256.0f;
         }
     }
+    if (p.q_gain == 4u) {
+        nm_g_row |= simd_shuffle_xor(nm_g_row, ushort(1));
+        nm_g_row |= simd_shuffle_xor(nm_g_row, ushort(2));
+        nm_g_row |= simd_shuffle_xor(nm_g_row, ushort(4));
+    }
+    if (p.q_forget == 4u) {
+        nm_f_row |= simd_shuffle_xor(nm_f_row, ushort(1));
+        nm_f_row |= simd_shuffle_xor(nm_f_row, ushort(2));
+        nm_f_row |= simd_shuffle_xor(nm_f_row, ushort(4));
+    }
+    const bool g_nan = (p.q_gain == 4u) && ((nm_g_row & 0x80808080u) != 0u);
+    const bool f_nan = (p.q_forget == 4u) && ((nm_f_row & 0x80808080u) != 0u);
 
     for (uint r = 0u; r < R; ++r) {
         const uint4 xv = ab_util::load_uint4_tg(h_tg + r * G, sub);
-        uint nm_g = 0u, nm_f = 0u;
-        float gn = on ? ((p.q_gain == 4u)   ? ab_util::fp8_dot8_fast(wg2, xv, nm_g) : ab_util::dot8_u4(wg4, xv)) : 0.0f;
-        float fg = on ? ((p.q_forget == 4u) ? ab_util::fp8_dot8_fast(wf2, xv, nm_f) : ab_util::dot8_u4(wf4, xv)) : 0.0f;
+        const float4 x0 = float4(ab_util::ip_lo(xv.x), ab_util::ip_hi(xv.x), ab_util::ip_lo(xv.y), ab_util::ip_hi(xv.y));
+        const float4 x1 = float4(ab_util::ip_lo(xv.z), ab_util::ip_hi(xv.z), ab_util::ip_lo(xv.w), ab_util::ip_hi(xv.w));
+        float gn = on ? ab_util::dot8_f4(wg0, wg1, x0, x1) : 0.0f;
+        float fg = on ? ab_util::dot8_f4(wf0, wf1, x0, x1) : 0.0f;
         gn += simd_shuffle_xor(gn, ushort(1));
         gn += simd_shuffle_xor(gn, ushort(2));
         gn += simd_shuffle_xor(gn, ushort(4));
         fg += simd_shuffle_xor(fg, ushort(1));
         fg += simd_shuffle_xor(fg, ushort(2));
         fg += simd_shuffle_xor(fg, ushort(4));
-        if (p.q_gain == 4u) {
-            nm_g |= simd_shuffle_xor(nm_g, ushort(1));
-            nm_g |= simd_shuffle_xor(nm_g, ushort(2));
-            nm_g |= simd_shuffle_xor(nm_g, ushort(4));
-        }
-        if (p.q_forget == 4u) {
-            nm_f |= simd_shuffle_xor(nm_f, ushort(1));
-            nm_f |= simd_shuffle_xor(nm_f, ushort(2));
-            nm_f |= simd_shuffle_xor(nm_f, ushort(4));
-        }
         float y_sq = 0.0f;
         if (on && sub == 0u) {
-            gn = ((nm_g & 0x80808080u) != 0u) ? as_type<float>(0x7FC00000u) : (gn * g_mul);
-            fg = ((nm_f & 0x80808080u) != 0u) ? as_type<float>(0x7FC00000u) : (fg * f_mul);
+            gn = g_nan ? as_type<float>(0x7FC00000u) : (gn * g_mul);
+            fg = f_nan ? as_type<float>(0x7FC00000u) : (fg * f_mul);
             const float dv = dest[(ulong(ds) * R + r) * D + c];
             const float mv = msg[(ulong(s) * R + r) * D + c];
             const float y  = (1.0f - precise::tanh(fg)) * dv + precise::tanh(gn) * mv;
@@ -7340,18 +7444,21 @@ inline void tg_rows_bf16_p12_mr(device const uchar* w_bytes, device const uint* 
         for (int m = 0; m < MB; ++m) acc[q][m] = 0.0f;
     }
     for (uint c = lane; c < k8; c += 32u) {
-        uint4 wv[P];
+        float4 w0[P], w1[P];
         _Pragma("clang loop unroll(full)")
         for (int q = 0; q < P; ++q) {
-            if constexpr (IS_P12) wv[q] = ab_util::p12_load(pr[q], c);
-            else                  wv[q] = ab_util::bf_load8(wr_bf16[q] + c * 8u, w_a16);
+            const uint4 wv = IS_P12 ? ab_util::p12_load(pr[q], c) : ab_util::bf_load8(wr_bf16[q] + c * 8u, w_a16);
+            w0[q] = float4(ab_util::ip_lo(wv.x), ab_util::ip_hi(wv.x), ab_util::ip_lo(wv.y), ab_util::ip_hi(wv.y));
+            w1[q] = float4(ab_util::ip_lo(wv.z), ab_util::ip_hi(wv.z), ab_util::ip_lo(wv.w), ab_util::ip_hi(wv.w));
         }
         _Pragma("clang loop unroll(full)")
         for (int m = 0; m < MB; ++m) {
             if (uint(m) < m_valid) {
                 const uint4 xv = ab_util::load_uint4_tg(x_tg + uint(m) * K, c);
+                const float4 x0 = float4(ab_util::ip_lo(xv.x), ab_util::ip_hi(xv.x), ab_util::ip_lo(xv.y), ab_util::ip_hi(xv.y));
+                const float4 x1 = float4(ab_util::ip_lo(xv.z), ab_util::ip_hi(xv.z), ab_util::ip_lo(xv.w), ab_util::ip_hi(xv.w));
                 _Pragma("clang loop unroll(full)")
-                for (int q = 0; q < P; ++q) acc[q][m] += ab_util::dot8_u4(wv[q], xv);
+                for (int q = 0; q < P; ++q) acc[q][m] += ab_util::dot8_f4(w0[q], w1[q], x0, x1);
             }
         }
     }

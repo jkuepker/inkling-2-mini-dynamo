@@ -17,6 +17,10 @@ constexpr uint64_t kAlignBytes        = 128;
 constexpr uint64_t kRingSlots         = 64;
 constexpr uint64_t kRingSlotBytes     = 1536ull * 1024ull; // 1.5 MiB x 64 = 96 MiB
 constexpr uint64_t kScratchTotalBytes = kRingSlots * kRingSlotBytes;
+constexpr uint64_t kBatchPfMetaSlots     = 512ull;
+constexpr uint64_t kBatchPfMetaDescBytes = 64ull * sizeof(attn_abi::BatchPrefillStreamDesc); // 8192 B (up to 64 streams)
+constexpr uint64_t kBatchPfMetaMaxQTile  = 2048ull;                                          // up to 65,536 packed tokens
+constexpr uint64_t kBatchPfMetaSlotBytes = kBatchPfMetaDescBytes + kBatchPfMetaMaxQTile * 8ull; // 24 KiB x 512 = 12 MiB
 constexpr uint32_t kLoopBlendChunkRows = 128;
 constexpr uint32_t kLoopNaxChunkRows   = 4224;
 constexpr uint32_t kConvRingRows       = kSConvHistory + 16; // 19
@@ -144,6 +148,7 @@ Status AttnDispatcher::init(MetalDevice& device) {
     split_kv_unbarriered_ = 0;
     split_kv_num_slots_ = 0;
     split_kv_slot_bytes_ = 0;
+    batch_pf_meta_cursor_ = 0;
 
     ATTN_TRY(device.alloc_shared(4096, 128, &dummy_buf_));
     if (dummy_buf_.host_ptr) {
@@ -156,6 +161,10 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.alloc_shared(kRingSlots * 4096ull, 128, &attn_ctr_buf_));
     if (attn_ctr_buf_.host_ptr) {
         std::memset(attn_ctr_buf_.host_ptr, 0, attn_ctr_buf_.size);
+    }
+    ATTN_TRY(device.alloc_shared(kBatchPfMetaSlots * kBatchPfMetaSlotBytes, 128, &batch_pf_meta_buf_));
+    if (batch_pf_meta_buf_.host_ptr) {
+        std::memset(batch_pf_meta_buf_.host_ptr, 0, batch_pf_meta_buf_.size);
     }
     ATTN_TRY(device.alloc_private(kRingSlots * 16ull * 128ull * sizeof(float), 16384, &route_logits_buf_));
     ATTN_TRY(device.alloc_private(kScratchTotalBytes, 16384, &scratch_buf_));
@@ -226,6 +235,10 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_in_proj_p12_m8",   &pso_in_proj_m8_[1]));
     ATTN_TRY(device.get_pipeline("ink_in_proj_fp8_m8",   &pso_in_proj_m8_[2]));
     ATTN_TRY(device.get_pipeline("ink_in_proj_nvfp4_m8", &pso_in_proj_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_bf16_m8_v12",  &pso_in_proj_m8_v12_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_p12_m8_v12",   &pso_in_proj_m8_v12_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_fp8_m8_v12",   &pso_in_proj_m8_v12_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_nvfp4_m8_v12", &pso_in_proj_m8_v12_[3]));
     ATTN_TRY(device.get_pipeline("ink_in_proj_split_bf16_m1",  &pso_in_proj_split_m1_[0]));
     ATTN_TRY(device.get_pipeline("ink_in_proj_split_p12_m1",   &pso_in_proj_split_m1_[1]));
     ATTN_TRY(device.get_pipeline("ink_in_proj_split_fp8_m1",   &pso_in_proj_split_m1_[2]));
@@ -238,6 +251,10 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_in_proj_split_p12_m8",   &pso_in_proj_split_m8_[1]));
     ATTN_TRY(device.get_pipeline("ink_in_proj_split_fp8_m8",   &pso_in_proj_split_m8_[2]));
     ATTN_TRY(device.get_pipeline("ink_in_proj_split_nvfp4_m8", &pso_in_proj_split_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_bf16_m8_v12",  &pso_in_proj_split_m8_v12_[0]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_p12_m8_v12",   &pso_in_proj_split_m8_v12_[1]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_fp8_m8_v12",   &pso_in_proj_split_m8_v12_[2]));
+    ATTN_TRY(device.get_pipeline("ink_in_proj_split_nvfp4_m8_v12", &pso_in_proj_split_m8_v12_[3]));
     ATTN_TRY(device.get_pipeline("ink_cast_bf16_to_half_guarded", &pso_cast_bf16_to_half_guarded_));
     ATTN_TRY(device.get_pipeline("ink_in_proj_nax", &pso_in_proj_nax_));
     ATTN_TRY(device.get_pipeline("ink_in_proj_nax_bm16", &pso_in_proj_nax_bm16_));
@@ -262,6 +279,14 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_wo_postnorm_p12_m8",   &pso_wo_postnorm_m8_[1]));
     ATTN_TRY(device.get_pipeline("ink_wo_postnorm_fp8_m8",   &pso_wo_postnorm_m8_[2]));
     ATTN_TRY(device.get_pipeline("ink_wo_postnorm_nvfp4_m8", &pso_wo_postnorm_m8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_bf16_m4_nogate",  &pso_wo_postnorm_m4_nogate_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_p12_m4_nogate",   &pso_wo_postnorm_m4_nogate_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_fp8_m4_nogate",   &pso_wo_postnorm_m4_nogate_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_nvfp4_m4_nogate", &pso_wo_postnorm_m4_nogate_[3]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_bf16_m8_nogate",  &pso_wo_postnorm_m8_nogate_[0]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_p12_m8_nogate",   &pso_wo_postnorm_m8_nogate_[1]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_fp8_m8_nogate",   &pso_wo_postnorm_m8_nogate_[2]));
+    ATTN_TRY(device.get_pipeline("ink_wo_postnorm_nvfp4_m8_nogate", &pso_wo_postnorm_m8_nogate_[3]));
     ATTN_TRY(device.get_pipeline("ink_wo_route_base_bf16_m1",  &pso_wo_route_base_m1_[0]));
     ATTN_TRY(device.get_pipeline("ink_wo_route_base_p12_m1",   &pso_wo_route_base_m1_[1]));
     ATTN_TRY(device.get_pipeline("ink_wo_route_base_fp8_m1",   &pso_wo_route_base_m1_[2]));
@@ -293,6 +318,7 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_loop_gf_norm_route",     &pso_loop_gf_norm_route_));
     ATTN_TRY(device.get_pipeline("ink_mlp_norm_route_m1", &pso_mlp_norm_route_m1_));
     ATTN_TRY(device.get_pipeline("ink_norm_route_from_y_m1", &pso_norm_route_from_y_m1_));
+    ATTN_TRY(device.get_pipeline("ink_norm_route_from_y_mr", &pso_norm_route_from_y_mr_));
     ATTN_TRY(device.get_pipeline("ink_norm_route_from_h_m1", &pso_norm_route_from_h_m1_));
     ATTN_TRY(device.get_pipeline("ink_mlp_loop_norm_route_m1", &pso_mlp_loop_norm_route_m1_));
     ATTN_TRY(device.get_pipeline("ink_mlp_attnres_norm_par", &pso_mlp_attnres_norm_par_));
@@ -376,6 +402,30 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr3_whtq4_g3_batch_sk", &pso_decode_mr3_whtq4_g3_batch_sk_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_whtq4_g3_batch_sk", &pso_decode_mr4_whtq4_g3_batch_sk_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr6_whtq4_g3_batch_sk", &pso_decode_mr6_whtq4_g3_batch_sk_));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr1_g3_batch_v12",    &pso_decode_bf16_batch_v12_[0]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2_g3_batch_v12",    &pso_decode_bf16_batch_v12_[1]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr3_g3_batch_v12",    &pso_decode_bf16_batch_v12_[2]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_g3_batch_v12",    &pso_decode_bf16_batch_v12_[3]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr6_g3_batch_v12",    &pso_decode_bf16_batch_v12_[4]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2_g3_batch_v12_w8", &pso_decode_bf16_batch_v12_w8_[1]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr3_g3_batch_v12_w8", &pso_decode_bf16_batch_v12_w8_[2]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_g3_batch_v12_w8", &pso_decode_bf16_batch_v12_w8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr6_g3_batch_v12_w8", &pso_decode_bf16_batch_v12_w8_[4]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr1_g3_batch_v12_w2", &pso_decode_bf16_batch_v12_w2_[0]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2_g3_batch_v12_w2", &pso_decode_bf16_batch_v12_w2_[1]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr3_g3_batch_v12_w2", &pso_decode_bf16_batch_v12_w2_[2]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_g3_batch_v12_w2", &pso_decode_bf16_batch_v12_w2_[3]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr6_g3_batch_v12_w2", &pso_decode_bf16_batch_v12_w2_[4]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr1_whtq4_g3_batch_v12",    &pso_decode_whtq4_batch_v12_[0]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2_whtq4_g3_batch_v12",    &pso_decode_whtq4_batch_v12_[1]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr3_whtq4_g3_batch_v12",    &pso_decode_whtq4_batch_v12_[2]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_whtq4_g3_batch_v12",    &pso_decode_whtq4_batch_v12_[3]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr6_whtq4_g3_batch_v12",    &pso_decode_whtq4_batch_v12_[4]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr1_whtq4_g3_batch_v12_w8", &pso_decode_whtq4_batch_v12_w8_[0]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2_whtq4_g3_batch_v12_w8", &pso_decode_whtq4_batch_v12_w8_[1]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr3_whtq4_g3_batch_v12_w8", &pso_decode_whtq4_batch_v12_w8_[2]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_whtq4_g3_batch_v12_w8", &pso_decode_whtq4_batch_v12_w8_[3]));
+    ATTN_TRY(device.get_pipeline("ink_attn_decode_mr6_whtq4_g3_batch_v12_w8", &pso_decode_whtq4_batch_v12_w8_[4]));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr2_wht_g3_batch_simt", &pso_decode_mr2_wht_g3_batch_simt_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr3_wht_g3_batch_simt", &pso_decode_mr3_wht_g3_batch_simt_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr4_wht_g3_batch_simt", &pso_decode_mr4_wht_g3_batch_simt_));
@@ -387,18 +437,22 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr_wht_nax", &pso_decode_mr_wht_nax_));
     ATTN_TRY(device.get_pipeline("ink_attn_decode_mr_wht_nax_tree", &pso_decode_mr_wht_nax_tree_));
     {
-        static const char* const kWhtQ4NaxNames[4][6] = {
+        static const char* const kWhtQ4NaxNames[4][8] = {
             {"ink_attn_decode_mr1_whtq4_nax_w4c128", "ink_attn_decode_mr2_whtq4_nax_w4c128", "ink_attn_decode_mr4_whtq4_nax_w4c128",
-             "ink_attn_decode_mr8_whtq4_nax_w4c128", "ink_attn_decode_mr16_whtq4_nax_w4c128", "ink_attn_decode_mr16_whtq4_nax_tree_w4c128"},
+             "ink_attn_decode_mr8_whtq4_nax_w4c128", "ink_attn_decode_mr16_whtq4_nax_w4c128", "ink_attn_decode_mr16_whtq4_nax_tree_w4c128",
+             "ink_attn_decode_mr5_whtq4_nax_w4c128", "ink_attn_decode_mr1g_whtq4_nax_w4c128"},
             {"ink_attn_decode_mr1_whtq4_nax_w8c256", "ink_attn_decode_mr2_whtq4_nax_w8c256", "ink_attn_decode_mr4_whtq4_nax_w8c256",
-             "ink_attn_decode_mr8_whtq4_nax_w8c256", "ink_attn_decode_mr16_whtq4_nax_w8c256", "ink_attn_decode_mr16_whtq4_nax_tree_w8c256"},
+             "ink_attn_decode_mr8_whtq4_nax_w8c256", "ink_attn_decode_mr16_whtq4_nax_w8c256", "ink_attn_decode_mr16_whtq4_nax_tree_w8c256",
+             "ink_attn_decode_mr5_whtq4_nax_w8c256", "ink_attn_decode_mr1g_whtq4_nax_w8c256"},
             {"ink_attn_decode_mr1_whtq4_nax_w4c512", "ink_attn_decode_mr2_whtq4_nax_w4c512", "ink_attn_decode_mr4_whtq4_nax_w4c512",
-             "ink_attn_decode_mr8_whtq4_nax_w4c512", "ink_attn_decode_mr16_whtq4_nax_w4c512", "ink_attn_decode_mr16_whtq4_nax_tree_w4c512"},
+             "ink_attn_decode_mr8_whtq4_nax_w4c512", "ink_attn_decode_mr16_whtq4_nax_w4c512", "ink_attn_decode_mr16_whtq4_nax_tree_w4c512",
+             "ink_attn_decode_mr5_whtq4_nax_w4c512", "ink_attn_decode_mr1g_whtq4_nax_w4c512"},
             {"ink_attn_decode_mr1_whtq4_nax_w4c1024", "ink_attn_decode_mr2_whtq4_nax_w4c1024", "ink_attn_decode_mr4_whtq4_nax_w4c1024",
-             "ink_attn_decode_mr8_whtq4_nax_w4c1024", "ink_attn_decode_mr16_whtq4_nax_w4c1024", "ink_attn_decode_mr16_whtq4_nax_tree_w4c1024"},
+             "ink_attn_decode_mr8_whtq4_nax_w4c1024", "ink_attn_decode_mr16_whtq4_nax_w4c1024", "ink_attn_decode_mr16_whtq4_nax_tree_w4c1024",
+             "ink_attn_decode_mr5_whtq4_nax_w4c1024", "ink_attn_decode_mr1g_whtq4_nax_w4c1024"},
         };
         for (uint32_t m = 0; m < 4u; ++m) {
-            for (uint32_t s_i = 0; s_i < 6u; ++s_i) {
+            for (uint32_t s_i = 0; s_i < 8u; ++s_i) {
                 ATTN_TRY(device.get_pipeline(kWhtQ4NaxNames[m][s_i], &pso_decode_whtq4_nax_[m][s_i]));
             }
         }
@@ -458,6 +512,10 @@ Status AttnDispatcher::init(MetalDevice& device) {
     ATTN_TRY(device.get_pipeline("ink_vp_inproj_main_dq_bf_128x128_v11", &pso_vp_inproj_main_dq_bf_128x128_v11_));
     ATTN_TRY(device.get_pipeline("ink_vp_inproj_aux_dq_bf", &pso_vp_inproj_aux_dq_bf_));
     ATTN_TRY(device.get_pipeline("ink_loop_down_nax_direct_v5", &pso_loop_down_nax_direct_v5_));
+    ATTN_TRY(device.get_pipeline("ink_prefill_prologue_batch_v12", &pso_prefill_prologue_batch_v12_));
+    ATTN_TRY(device.get_pipeline("ink_attn_prefill_swa_batch_v12", &pso_prefill_swa_batch_v12_));
+    ATTN_TRY(device.get_pipeline("ink_attn_prefill_full_batch_v12", &pso_prefill_full_batch_v12_));
+    ATTN_TRY(device.get_pipeline("ink_prefill_kv_write_batch_v12", &pso_prefill_kv_write_batch_v12_));
 
     if (std::getenv("DYNAMO_NO_V070_PREFILL") != nullptr) v070_prefill_opt_ = false;
     if (const char* e = std::getenv("DYNAMO_PREFILL_SWA_MODE")) v070_swa_mode_ = std::atoi(e);
@@ -491,6 +549,11 @@ Status AttnDispatcher::init(MetalDevice& device) {
     if (std::getenv("DYNAMO_NO_V011_BATCH_SPLITK") != nullptr) v011_batch_splitk_opt_ = false;
     if (std::getenv("DYNAMO_NO_V011_WHT_NAX") != nullptr) v011_wht_nax_opt_ = false;
     if (std::getenv("DYNAMO_NO_V011_PREFILL_OPT") != nullptr) v011_prefill_opt_ = false;
+    if (std::getenv("DYNAMO_NO_V012_BATCH_ATTN") != nullptr) v012_batch_attn_opt_ = false;
+    if (std::getenv("DYNAMO_NO_V012_PACKED_PREFILL") != nullptr) v012_packed_prefill_opt_ = false;
+    if (std::getenv("DYNAMO_NO_V012_WHT_SINGLE") != nullptr) v012_wht_single_opt_ = false;
+    if (std::getenv("DYNAMO_NO_V012_PREFILL_CHUNK") != nullptr) v012_prefill_chunk_opt_ = false;
+    if (std::getenv("DYNAMO_NO_V012_R8_LOOP") != nullptr) v012_r8_loop_opt_ = false;
 
     return Status::Ok();
 }
@@ -1257,7 +1320,10 @@ void AttnDispatcher::encode_visit_prep_inproj(MetalCommandStream& s, const Visit
                           loop_par_ok(S, R, p.ctrl_down, p.ctrl_gain, p.ctrl_forget);
     const bool loop_nax_v2 = loop_nax && v060_opt_;
     const bool loop_nax_v4 = loop_nax_v2 && v080_prefill_loop_opt_ && ((D & 63u) == 0u);
-    const uint32_t v4_chunk_bt = std::min<uint32_t>(R, (Sd_loop > 1u) ? v080_chunk_s3_sd3_ : v080_chunk_s3_sd1_);
+    const uint32_t cfg_bt_vp = (Sd_loop > 1u) ? v080_chunk_s3_sd3_ : v080_chunk_s3_sd1_;
+    const uint32_t v4_chunk_bt = (v012_prefill_chunk_opt_ && cfg_bt_vp == 2048u)
+        ? ((R <= 2400u) ? R : std::min<uint32_t>(R, (ceil_div(R, ceil_div(R, 2400u)) + 63u) & ~63u))
+        : std::min<uint32_t>(R, cfg_bt_vp);
     const bool use_v080_vp_inproj = v080_prefill_loop_opt_ && use_nax && split && !use_half_nax && (R >= 32u) &&
                                     (q_main == 0u || q_main == 1u || q_main == 6u ||
                                      (v090_prefill_opt_ && q_main == 4u)) &&
@@ -1701,11 +1767,16 @@ void AttnDispatcher::encode_visit_prep_inproj(MetalCommandStream& s, const Visit
                 s.dispatch_threadgroups(pso_in_proj_m1_[q_slot], n_m1, 1, 1,
                                         256, 1, 1, m1_bufs, 19, &vp, sizeof(vp));
             } else {
-                const uint32_t n_tiles = is_nv ? ceil_div(total_rows, 16u) : ceil_div(total_rows, 8u);
                 if (R <= 4u) {
+                    const uint32_t n_tiles = is_nv ? ceil_div(total_rows, 16u) : ceil_div(total_rows, 8u);
                     s.dispatch_threadgroups(pso_in_proj_m4_[q_slot], n_tiles, ceil_div(R, 4u), 1,
                                             128, 1, 1, bufs, 14, &vp, sizeof(vp));
+                } else if (v012_r8_loop_opt_) {
+                    const uint32_t n_tiles = is_nv ? ceil_div(total_rows, 16u) : ceil_div(total_rows, 4u);
+                    s.dispatch_threadgroups(pso_in_proj_m8_v12_[q_slot], n_tiles, ceil_div(R, 8u), 1,
+                                            128, 1, 1, bufs, 14, &vp, sizeof(vp));
                 } else {
+                    const uint32_t n_tiles = is_nv ? ceil_div(total_rows, 16u) : ceil_div(total_rows, 8u);
                     s.dispatch_threadgroups(pso_in_proj_m8_[q_slot], n_tiles, ceil_div(R, 8u), 1,
                                             128, 1, 1, bufs, 14, &vp, sizeof(vp));
                 }
@@ -1934,15 +2005,28 @@ void AttnDispatcher::encode_visit_prep_inproj(MetalCommandStream& s, const Visit
                     s.dispatch_threadgroups(pso_in_proj_split_m1_[q_slot], n_m1, 1, 1,
                                             256, 1, 1, m1_bufs, 25, &vp, sizeof(vp));
                 } else {
-                    const uint32_t t_main  = main_nv ? ceil_div(n_main, 16u) : ceil_div(n_main, 8u);
-                    const uint32_t t_r     = ceil_div(vp.n_r, 8u);
-                    const uint32_t t_sink  = ceil_div(vp.n_sink, 8u);
-                    const uint32_t t_taps  = is_full ? ceil_div(vp.n_kt + vp.n_vt, 8u) : 0u;
-                    const uint32_t n_tiles = t_main + t_r + t_sink + t_taps;
                     if (R <= 4u) {
+                        const uint32_t t_main  = main_nv ? ceil_div(n_main, 16u) : ceil_div(n_main, 8u);
+                        const uint32_t t_r     = ceil_div(vp.n_r, 8u);
+                        const uint32_t t_sink  = ceil_div(vp.n_sink, 8u);
+                        const uint32_t t_taps  = is_full ? ceil_div(vp.n_kt + vp.n_vt, 8u) : 0u;
+                        const uint32_t n_tiles = t_main + t_r + t_sink + t_taps;
                         s.dispatch_threadgroups(pso_in_proj_split_m4_[q_slot], n_tiles, ceil_div(R, 4u), 1,
                                                 128, 1, 1, bufs, 20, &vp, sizeof(vp));
+                    } else if (v012_r8_loop_opt_) {
+                        const uint32_t t_main  = main_nv ? ceil_div(n_main, 16u) : ceil_div(n_main, 4u);
+                        const uint32_t t_r     = ceil_div(vp.n_r, 4u);
+                        const uint32_t t_sink  = ceil_div(vp.n_sink, 4u);
+                        const uint32_t t_taps  = is_full ? ceil_div(vp.n_kt + vp.n_vt, 4u) : 0u;
+                        const uint32_t n_tiles = t_main + t_r + t_sink + t_taps;
+                        s.dispatch_threadgroups(pso_in_proj_split_m8_v12_[q_slot], n_tiles, ceil_div(R, 8u), 1,
+                                                128, 1, 1, bufs, 20, &vp, sizeof(vp));
                     } else {
+                        const uint32_t t_main  = main_nv ? ceil_div(n_main, 16u) : ceil_div(n_main, 8u);
+                        const uint32_t t_r     = ceil_div(vp.n_r, 8u);
+                        const uint32_t t_sink  = ceil_div(vp.n_sink, 8u);
+                        const uint32_t t_taps  = is_full ? ceil_div(vp.n_kt + vp.n_vt, 8u) : 0u;
+                        const uint32_t n_tiles = t_main + t_r + t_sink + t_taps;
                         s.dispatch_threadgroups(pso_in_proj_split_m8_[q_slot], n_tiles, ceil_div(R, 8u), 1,
                                                 128, 1, 1, bufs, 20, &vp, sizeof(vp));
                     }
@@ -2414,11 +2498,22 @@ void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnD
         const bool use_mr4 = (!use_mr_wht_nax) && (!kAttnOld8x16) && !use_mr2q && !use_mr8 && (R >= 2u);
         const bool use_m1_fast = (!use_mr_wht_nax) && (!kAttnOld8x16) && (R == 1u) && !has_tree && !interleaved_pq && !interleaved_kv;
 
+        static const uint32_t kV012WhtMr1gMask = []() -> uint32_t {
+            const char* e = std::getenv("DYNAMO_V012_WHT_MR1G_MASK");
+            return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 0)) : 7u;
+        }();
+        const bool mr1g_mode_ok = (((kV012WhtMr1gMask >> whtq4_mode) & 1u) != 0u) &&
+                                  ((whtq4_mode != 2u) || (R <= 5u));
+        const bool use_wht_mr1g = v012_wht_single_opt_ && use_whtq4_v11 && !has_tree &&
+                                  (R >= 2u) && (R <= 8u) && mr1g_mode_ok;
+        const bool use_wht_mr5  = v012_wht_single_opt_ && use_whtq4_v11 && !has_tree &&
+                                  !use_wht_mr1g && (R == 5u) && p.is_full_visit;
         uint32_t max_ch = 1u;
+        const uint32_t wht_rg_sz = use_wht_mr1g ? 1u : (use_wht_mr5 ? 5u : 4u);
         if (use_mr_wht_nax) {
-            for (uint32_t rg = 0; rg < ceil_div(R, 4u); ++rg) {
-                const uint32_t r0 = rg * 4u;
-                const uint32_t r1 = std::min(R - 1u, r0 + 3u);
+            for (uint32_t rg = 0; rg < ceil_div(R, wht_rg_sz); ++rg) {
+                const uint32_t r0 = rg * wht_rg_sz;
+                const uint32_t r1 = std::min(R - 1u, r0 + wht_rg_sz - 1u);
                 uint32_t mn = ap.pos_lane[r0], mx = mn;
                 for (uint32_t r = r0 + 1u; r <= r1; ++r) {
                     mn = std::min(mn, ap.pos_lane[r]);
@@ -2531,15 +2626,17 @@ void AttnDispatcher::encode_attn_decode_fused(MetalCommandStream& s, const AttnD
             return e ? std::max<uint32_t>(4u, static_cast<uint32_t>(std::strtoul(e, nullptr, 10))) : 80u;
         }();
         if (use_mr_wht_nax) {
-            const uint32_t n_rg  = ceil_div(R, 4u);
-            const uint32_t z_cap = std::max<uint32_t>(8u, 64u / n_rg);
+            const uint32_t n_rg  = ceil_div(R, wht_rg_sz);
+            const uint32_t z_cap = (use_whtq4_v11 && v012_wht_single_opt_) ? 64u : std::max<uint32_t>(8u, 64u / n_rg);
             if (use_whtq4_v11) {
-                const uint32_t pl_slot = has_tree  ? 5u
-                                       : (R == 1u) ? 0u
-                                       : (R == 2u) ? 1u
-                                       : (R <= 4u) ? 2u
-                                       : (R <= 8u) ? 3u
-                                                   : 4u;
+                const uint32_t pl_slot = has_tree      ? 5u
+                                       : use_wht_mr1g  ? 7u
+                                       : use_wht_mr5   ? 6u
+                                       : (R == 1u)     ? 0u
+                                       : (R == 2u)     ? 1u
+                                       : (R <= 4u)     ? 2u
+                                       : (R <= 8u)     ? 3u
+                                                       : 4u;
                 s.dispatch_threadgroups(pso_decode_whtq4_nax_[whtq4_mode][pl_slot],
                                         Hk, n_rg, std::min(max_ch, z_cap), kWhtQ4Thrs[whtq4_mode], 1, 1, bufs, 25, &ap, sizeof(ap));
             } else {
@@ -2711,6 +2808,99 @@ void AttnDispatcher::encode_attn_decode_batch(MetalCommandStream& s, const Batch
     ap.tau_alpha   = kLogScalingAlpha;
 
     const bool is_vq4_only = (p.kv_dtype == KVDtype::WHT_KQ8B16_VQ4B32);
+    const bool bf16_auto_v12 = (!is_quant) && (p.num_streams >= 10u) && (p.max_rcnt >= 2u);
+    const bool use_v12_batch = v012_batch_attn_opt_ && v011_batch_splitk_opt_ && (p.num_streams <= 128u) &&
+                               (is_vq4_only ? v010_wht_nax_opt_
+                                            : (!is_quant && (v012_batch_bf16_mode_ != 0u || bf16_auto_v12) &&
+                                               (p.max_rcnt != 2u || v010_bf16_batch_opt_)));
+    if (use_v12_batch) {
+        const uint32_t B       = p.num_streams;
+        const uint32_t slot_mr = (p.max_rcnt <= 1u) ? 0u : ((p.max_rcnt <= 4u) ? (p.max_rcnt - 1u) : 4u);
+        const bool use_w8      = is_vq4_only && ((v012_batch_wht_mode_ == 2u) || (v012_batch_wht_mode_ == 0u && B <= 8u));
+        const bool bf_use_w2   = !is_vq4_only && ((v012_batch_bf16_mode_ == 3u) ||
+                                                  (v012_batch_bf16_mode_ == 0u && p.max_rcnt >= 2u && p.max_rcnt <= 4u));
+        const bool bf_use_pv64 = !is_vq4_only && ((v012_batch_bf16_mode_ == 2u && p.max_rcnt >= 2u) ||
+                                                  (v012_batch_bf16_mode_ == 0u && p.max_rcnt >= 5u));
+        const uint32_t thr_tg  = is_vq4_only ? (use_w8 ? 256u : 128u) : (bf_use_w2 ? 64u : 128u);
+        uint32_t n_splits_grid = 1u;
+        uint32_t min_tiles32   = (thr_tg == 256u) ? 8u : 4u;
+        if (is_vq4_only) {
+            if (is_full) {
+                if (v011_batch_full_splits_ > 0u)      n_splits_grid = v011_batch_full_splits_;
+                else if (B == 1u)                      n_splits_grid = use_w8 ? 8u : 16u;
+                else if (B == 2u)                      n_splits_grid = use_w8 ? 4u : 8u;
+                else if (B <= 4u)                      n_splits_grid = use_w8 ? 2u : 4u;
+                else if (B <= 8u && !use_w8)           n_splits_grid = 2u;
+                else                                   n_splits_grid = 1u;
+            } else {
+                if (v011_batch_swa_splits_ > 0u)       n_splits_grid = v011_batch_swa_splits_;
+                else if (B == 1u)                      n_splits_grid = use_w8 ? 4u : 8u;
+                else if (B == 2u)                      n_splits_grid = 4u;
+                else if (B <= 4u)                      n_splits_grid = 2u;
+                else                                   n_splits_grid = 1u;
+            }
+        } else {
+            if (is_full) {
+                if (v011_batch_full_splits_ > 0u)      n_splits_grid = v011_batch_full_splits_;
+                else if (B == 1u)                      n_splits_grid = 16u;
+                else if (B == 2u)                      n_splits_grid = 8u;
+                else if (B <= 4u)                      n_splits_grid = 4u;
+                else if (B <= 8u)                      n_splits_grid = 2u;
+                else                                   n_splits_grid = 1u;
+            } else {
+                if (v011_batch_swa_splits_ > 0u)       n_splits_grid = v011_batch_swa_splits_;
+                else if (B == 1u)                      n_splits_grid = 8u;
+                else if (B == 2u)                      n_splits_grid = 4u;
+                else if (B <= 4u)                      n_splits_grid = 2u;
+                else                                   n_splits_grid = 1u;
+            }
+        }
+        if (v011_batch_min_tiles32_ > 0u) min_tiles32 = v011_batch_min_tiles32_;
+
+        ap.num_splits = n_splits_grid;
+        ap.pos0       = min_tiles32;
+
+        BufferView split_ml  = dummy_buf_.view();
+        BufferView split_acc = dummy_buf_.view();
+        BufferView ctr_view  = dummy_buf_.view();
+        if (n_splits_grid > 1u) {
+            const uint32_t alloc_nr  = (p.max_rcnt <= 4u) ? p.max_rcnt : 6u;
+            const uint64_t n_slots   = uint64_t(B) * alloc_nr * kNumQHeads * n_splits_grid;
+            const uint64_t ml_bytes  = align_up(n_slots * sizeof(float) * 2u);
+            const uint64_t acc_bytes = align_up(n_slots * kHeadDim * sizeof(float));
+            const uint64_t tot_bytes = ml_bytes + acc_bytes;
+            const uint32_t slot      = next_ring_slot(s);
+            BufferView base;
+            if (tot_bytes <= kRingSlotBytes) {
+                const uint64_t ws = alloc_ws_base(s, tot_bytes, slot);
+                base = scratch_slice(ws, tot_bytes);
+            } else {
+                base = alloc_split_kv_ring(s, tot_bytes);
+            }
+            split_ml  = base.slice(0, ml_bytes);
+            split_acc = base.slice(ml_bytes, acc_bytes);
+            const uint64_t ctr_bytes = std::max<uint64_t>(512ull, uint64_t(B) * kNumKVHeads * sizeof(uint32_t));
+            ctr_view  = ctr_slot_view(slot, 0, ctr_bytes);
+        }
+
+        const BufferView sk_bufs[18] = {
+            safe_view(p.q_raw), safe_view(p.r_raw), safe_view(p.gate), safe_view(p.sink),
+            safe_view(p.k_raw), safe_view(p.v_raw),
+            safe_view(p.k_taps), safe_view(p.v_taps),
+            safe_view(p.q_l2_scale), safe_view(p.rel_l2_scale), safe_view(p.rel_proj_t),
+            safe_view(p.k_sconv_w), safe_view(p.v_sconv_w),
+            safe_view(p.stream_descs),
+            safe_view(p.out_gated),
+            split_ml, split_acc, ctr_view,
+        };
+        const MetalPipeline& pl = is_vq4_only
+            ? (use_w8 ? pso_decode_whtq4_batch_v12_w8_[slot_mr] : pso_decode_whtq4_batch_v12_[slot_mr])
+            : (bf_use_w2 ? pso_decode_bf16_batch_v12_w2_[slot_mr]
+                         : (bf_use_pv64 ? pso_decode_bf16_batch_v12_w8_[slot_mr] : pso_decode_bf16_batch_v12_[slot_mr]));
+        s.dispatch_threadgroups(pl, kNumKVHeads, n_splits_grid, p.num_streams, thr_tg, 1u, 1u, sk_bufs, 18u, &ap, sizeof(ap));
+        return;
+    }
+
     const bool sk_eligible = v011_batch_splitk_opt_ && (p.num_streams <= 128u) &&
                              (is_quant ? (p.max_rcnt <= 1u || v010_wht_nax_opt_)
                                        : (p.max_rcnt != 2u || v010_bf16_batch_opt_));
@@ -3357,6 +3547,320 @@ void AttnDispatcher::encode_attn_prefill_nax(MetalCommandStream& s, const AttnPr
     }
 }
 
+bool AttnDispatcher::supports_batch_attn_prefill(const BatchAttnPrefillDispatch& p) const noexcept {
+    return p.streams != nullptr && p.num_streams > 0u && p.rel_on_the_fly && (p.ring_capacity >= 16u);
+}
+
+void AttnDispatcher::encode_attn_prefill_nax_batch(MetalCommandStream& s, const BatchAttnPrefillDispatch& p) {
+    if (!p.streams || p.num_streams == 0u) return;
+
+    const uint32_t H     = kNumQHeads;     // 24
+    const uint32_t Hk    = kNumKVHeads;    // 8
+    const uint32_t Dh    = kHeadDim;       // 128
+    const uint32_t d_rel = kDRel;          // 16
+    const uint32_t E_rel = kRelExtent;     // 1024
+    const bool     is_full = p.is_full_visit;
+    const uint32_t window  = is_full ? 0u : kSlidingWindow;
+
+    uint32_t total_rows = 0u;
+    for (uint32_t b = 0u; b < p.num_streams; ++b) {
+        if (p.streams[b].num_tokens > 0u) {
+            total_rows = std::max(total_rows, p.streams[b].row_off + p.streams[b].num_tokens);
+        }
+    }
+    if (total_rows == 0u) return;
+
+    const bool interleaved_pq = (total_rows > 1u) && p.r_raw.buffer == p.q_raw.buffer &&
+                                (p.r_raw.offset > p.q_raw.offset) &&
+                                ((p.r_raw.offset - p.q_raw.offset) == uint64_t(H * Dh) * sizeof(uint16_t));
+    const uint32_t nq_stride = interleaved_pq
+        ? std::max(H * Dh, uint32_t(p.q_raw.size / (uint64_t(total_rows) * sizeof(uint16_t))))
+        : (H * Dh);
+    const bool interleaved_kv = (total_rows > 1u) && interleaved_pq && p.k_raw.buffer == p.q_raw.buffer &&
+                                p.k_raw.offset > p.q_raw.offset;
+    const uint32_t pkv_stride  = interleaved_kv ? nq_stride : (Hk * Dh);
+    const uint32_t r_stride    = interleaved_pq ? nq_stride : (H * d_rel);
+    const uint32_t sink_stride = interleaved_pq ? nq_stride : H;
+
+    auto run_single_stream = [&](uint32_t b) {
+        const BatchPrefillStreamInput& st = p.streams[b];
+        if (st.num_tokens == 0u) return;
+        const uint64_t roff = st.row_off;
+        const uint64_t rcnt = st.num_tokens;
+        AttnPrefillNaxDispatch ap{};
+        ap.q_raw          = p.q_raw.slice(roff * nq_stride * sizeof(uint16_t), rcnt * nq_stride * sizeof(uint16_t));
+        ap.r_raw          = p.r_raw.slice(roff * r_stride * sizeof(uint16_t), rcnt * r_stride * sizeof(uint16_t));
+        ap.gate           = p.gate.slice(roff * nq_stride * sizeof(uint16_t), rcnt * nq_stride * sizeof(uint16_t));
+        ap.sink           = p.sink.slice(roff * sink_stride * sizeof(uint16_t), rcnt * sink_stride * sizeof(uint16_t));
+        ap.k_raw          = p.k_raw.slice(roff * pkv_stride * sizeof(uint16_t), rcnt * pkv_stride * sizeof(uint16_t));
+        ap.v_raw          = p.v_raw.slice(roff * pkv_stride * sizeof(uint16_t), rcnt * pkv_stride * sizeof(uint16_t));
+        ap.k_taps         = p.k_taps.valid()
+                                ? p.k_taps.slice(roff * Hk * 4ull * sizeof(uint16_t), rcnt * Hk * 4ull * sizeof(uint16_t))
+                                : BufferView{};
+        ap.v_taps         = p.v_taps.valid()
+                                ? p.v_taps.slice(roff * Hk * 4ull * sizeof(uint16_t), rcnt * Hk * 4ull * sizeof(uint16_t))
+                                : BufferView{};
+        ap.q_l2_scale     = p.q_l2_scale;
+        ap.rel_l2_scale   = p.rel_l2_scale;
+        ap.rel_proj_t     = p.rel_proj_t;
+        ap.k_sconv_w      = p.k_sconv_w;
+        ap.v_sconv_w      = p.v_sconv_w;
+        ap.conv_ring_k    = st.conv_ring_k;
+        ap.conv_ring_v    = st.conv_ring_v;
+        ap.kv_cache_k     = st.kv_cache_k;
+        ap.kv_cache_v     = st.kv_cache_v;
+        ap.kv_scales_k    = st.kv_scales_k;
+        ap.kv_scales_v    = st.kv_scales_v;
+        ap.kv_hot_bf16    = st.kv_hot_bf16;
+        ap.page_table     = st.page_table;
+        ap.out_gated      = p.out_gated.slice(roff * H * Dh * sizeof(uint16_t), rcnt * H * Dh * sizeof(uint16_t));
+        ap.scratch        = BufferView{};
+        ap.visit_idx      = p.visit_idx;
+        ap.pos0           = st.pos0;
+        ap.num_tokens     = st.num_tokens;
+        ap.ring_capacity  = p.ring_capacity;
+        ap.page_tokens    = p.page_tokens;
+        ap.kv_dtype       = p.kv_dtype;
+        ap.is_full_visit  = is_full;
+        ap.int8_qk        = p.int8_qk;
+        ap.rel_on_the_fly = p.rel_on_the_fly;
+        encode_attn_prefill_nax(s, ap);
+    };
+
+    static const uint32_t kAutoInt8MinKv = []() -> uint32_t {
+        const char* e = std::getenv("DYNAMO_AUTO_INT8_QK_MIN_KV");
+        return e ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 4096u;
+    }();
+    static const bool kForceSwaStage     = (std::getenv("DYNAMO_FORCE_SWA_STAGE") != nullptr);
+    static const bool kDisableDirectAttn = (std::getenv("DYNAMO_DISABLE_DIRECT_ATTN") != nullptr);
+
+    const bool packed_global_ok = v012_packed_prefill_opt_ && v070_prefill_opt_ && v060_opt_ &&
+                                  (v070_swa_mode_ == 0) && !kForceSwaStage && !kDisableDirectAttn &&
+                                  p.rel_on_the_fly && (p.ring_capacity >= 16u) &&
+                                  (p.kv_dtype == KVDtype::BF16 || v090_attn_opt_) &&
+                                  batch_pf_meta_buf_.host_ptr != nullptr;
+
+    std::vector<uint32_t> packed_idx;
+    std::vector<uint32_t> fallback_idx;
+    packed_idx.reserve(p.num_streams);
+    fallback_idx.reserve(p.num_streams);
+
+    uint32_t tot_qt_accum = 0u;
+    for (uint32_t b = 0u; b < p.num_streams; ++b) {
+        const BatchPrefillStreamInput& st = p.streams[b];
+        if (st.num_tokens == 0u) continue;
+        const uint32_t lo_vis_b = (!is_full && window > 0u && st.pos0 + 1u > window)
+                                      ? (st.pos0 + 1u - window) : 0u;
+        const uint32_t total_keys_b = (st.pos0 + st.num_tokens) - lo_vis_b;
+        const bool use_int8_b = p.int8_qk || (is_full && kAutoInt8MinKv > 0u && total_keys_b >= kAutoInt8MinKv && st.num_tokens >= 320u);
+        const uint32_t qt_b = ceil_div(st.num_tokens, 32u);
+        const bool stream_ok = packed_global_ok && !use_int8_b &&
+                               (!is_full || (st.pos0 + st.num_tokens <= 3072u)) &&
+                               (packed_idx.size() < 64u) &&
+                               (tot_qt_accum + qt_b <= kBatchPfMetaMaxQTile);
+        if (stream_ok) {
+            packed_idx.push_back(b);
+            tot_qt_accum += qt_b;
+        } else {
+            fallback_idx.push_back(b);
+        }
+    }
+
+    if (packed_idx.size() < 2u) {
+        for (uint32_t b = 0u; b < p.num_streams; ++b) {
+            run_single_stream(b);
+        }
+        return;
+    }
+
+    const uint32_t B_p = static_cast<uint32_t>(packed_idx.size());
+    const uint32_t meta_slot = (batch_pf_meta_cursor_++) & uint32_t(kBatchPfMetaSlots - 1ull);
+    const uint64_t slot_off  = uint64_t(meta_slot) * kBatchPfMetaSlotBytes;
+    auto* descs_ptr = reinterpret_cast<attn_abi::BatchPrefillStreamDesc*>(
+        static_cast<uint8_t*>(batch_pf_meta_buf_.host_ptr) + slot_off);
+    auto* qmap_ptr = reinterpret_cast<uint32_t*>(
+        static_cast<uint8_t*>(batch_pf_meta_buf_.host_ptr) + slot_off + kBatchPfMetaDescBytes);
+
+    struct QTileEntry {
+        uint32_t pi;
+        uint32_t qb;
+        uint32_t work_keys;
+        uint32_t end_row;
+    };
+    std::vector<QTileEntry> qtiles;
+    qtiles.reserve(tot_qt_accum);
+
+    uint32_t tot_tpad         = 0u;
+    uint32_t tot_kv_stage     = 0u;
+    uint32_t max_pro_rows     = 0u;
+    uint32_t max_write_blocks = 0u;
+    bool     any_deferred_kv  = false;
+
+    for (uint32_t pi = 0u; pi < B_p; ++pi) {
+        const BatchPrefillStreamInput& st = p.streams[packed_idx[pi]];
+        const uint32_t T_b        = st.num_tokens;
+        const uint32_t qt_b       = ceil_div(T_b, 32u);
+        const uint32_t t_pad_b    = qt_b * 32u;
+        const uint32_t lo_vis_b   = (!is_full && window > 0u && st.pos0 + 1u > window)
+                                        ? (st.pos0 + 1u - window) : 0u;
+        const uint32_t kbase_b    = lo_vis_b & ~31u;
+        const uint32_t n_hist_b   = st.pos0 - kbase_b;
+        const uint32_t n_kv_b     = ((n_hist_b + T_b) + 31u) & ~31u;
+        const uint32_t kv_cur_pad = n_kv_b - n_hist_b;
+        const bool     has_hot_b  = st.kv_hot_bf16.valid() && (p.kv_dtype != KVDtype::BF16);
+        const bool     fuse_kv_b  = (st.pos0 == 0u);
+
+        attn_abi::BatchPrefillStreamDesc d{};
+        d.conv_ring_k = safe_view(st.conv_ring_k).gpu_addr;
+        d.conv_ring_v = safe_view(st.conv_ring_v).gpu_addr;
+        d.kv_cache_k  = safe_view(st.kv_cache_k).gpu_addr;
+        d.kv_cache_v  = safe_view(st.kv_cache_v).gpu_addr;
+        d.kv_scales_k = safe_view(st.kv_scales_k).gpu_addr;
+        d.kv_scales_v = safe_view(st.kv_scales_v).gpu_addr;
+        d.kv_hot_bf16 = safe_view(st.kv_hot_bf16).gpu_addr;
+        d.page_table  = safe_view(st.page_table).gpu_addr;
+        d.pos0        = st.pos0;
+        d.row_off     = st.row_off;
+        d.num_tokens  = T_b;
+        d.t_pad       = t_pad_b;
+        d.q_off_tok   = tot_tpad;
+        d.kv_off_tok  = tot_kv_stage;
+        d.n_kv_stage  = n_kv_b;
+        d.kbase       = kbase_b;
+        d.lo_vis      = lo_vis_b;
+        d.flags       = (fuse_kv_b ? 1u : 0u) | (has_hot_b ? 2u : 0u);
+        descs_ptr[pi] = d;
+
+        tot_tpad     += t_pad_b;
+        tot_kv_stage += n_kv_b;
+        max_pro_rows  = std::max(max_pro_rows, std::max(std::max(t_pad_b, n_hist_b), kv_cur_pad));
+
+        if (!fuse_kv_b) {
+            any_deferred_kv = true;
+            const uint32_t kv_start   = (!is_full && T_b > p.ring_capacity) ? (T_b - p.ring_capacity) : 0u;
+            const uint32_t ring_start = (T_b > kConvRingRows) ? (T_b - kConvRingRows) : 0u;
+            const bool     hot_head   = has_hot_b && (st.pos0 < 4u);
+            const uint32_t t_base     = hot_head ? 0u : std::min(kv_start, ring_start);
+            max_write_blocks          = std::max(max_write_blocks, ceil_div(T_b - t_base, 4u));
+        }
+
+        for (uint32_t qb = 0u; qb < qt_b; ++qb) {
+            const uint32_t end_row   = st.pos0 + std::min(T_b, (qb + 1u) * 32u);
+            const uint32_t work_keys = is_full ? end_row : std::min(window, end_row);
+            qtiles.push_back(QTileEntry{pi, qb, work_keys, end_row});
+        }
+    }
+
+    // Stream-grouped descending work buckets -> L2-shares K/V across adjacent Q-tiles of the same stream
+    // while still launching heaviest causal buckets first across all packed streams!
+    std::sort(qtiles.begin(), qtiles.end(), [](const QTileEntry& a, const QTileEntry& b) {
+        const uint32_t ba = a.work_keys >> 8u;
+        const uint32_t bb = b.work_keys >> 8u;
+        if (ba != bb)                   return ba > bb;
+        if (a.pi != b.pi)               return a.pi < b.pi;
+        return a.qb > b.qb;
+    });
+    const uint32_t tot_qt = static_cast<uint32_t>(qtiles.size());
+    for (uint32_t i = 0u; i < tot_qt; ++i) {
+        qmap_ptr[i * 2u + 0u] = qtiles[i].pi;
+        qmap_ptr[i * 2u + 1u] = qtiles[i].qb;
+    }
+
+    const BufferView descs_view = batch_pf_meta_buf_.view(slot_off, uint64_t(B_p) * sizeof(attn_abi::BatchPrefillStreamDesc));
+    const BufferView qmap_view  = batch_pf_meta_buf_.view(slot_off + kBatchPfMetaDescBytes, uint64_t(tot_qt) * 8ull);
+
+    const uint64_t q_bytes    = align_up(uint64_t(H)  * tot_tpad     * Dh    * sizeof(uint16_t));
+    const uint64_t r_bytes    = align_up(uint64_t(H)  * tot_tpad     * d_rel * sizeof(uint16_t));
+    const uint64_t kv_bytes   = align_up(uint64_t(Hk) * tot_kv_stage * Dh    * sizeof(uint16_t));
+    const uint64_t need_bytes = q_bytes + r_bytes + kv_bytes * 2u;
+    const bool     use_caller_ws = p.scratch.valid() && (p.scratch.size >= need_bytes);
+    const uint64_t ws_base       = use_caller_ws ? 0ull : alloc_ws_base(s, need_bytes, next_ring_slot(s));
+    auto slice_ws = [&](uint64_t& off, uint64_t bytes) -> BufferView {
+        BufferView v = use_caller_ws ? p.scratch.slice(off, bytes) : scratch_slice(ws_base + off, bytes);
+        off += bytes;
+        return v;
+    };
+    uint64_t ws_off = 0ull;
+    BufferView q_proc = slice_ws(ws_off, q_bytes);
+    BufferView r_proc = slice_ws(ws_off, r_bytes);
+    BufferView k_proc = slice_ws(ws_off, kv_bytes);
+    BufferView v_proc = slice_ws(ws_off, kv_bytes);
+
+    attn_abi::AttnPrefillParams ap{};
+    ap.T           = tot_tpad;
+    ap.H           = H;
+    ap.Hk          = Hk;
+    ap.Dh          = Dh;
+    ap.d_rel       = d_rel;
+    ap.E_rel       = E_rel;
+    ap.window      = window;
+    ap.ring_cap    = p.ring_capacity;
+    ap.page_tokens = p.page_tokens;
+    ap.conv_rr     = kConvRingRows;
+    ap.pos0        = B_p;
+    ap.flags       = (is_full ? 1u : 0u) |
+                     4u |
+                     (!is_full ? 8u : 0u) |
+                     16u |
+                     (interleaved_pq ? 128u : 0u);
+    ap.kv_dtype    = static_cast<uint32_t>(p.kv_dtype);
+    ap.n_kv_stage  = tot_kv_stage;
+    ap.kbase       = 0u;
+    ap.lo_vis      = 0u;
+    ap.num_kt      = tot_qt;
+    ap.tau_floor   = kLogScalingNFloor;
+    ap.qk_clip     = kQkL2Clip;
+    ap.rel_clip    = kRelL2Clip;
+    ap.eps         = kRmsNormEps;
+    ap.src_eps     = kSrcEps;
+    ap.scale       = kAttnScale;
+    ap.cscale      = is_full ? kConvScaleDyn : kConvScaleStatic;
+    ap.tau_alpha   = kLogScalingAlpha;
+    ap.nq_stride   = nq_stride;
+    ap.pkv_stride  = pkv_stride;
+    ap.n_red_splits = 1u;
+
+    // Step 1: 1 Packed Prologue across ALL B_p streams (fuses pos0==0 kv_write & pos0>0 hist staging!)
+    {
+        const BufferView pro_bufs[15] = {
+            safe_view(p.q_raw), safe_view(p.r_raw), safe_view(p.k_raw), safe_view(p.v_raw),
+            safe_view(p.k_taps), safe_view(p.v_taps), safe_view(p.q_l2_scale), safe_view(p.rel_l2_scale),
+            safe_view(p.k_sconv_w), safe_view(p.v_sconv_w),
+            descs_view, q_proc, r_proc, k_proc, v_proc,
+        };
+        s.dispatch_threadgroups(pso_prefill_prologue_batch_v12_, H + Hk, ceil_div(max_pro_rows, 8u), B_p,
+                                256u, 1u, 1u, pro_bufs, 15u, &ap, sizeof(ap));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+    }
+
+    // Step 2: 1 Packed 6-Warp FlashAttention across ALL B_p streams (descending causal Q-tile map!)
+    {
+        const BufferView att_bufs[10] = {
+            q_proc, r_proc, safe_view(p.rel_proj_t), safe_view(p.sink), safe_view(p.gate),
+            k_proc, v_proc, descs_view, qmap_view, safe_view(p.out_gated),
+        };
+        const MetalPipeline& pl = is_full ? pso_prefill_full_batch_v12_ : pso_prefill_swa_batch_v12_;
+        s.dispatch_threadgroups(pl, tot_qt, Hk, 1u, 192u, 1u, 1u, att_bufs, 10u, &ap, sizeof(ap));
+    }
+
+    // Step 3: Overlapped Packed Deferred KV Write (ONLY when any stream has pos0 > 0; NO barrier vs Step 2!)
+    if (any_deferred_kv && max_write_blocks > 0u) {
+        const BufferView kvw_bufs[5] = {
+            k_proc, v_proc, safe_view(p.k_raw), safe_view(p.v_raw), descs_view,
+        };
+        s.dispatch_threadgroups(pso_prefill_kv_write_batch_v12_, max_write_blocks, Hk, B_p,
+                                128u, 1u, 1u, kvw_bufs, 5u, &ap, sizeof(ap));
+    }
+
+    // Run any ineligible streams (e.g., long Full INT8-QK > 3072) via single-stream fallback.
+    if (!fallback_idx.empty()) {
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+        for (uint32_t b : fallback_idx) {
+            run_single_stream(b);
+        }
+    }
+}
+
 void AttnDispatcher::encode_route_par(MetalCommandStream& s, uint32_t slot, const attn_abi::RouterNormParams& rp_in,
                                       uint32_t rows, const BufferView& mlp_in, const BufferView& router_w,
                                       const BufferView& router_bias, const BufferView& ids, const BufferView& wts,
@@ -3436,7 +3940,8 @@ void AttnDispatcher::encode_wo_postnorm_route(MetalCommandStream& s, const WoPos
     if (!kWoLegacy && R >= 2u && R <= 16u && (p.wo.exact_rows || R < 8u) &&
         supports_fast_gemv_quant(rp.wo_quant) && (!p.looped_pass || loop_par)) {
         const bool is_nv = (rp.wo_quant == 1u || rp.wo_quant == 6u);
-        rp.n_wo_tgs = is_nv ? ceil_div(D, 16u) : ceil_div(D, 8u);
+        const bool use_wo_v12 = v012_r8_loop_opt_ && (!p.wo.fuse_gate);
+        rp.n_wo_tgs = is_nv ? ceil_div(D, 16u) : ((use_wo_v12 && R > 4u) ? ceil_div(D, 4u) : ceil_div(D, 8u));
         const bool want_union = p.out_union_table.valid() || p.out_indirect_grid.valid();
         rp.flags = (p.wo.fuse_gate ? 1u : 0u) |
                    (p.is_block_first ? 2u : 0u) |
@@ -3453,8 +3958,10 @@ void AttnDispatcher::encode_wo_postnorm_route(MetalCommandStream& s, const WoPos
             safe_view(p.attn_sconv_w), safe_view(p.attn_conv_ring),
             safe_view(p.wo.out_proj), safe_view(p.out_attn_conv),
         };
-        s.dispatch_threadgroups((R <= 4u) ? pso_wo_postnorm_m4_[w_slot] : pso_wo_postnorm_m8_[w_slot],
-                                rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
+        const MetalPipeline& wo_pso = (R <= 4u)
+            ? (use_wo_v12 ? pso_wo_postnorm_m4_nogate_[w_slot] : pso_wo_postnorm_m4_[w_slot])
+            : (use_wo_v12 ? pso_wo_postnorm_m8_nogate_[w_slot] : pso_wo_postnorm_m8_[w_slot]);
+        s.dispatch_threadgroups(wo_pso, rp.n_wo_tgs, 1, 1, 128, 1, 1, wbufs, 9, &rp, sizeof(rp));
         s.stage_barrier(StageBarrier::DispatchToDispatch);
 
         attn_abi::RouterNormParams rp1 = rp;
@@ -3529,7 +4036,14 @@ void AttnDispatcher::encode_wo_postnorm_route(MetalCommandStream& s, const WoPos
             safe_view(p.out_union_table), safe_view(p.out_indirect_grid),
             route_logits_slot_view(slot), ctr_slot_view(slot, 1024, 64),
         };
-        s.dispatch_threadgroups(pso_norm_route_from_y_m1_, 32u, 1, 1, v080_r8_loop_opt_ ? 128 : 256, 1, 1, nrbufs, 12, &rp1, sizeof(rp1));
+        const bool use_nr_mr = v012_r8_loop_opt_ && v080_r8_loop_opt_ && ((D & 7u) == 0u);
+        if (use_nr_mr) {
+            s.dispatch_threadgroups(pso_norm_route_from_y_mr_,
+                                    ceil_div(rp1.E, 8u), 1, 1, 256, 1, 1, nrbufs, 12, &rp1, sizeof(rp1));
+        } else {
+            s.dispatch_threadgroups(pso_norm_route_from_y_m1_,
+                                    32u, 1, 1, v080_r8_loop_opt_ ? 128 : 256, 1, 1, nrbufs, 12, &rp1, sizeof(rp1));
+        }
         return;
     }
 
@@ -3955,7 +4469,11 @@ void AttnDispatcher::encode_wo_postnorm_route(MetalCommandStream& s, const WoPos
     const bool use_loop_par = loop_par && !loop_nax;
     const bool use_v060 = v060_opt_ && (R > 16u) && (!p.wo.exact_rows) && ((!p.looped_pass) || loop_nax);
     const bool use_v080_loop = use_v060 && loop_nax && v080_prefill_loop_opt_ && ((D & 63u) == 0u);
-    const uint32_t v080_wo_bt = use_v080_loop ? std::min<uint32_t>(R, v080_chunk_s1_) : R;
+    const uint32_t v080_wo_bt = use_v080_loop
+        ? ((v012_prefill_chunk_opt_ && v080_chunk_s1_ == 4096u)
+               ? ((R <= 6144u) ? R : std::min<uint32_t>(R, (ceil_div(R, ceil_div(R, 6144u)) + 63u) & ~63u))
+               : std::min<uint32_t>(R, v080_chunk_s1_))
+        : R;
     const uint64_t dest_need  = (p.looped_pass && !use_v080_loop) ? align_up(uint64_t(R) * D * sizeof(float)) : 0;
     const uint64_t rt_need    = (R > 16u && !use_v060) ? align_up(uint64_t(R) * kNumExperts * sizeof(float)) : 0;
     const bool fuse_pair_nax = loop_nax && !use_v060 && (R <= kLoopNaxChunkRows);
@@ -4442,7 +4960,9 @@ void AttnDispatcher::encode_mix_route_fused(MetalCommandStream& s, const MixRout
             return;
         }
         if (v080_prefill_loop_opt_ && ((D & 63u) == 0u)) {
-            const uint32_t v4_bt  = std::min<uint32_t>(T, v080_chunk_s1_);
+            const uint32_t v4_bt  = (v012_prefill_chunk_opt_ && v080_chunk_s1_ == 4096u)
+                ? ((T <= 6144u) ? T : std::min<uint32_t>(T, (ceil_div(T, ceil_div(T, 6144u)) + 63u) & ~63u))
+                : std::min<uint32_t>(T, v080_chunk_s1_);
             const uint32_t d_rows = v080_chunk_pre_ ? v4_bt : T;
             const uint64_t dest_uh_b = align_up(uint64_t(d_rows) * D * sizeof(uint16_t));
             const uint64_t inv_wd_b  = align_up(uint64_t(d_rows) * sizeof(float));
@@ -4740,7 +5260,10 @@ void AttnDispatcher::encode_conv_next_mix_fused(MetalCommandStream& s, const Con
             return;
         }
         if (v080_prefill_loop_opt_ && ((D & 63u) == 0u)) {
-            const uint32_t v4_bt  = std::min<uint32_t>(T, (Q_next > 1u) ? v080_chunk_s3_sd3_ : v080_chunk_s3_sd1_);
+            const uint32_t cfg_bt = (Q_next > 1u) ? v080_chunk_s3_sd3_ : v080_chunk_s3_sd1_;
+            const uint32_t v4_bt  = (v012_prefill_chunk_opt_ && cfg_bt == 2048u)
+                ? ((T <= 2400u) ? T : std::min<uint32_t>(T, (ceil_div(T, ceil_div(T, 2400u)) + 63u) & ~63u))
+                : std::min<uint32_t>(T, cfg_bt);
             const uint32_t d_rows = v080_chunk_pre_ ? v4_bt : T;
             const uint64_t dest_uh_b = align_up(uint64_t(Q_next) * d_rows * D * sizeof(uint16_t));
             const uint64_t inv_wd_b  = align_up(uint64_t(Q_next) * d_rows * sizeof(float));
