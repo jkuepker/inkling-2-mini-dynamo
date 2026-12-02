@@ -479,6 +479,11 @@ private:
     MetalPipeline pl_v011_pcn_ss_nvfp4_simt_m8_;
     MetalPipeline pl_v011_qk_rope_batch_;
     bool          has_v011_df_opt_    = false;
+    // v0.12.0 DFlash2 kernels (Section 17)
+    MetalPipeline pl_v012_ln_kp_int8_6sg_bk384_half_;
+    MetalPipeline pl_v012_top16_s2_remap_cand_batch_;
+    MetalPipeline pl_v012_concat_fc_int8_m64_;
+    bool          has_v012_df_opt_    = false;
     MetalPipeline pl_concat_fc_int8_ss_;
     MetalPipeline pl_ingest_kv_norm_rope_all5_nvfp4_h16_;
     MetalPipeline pl_ingest_kv_norm_proj_all5_nvfp4_h16_;
