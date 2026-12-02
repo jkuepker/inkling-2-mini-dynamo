@@ -544,6 +544,10 @@ private:
     // v0.15.0 Fast-Batch R=17..64 (B=16) uint4 + 1-pass Q=3 pipelines
     MetalPipeline pl_v015_conv_next_mix_slim_u4_;
     MetalPipeline pl_v015_loop_norm_288_f32_u4_;
+    // v0.16.0 Fast-Batch R=16..64 (B=16) 1-pass uint4 MixRoute pipeline
+    MetalPipeline pl_v016_mix_route_part_slim_u4_;
+    // v0.16.0 Packed Prefill looped MixRoute strict 0-bit-diff pipeline
+    MetalPipeline pl_v016_pk_loop_full_route_msgu_;
     MetalBuffer   ctrl_bf16_buf_;
     struct CachedCtrlViews {
         QuantWeightView down;
@@ -557,11 +561,13 @@ private:
     bool          has_v012_packed_opt_        = false;
     bool          has_v013_packed_fuse_       = false;
     bool          has_v014_packed_opt_        = false;
+    bool          has_v016_packed_opt_        = false;
     bool          has_batch_v011_opt_         = false;
     bool          has_batch_v012_opt_         = false;
     bool          has_v013_batch_opt_         = false;
     bool          has_v014_batch_opt_         = false;
     bool          has_v015_batch_opt_         = false;
+    bool          has_v016_batch_opt_         = false;
     bool          has_ctrl_bf16_cache_        = false;
     bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;
@@ -752,6 +758,7 @@ private:
                                   std::vector<bool>& slot_used);
     void flush_deferred_emits();
     void capture_pending_snapshot_locked(ActiveSequence& seq);
+    void ensure_sam_ingested_locked(ActiveSequence& seq);
 
     struct DeferredEmit {
         TokenCallback        cb;

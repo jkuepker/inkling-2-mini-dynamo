@@ -1210,6 +1210,11 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         device.get_pipeline("dflash_v015_concat_fc_int8_t32x64w2_batch", &pl_v015_concat_fc_int8_t32x64w2_batch_).ok() &&
         device.get_pipeline("dflash_v015_linear_nax_int8_t32x64w2_swz", &pl_v015_linear_nax_int8_t32x64w2_swz_).ok() &&
         device.get_pipeline("dflash_v015_write_kv_1layer_batch_large", &pl_v015_write_kv_1layer_batch_large_).ok();
+    has_v016_large_batch_ingest_ =
+        has_v015_large_batch_ingest_ &&
+        device.get_pipeline("dflash_v016_concat_fc_int8_t32x128w4_esg", &pl_v016_concat_fc_int8_t32x128w4_esg_).ok() &&
+        device.get_pipeline("dflash_v016_rmsnorm_rope_bf16", &pl_v016_rmsnorm_rope_bf16_).ok() &&
+        device.get_pipeline("dflash_v016_kv_fused_all5_t32x128w4_esg_rc", &pl_v016_kv_fused_all5_t32x128w4_esg_rc_).ok();
     has_v015_df_opt_ =
         has_v014_df_opt_ &&
         device.get_pipeline("dflash_v015_ln_kp_int8_8sg_bk768", &pl_v015_ln_kp_int8_8sg_bk768_).ok() &&
@@ -1217,6 +1222,10 @@ Status DFlash2Drafter::load_and_init(const std::string& model_dir,
         device.get_pipeline("dflash_v015_swiglu_nvfp4_m32_k2", &pl_v015_swiglu_nvfp4_m32_k2_).ok() &&
         device.get_pipeline("dflash_v015_attn_single_nax_q16_v2_3tg_half", &pl_v015_attn_single_q16_v2_3tg_half_).ok() &&
         device.get_pipeline("dflash_v015_attn_fused_nax_q16_v2_3tg_half", &pl_v015_attn_fused_q16_v2_3tg_half_).ok();
+    has_v016_df_opt_ =
+        has_v015_df_opt_ &&
+        device.get_pipeline("dflash_v016_pcn_ss_nvfp4_simt_m8_lg8_u4", &pl_v016_pcn_ss_nvfp4_simt_m8_lg8_u4_).ok() &&
+        device.get_pipeline("dspark_v016_unembed_fp8_simt_m8_1r_u4", &pl_v016_unembed_fp8_simt_m8_1r_u4_).ok();
     auto fallback_prec = [&](DFlashWeightPrec& p) {
         if (p == DFlashWeightPrec::NVFP4_G16 && !has_nvfp4_body_) {
             p = DFlashWeightPrec::INT8;
@@ -2160,6 +2169,11 @@ void DFlash2Drafter::encode_ingest_batch_large(MetalCommandStream& s, const DFla
     lp.eps          = cfg_.rms_norm_eps;
     lp.rope_theta   = cfg_.rope_theta;
 
+    const char* no_v016_ing_env = std::getenv("DYNAMO_NO_V016_INGEST_OPT");
+    const bool  use_v016_ing    = has_v016_large_batch_ingest_ && cfg_.num_layers == 5u && cfg_.head_dim == 128u &&
+                                  !(no_v016_ing_env != nullptr && no_v016_ing_env[0] != '\0' &&
+                                    std::strcmp(no_v016_ing_env, "0") != 0);
+
     uint32_t act_slots[16]{};
     uint32_t B_act = 0u;
     uint32_t total_rows = 0u;
@@ -2184,22 +2198,53 @@ void DFlash2Drafter::encode_ingest_batch_large(MetalCommandStream& s, const DFla
     lp.total_rows    = total_rows;
     lp.total_m_tiles = total_tiles;
 
-    // 1. Batched per-stream tile-aligned 4-TG/core 32-acc static-slice concat+fc INT8 NAX (reads fc_w 1x!)
+    // 1. Batched per-stream tile-aligned concat+fc INT8 NAX (reads fc_w 1x!)
     const BufferView fbufs[7] = {
         p.tap_bufs[0], p.tap_bufs[1], p.tap_bufs[2], p.tap_bufs[3],
         fc_w_.view(), fc_sc_.view(), scratch_h_ctx_.view(),
     };
-    s.dispatch_threadgroups(pl_v015_concat_fc_int8_t32x64w2_batch_, ceil_div(H, 64u), total_tiles, 1u,
-                            64u, 1u, 1u, fbufs, 7u, &lp, sizeof(lp));
+    if (use_v016_ing) {
+        s.dispatch_threadgroups(pl_v016_concat_fc_int8_t32x128w4_esg_, ceil_div(H, 128u), total_tiles, 1u,
+                                128u, 1u, 1u, fbufs, 7u, &lp, sizeof(lp));
+    } else {
+        s.dispatch_threadgroups(pl_v015_concat_fc_int8_t32x64w2_batch_, ceil_div(H, 64u), total_tiles, 1u,
+                                64u, 1u, 1u, fbufs, 7u, &lp, sizeof(lp));
+    }
     s.stage_barrier(StageBarrier::DispatchToDispatch);
 
-    // 2. Hidden RMSNorm in-place across all total_rows
-    DFlashNormParams np{total_rows, H, 0u, cfg_.rms_norm_eps, 0u, 0u, 0u, 0u};
-    const BufferView nbufs[3] = {scratch_h_ctx_.view(), hidden_norm_w_.view(), scratch_h_ctx_.view()};
-    s.dispatch_threadgroups(pl_rmsnorm_, total_rows, 1u, 1u, 256u, 1u, 1u, nbufs, 3u, &np, sizeof(np));
+    // 2. Hidden RMSNorm in-place across all total_rows (+ 1x RoPE cos/sin table precompute in v0.16.0!)
+    if (use_v016_ing) {
+        const BufferView nbufs[4] = {
+            scratch_h_ctx_.view(), hidden_norm_w_.view(), scratch_h_ctx_.view(), scratch_kv_ingest_.view(),
+        };
+        s.dispatch_threadgroups(pl_v016_rmsnorm_rope_bf16_, total_rows, 1u, 1u,
+                                256u, 1u, 1u, nbufs, 4u, &lp, sizeof(lp));
+    } else {
+        DFlashNormParams np{total_rows, H, 0u, cfg_.rms_norm_eps, 0u, 0u, 0u, 0u};
+        const BufferView nbufs[3] = {scratch_h_ctx_.view(), hidden_norm_w_.view(), scratch_h_ctx_.view()};
+        s.dispatch_threadgroups(pl_rmsnorm_, total_rows, 1u, 1u, 256u, 1u, 1u, nbufs, 3u, &np, sizeof(np));
+    }
     s.stage_barrier(StageBarrier::DispatchToDispatch);
 
-    // 3. Layer-pipelined L2-hot K/V INT8 NAX + zero-barrier scatter K-Norm+RoPE+V write (12d total, 19.9 MB scratch!)
+    // 3. Fused 1-dispatch all-5-layers KV INT8 NAX + inline K-Norm + cached RoPE + coalesced V scatter (12d -> 3d, 0-bit-diff!)
+    if (use_v016_ing) {
+        BufferView kvbufs[25];
+        kvbufs[0] = scratch_h_ctx_.view();
+        kvbufs[1] = ingest_kv_w_.view();
+        kvbufs[2] = ingest_kv_sc_.view();
+        kvbufs[3] = scratch_kv_ingest_.view();
+        for (uint32_t l = 0u; l < 5u; ++l) kvbufs[4u + l] = layers_[l].k_norm.view();
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            kvbufs[9u + b] = kv_slots_[act_slots[(b < B_act) ? b : 0u]].kv_slab.view();
+        }
+        const uint32_t n_tiles = cfg_.num_layers * 2u * cfg_.num_kv_heads; // 80
+        s.dispatch_threadgroups(pl_v016_kv_fused_all5_t32x128w4_esg_rc_, n_tiles, ceil_div(total_rows, 32u), 1u,
+                                128u, 1u, 1u, kvbufs, 25u, &lp, sizeof(lp));
+        s.stage_barrier(StageBarrier::DispatchToDispatch);
+        return;
+    }
+
+    // Legacy v0.15.0: Layer-pipelined L2-hot K/V INT8 NAX + zero-barrier scatter K-Norm+RoPE+V write (12d total)
     const uint32_t kv2 = 2u * kv_dim;
     for (uint32_t l = 0u; l < cfg_.num_layers; ++l) {
         DFlashLinearParams linp{total_rows, kv2, H, 1u, 0u, 0u, l * kv2, 0u};
@@ -2812,7 +2857,16 @@ void DFlash2Drafter::encode_unembed_head(MetalCommandStream& s,
             const char* no_v014_h = std::getenv("DYNAMO_NO_V014_DFLASH_OPT");
             const bool v014_h_on  = v013_h_on && has_v014_df_opt_ &&
                                     !(no_v014_h != nullptr && no_v014_h[0] != '\0' && std::strcmp(no_v014_h, "0") != 0);
-            if (v014_h_on && up.M <= 8u && (up.K % 128u) == 0u) {
+            const char* no_v015_h = std::getenv("DYNAMO_NO_V015_DFLASH_OPT");
+            const bool v015_h_on  = v014_h_on && has_v015_df_opt_ &&
+                                    !(no_v015_h != nullptr && no_v015_h[0] != '\0' && std::strcmp(no_v015_h, "0") != 0);
+            const char* no_v016_h = std::getenv("DYNAMO_NO_V016_DFLASH_OPT");
+            const bool v016_h_on  = v015_h_on && has_v016_df_opt_ &&
+                                    !(no_v016_h != nullptr && no_v016_h[0] != '\0' && std::strcmp(no_v016_h, "0") != 0);
+            if (v016_h_on && up.M <= 8u && (up.K % 128u) == 0u) {
+                s.dispatch_threadgroups(pl_v016_unembed_fp8_simt_m8_1r_u4_, ceil_div(up.N, 16u), 1u, 1,
+                                        128, 1, 1, dbufs, 5, &up, sizeof(up));
+            } else if (v014_h_on && up.M <= 8u && (up.K % 128u) == 0u) {
                 s.dispatch_threadgroups(pl_v014_unembed_fp8_simt_m8_p1_, ceil_div(up.N, 16u), 1u, 1,
                                         128, 1, 1, dbufs, 5, &up, sizeof(up));
             } else if (v014_h_on && up.M > 32u && up.M <= 64u) {
@@ -3126,16 +3180,23 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
     const char* no_v015_df_env = std::getenv("DYNAMO_NO_V015_DFLASH_OPT");
     const bool v015_df_off = (no_v015_df_env != nullptr && no_v015_df_env[0] != '\0' &&
                               std::strcmp(no_v015_df_env, "0") != 0);
+    const char* no_v016_df_env = std::getenv("DYNAMO_NO_V016_DFLASH_OPT");
+    const bool v016_df_off = (no_v016_df_env != nullptr && no_v016_df_env[0] != '\0' &&
+                              std::strcmp(no_v016_df_env, "0") != 0);
     const bool use_v011_df        = !v011_df_off && use_v090_fp16 && has_v011_df_opt_;
     const bool use_v012_df        = !v012_df_off && use_v011_df && has_v012_df_opt_;
     const bool use_v013_df        = !v013_df_off && use_v012_df && has_v013_df_fuse_;
     const bool use_v014_df        = !v014_df_off && use_v013_df && has_v014_df_opt_;
     const bool use_v015_df        = !v015_df_off && use_v014_df && has_v015_df_opt_;
+    const bool use_v016_df        = !v016_df_off && use_v015_df && has_v016_df_opt_;
     const bool v015_kp_bk768      = use_v015_df && (M_tot <= 32u) && ((H % 768u) == 0u);
     const bool v015_pcn_m32       = use_v015_df && (M_tot > 32u)  && (M_tot <= 64u) && ((H % 32u) == 0u) &&
                                     (T > 0u && (32u % T) == 0u);
+    const bool v016_pcn_m8_lg8    = use_v016_df && (M_tot <= 8u) && ((H % 16u) == 0u) &&
+                                    (qkvo_prec_ == DFlashWeightPrec::NVFP4_G16) && (mlp_prec_ == DFlashWeightPrec::NVFP4_G16) &&
+                                    ((q_dim % 256u) == 0u) && ((I % 256u) == 0u);
     const bool v015_swiglu_m32_k2 = use_v015_df && (M_tot > 16u)  && (M_tot <= 32u) && ((H % 128u) == 0u);
-    const bool v015_attn_tail     = use_v015_df && (B >= 8u);
+    const bool v015_attn_tail     = use_v015_df && ((B >= 8u) || use_v016_df);
     const bool use_v013_attn      = use_v013_df;
     const bool use_v013_l0u16     = use_v013_df && (B <= 15u);
     const bool use_v013_kp64_6sg  = use_v013_df && (M_tot > 32u) && (H == 2304u);
@@ -3705,9 +3766,12 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                 lw.aconv.base_bf16.view(), scratch_dyn_.view(), x_in,
                 x_out, scratch_ss_ws_.view(),
             };
-            // v0.15.0 / v0.14.0 / v0.11.0 pure-FP16 NVFP4 o_proj
-            if (use_v014_df && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 &&
-                (q_dim % 256u) == 0u && (H % 32u) == 0u && M_tot <= 8u) {
+            // v0.16.0 / v0.15.0 / v0.14.0 / v0.11.0 pure-FP16 NVFP4 o_proj
+            if (v016_pcn_m8_lg8) {
+                s.dispatch_threadgroups(pl_v016_pcn_ss_nvfp4_simt_m8_lg8_u4_, ceil_div(H, 16u), 1u, 1,
+                                        128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
+            } else if (use_v014_df && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 &&
+                       (q_dim % 256u) == 0u && (H % 32u) == 0u && M_tot <= 8u) {
                 s.dispatch_threadgroups(pl_v014_pcn_ss_nvfp4_simt_m8_lg8_, ceil_div(H, 16u), 1u, 1,
                                         128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             } else if (v015_pcn_m32 && qkvo_prec_ == DFlashWeightPrec::NVFP4_G16 && (q_dim % 128u) == 0u) {
@@ -3948,8 +4012,11 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
                 lw.mconv.base_bf16.view(), scratch_dyn_.view(), x_out,
                 x_in, scratch_ss_ws_.view(),
             };
-            if (use_v014_df && mlp_prec_ == DFlashWeightPrec::NVFP4_G16 &&
-                (I % 256u) == 0u && (H % 32u) == 0u && M_tot <= 8u) {
+            if (v016_pcn_m8_lg8) {
+                s.dispatch_threadgroups(pl_v016_pcn_ss_nvfp4_simt_m8_lg8_u4_, ceil_div(H, 16u), 1u, 1,
+                                        128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
+            } else if (use_v014_df && mlp_prec_ == DFlashWeightPrec::NVFP4_G16 &&
+                       (I % 256u) == 0u && (H % 32u) == 0u && M_tot <= 8u) {
                 s.dispatch_threadgroups(pl_v014_pcn_ss_nvfp4_simt_m8_lg8_, ceil_div(H, 16u), 1u, 1,
                                         128, 1, 1, pbufs, 8, &pcp, sizeof(pcp));
             } else if (v015_pcn_m32 && mlp_prec_ == DFlashWeightPrec::NVFP4_G16 && (I % 128u) == 0u) {
@@ -4096,6 +4163,28 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
     s.stage_barrier(StageBarrier::DispatchToDispatch);
     df_flush(9);
 
+    // v0.16.0: Tier-calibrated c=1 T=0 DFlash2 survival policy:
+    // - All tiers: `min_draft_k=0` skips low-confidence R=2 (`p(0)<cut` -> fast R=1, +1.4..+3.8 tok/s on prose).
+    // - Turbo (NVFP4): `step_tau=0.60, cum_cut=0.45` trims wasted tail MoE experts (+6.1 tok/s GSM8K, +5.3 code).
+    // - P12 / EXL3: keep `step_tau=0.65, cum_cut=0.32` to preserve longer lossless/EXL3 acceptance chains.
+    // Preserves T>0 Mode B & B>1 policies untouched; respects explicit user env overrides.
+    // Rollback: `DYNAMO_NO_V016_SPEC_OPT=1`.
+    float    eff_c1_tau  = step_tau_;
+    float    eff_c1_cut  = cum_cut_;
+    uint32_t eff_c1_mink = min_draft_k_;
+    if (B <= 1u) {
+        const float t0 = p.use_per_stream_sampling ? p.stream_temp[0] : p.temperature;
+        const char* no_spec_env = std::getenv("DYNAMO_NO_V016_SPEC_OPT");
+        const bool  v016_spec   = !(no_spec_env != nullptr && no_spec_env[0] != '\0' && std::strcmp(no_spec_env, "0") != 0);
+        if (v016_spec && t0 == 0.0f) {
+            if (!min_k_env_set_) eff_c1_mink = 0u;
+            if (target_weight_tier_ == WeightTier::Turbo) {
+                if (!tau_env_set_) eff_c1_tau = 0.60f;
+                if (!cut_env_set_) eff_c1_cut = 0.45f;
+            }
+        }
+    }
+
     // 5. Fast Top-16 Extraction on raw logits (+ fused CandidateSelector when enabled -> 2 -> 1 disp!)
     {
         DFlashTop16Params tp{head_vocab, M_prop, top_chunks, head_row_stride};
@@ -4126,12 +4215,12 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             fp.ignore_eos_mask  = p.ignore_eos_mask;
             fp.min_draft_k      = (B > 1u && !min_k_env_set_)
                                     ? ((batch_policy_legacy_ && B <= 4u) ? 1u : 0u)
-                                    : min_draft_k_;
+                                    : eff_c1_mink;
             fp.vocab_cb         = cfg_.vocab_size_padded;
             fp.write_cand_probs = want_probs ? 1u : 0u;
             fp.softcap          = cfg_.after_correction ? cfg_.softcap : 0.0f;
-            fp.step_tau         = (B <= 1u) ? step_tau_ : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
-            fp.cum_cut          = (B <= 1u) ? cum_cut_  : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
+            fp.step_tau         = (B <= 1u) ? eff_c1_tau : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
+            fp.cum_cut          = (B <= 1u) ? eff_c1_cut : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
             for (uint32_t b = 0u; b < B; ++b) {
                 const float    tb = p.use_per_stream_sampling ? p.stream_temp[b] : p.temperature;
                 const uint64_t sb = p.use_per_stream_sampling ? p.stream_seed[b] : p.rng_seed;
@@ -4220,12 +4309,12 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
             fp.ignore_eos_mask  = p.ignore_eos_mask;
             fp.min_draft_k      = (B > 1u && !min_k_env_set_)
                                     ? ((batch_policy_legacy_ && B <= 4u) ? 1u : 0u)
-                                    : min_draft_k_;
+                                    : eff_c1_mink;
             fp.vocab_cb         = cfg_.vocab_size_padded;
             fp.write_cand_probs = want_probs ? 1u : 0u;
             fp.softcap          = cfg_.after_correction ? cfg_.softcap : 0.0f;
-            fp.step_tau         = (B <= 1u) ? step_tau_ : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
-            fp.cum_cut          = (B <= 1u) ? cum_cut_  : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
+            fp.step_tau         = (B <= 1u) ? eff_c1_tau : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
+            fp.cum_cut          = (B <= 1u) ? eff_c1_cut : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
             for (uint32_t b = 0u; b < B; ++b) {
                 const float    tb = p.use_per_stream_sampling ? p.stream_temp[b] : p.temperature;
                 const uint64_t sb = p.use_per_stream_sampling ? p.stream_seed[b] : p.rng_seed;
@@ -4361,11 +4450,11 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
         tp.ignore_eos       = (p.ignore_eos_mask & 1u);
         tp.tree_enabled     = tree_cfg->tree_enabled ? 1u : 0u;
         tp.vocab_cb         = cfg_.vocab_size_padded;
-        tp.min_draft_k      = min_draft_k_;
+        tp.min_draft_k      = eff_c1_mink;
         tp.softcap          = cfg_.after_correction ? cfg_.softcap : 0.0f;
         tp.temperature      = p.temperature;
-        tp.step_tau         = step_tau_;
-        tp.cum_cut          = cum_cut_;
+        tp.step_tau         = eff_c1_tau;
+        tp.cum_cut          = eff_c1_cut;
         tp.tau_branch_top1  = tree_cfg->tau_branch_top1;
         tp.tau_alt          = tree_cfg->tau_alt;
         tp.tau_alt3         = tree_cfg->tau_alt3;
@@ -4402,11 +4491,11 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
         bp.ignore_eos_mask = p.ignore_eos_mask;
         bp.min_draft_k     = (B > 1u && !min_k_env_set_)
                                 ? ((batch_policy_legacy_ && B <= 4u) ? 1u : 0u)
-                                : min_draft_k_;
+                                : eff_c1_mink;
         bp.vocab_cb        = cfg_.vocab_size_padded;
         bp.softcap         = cfg_.after_correction ? cfg_.softcap : 0.0f;
-        bp.step_tau        = (B <= 1u) ? step_tau_ : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
-        bp.cum_cut         = (B <= 1u) ? cum_cut_  : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
+        bp.step_tau        = (B <= 1u) ? eff_c1_tau : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
+        bp.cum_cut         = (B <= 1u) ? eff_c1_cut : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
         for (uint32_t b = 0u; b < B; ++b) {
             const float    tb = p.use_per_stream_sampling ? p.stream_temp[b] : p.temperature;
             const uint64_t sb = p.use_per_stream_sampling ? p.stream_seed[b] : p.rng_seed;
@@ -4443,11 +4532,11 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
         sp.batch_count  = B;
         sp.out_stride   = K_draft;
         for (uint32_t b = 0u; b < std::min(B, 4u); ++b) sp.anchor_pos4[b] = p.anchor_pos[b];
-        sp.step_tau     = (B <= 1u) ? step_tau_ : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
-        sp.cum_cut      = (B <= 1u) ? cum_cut_  : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
+        sp.step_tau     = (B <= 1u) ? eff_c1_tau : ((B <= 4u) ? b4_step_tau_ : b16_step_tau_);
+        sp.cum_cut      = (B <= 1u) ? eff_c1_cut : ((B <= 4u) ? b4_cum_cut_  : b16_cum_cut_);
         sp.min_draft_k  = (B > 1u && !min_k_env_set_)
                             ? ((batch_policy_legacy_ && B <= 4u) ? 1u : 0u)
-                            : min_draft_k_;
+                            : eff_c1_mink;
         sp.vocab_cb     = cfg_.vocab_size_padded;
 
         if (p.temperature > 0.0f && has_cand_probs_) {

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -123,18 +124,49 @@ private:
         int64_t  match_end  = -1; // Earlier ending index (< pos) for that longest suffix
 
         // Small-buffer optimization: most SAM states have <= 2 outgoing transitions.
-        uint8_t inline_count = 0;
+        // v0.16.0: Open-addressed power-of-2 flat hash table for overflow transitions (O(1) vs O(U) linear scan!).
+        static constexpr int32_t kEmptyKey = std::numeric_limits<int32_t>::min();
+        struct Entry {
+            int32_t key = kEmptyKey;
+            int32_t val = -1;
+        };
+        uint8_t  inline_count   = 0;
+        uint32_t overflow_count = 0;
         std::array<std::pair<int32_t, int32_t>, 2> inline_next{};
-        std::vector<std::pair<int32_t, int32_t>>   overflow_next;
+        std::vector<Entry>                         overflow_ht;
+
+        static inline uint32_t hash_key(int32_t c) noexcept {
+            return static_cast<uint32_t>(c) * 2654435761u;
+        }
+
+        void rehash_overflow(size_t new_cap) {
+            std::vector<Entry> fresh(new_cap);
+            const uint32_t mask = static_cast<uint32_t>(new_cap - 1u);
+            for (const auto& e : overflow_ht) {
+                if (e.key == kEmptyKey) continue;
+                uint32_t idx = hash_key(e.key) & mask;
+                while (fresh[idx].key != kEmptyKey) {
+                    idx = (idx + 1u) & mask;
+                }
+                fresh[idx] = e;
+            }
+            overflow_ht.swap(fresh);
+        }
 
         int32_t find_next(int32_t c) const noexcept {
             for (uint8_t i = 0; i < inline_count; ++i) {
                 if (inline_next[i].first == c) return inline_next[i].second;
             }
-            for (const auto& kv : overflow_next) {
-                if (kv.first == c) return kv.second;
+            const size_t cap = overflow_ht.size();
+            if (cap == 0u) return -1;
+            const uint32_t mask = static_cast<uint32_t>(cap - 1u);
+            uint32_t idx = hash_key(c) & mask;
+            while (true) {
+                const Entry& e = overflow_ht[idx];
+                if (e.key == c) return e.val;
+                if (e.key == kEmptyKey) return -1;
+                idx = (idx + 1u) & mask;
             }
-            return -1;
         }
 
         void set_next(int32_t c, int32_t target) {
@@ -144,16 +176,30 @@ private:
                     return;
                 }
             }
-            for (auto& kv : overflow_next) {
-                if (kv.first == c) {
-                    kv.second = target;
+            if (inline_count < 2 && overflow_ht.empty()) {
+                inline_next[inline_count++] = {c, target};
+                return;
+            }
+            if (overflow_ht.empty()) {
+                overflow_ht.resize(8u);
+            } else if ((static_cast<size_t>(overflow_count) + 1u) * 10u >= overflow_ht.size() * 7u) {
+                rehash_overflow(overflow_ht.size() * 2u);
+            }
+            const uint32_t mask = static_cast<uint32_t>(overflow_ht.size() - 1u);
+            uint32_t idx = hash_key(c) & mask;
+            while (true) {
+                Entry& e = overflow_ht[idx];
+                if (e.key == c) {
+                    e.val = target;
                     return;
                 }
-            }
-            if (inline_count < 2) {
-                inline_next[inline_count++] = {c, target};
-            } else {
-                overflow_next.emplace_back(c, target);
+                if (e.key == kEmptyKey) {
+                    e.key = c;
+                    e.val = target;
+                    ++overflow_count;
+                    return;
+                }
+                idx = (idx + 1u) & mask;
             }
         }
     };

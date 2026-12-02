@@ -154,6 +154,7 @@ public:
                          uint32_t max_seqs);
 
     bool is_ready() const noexcept { return ready_; }
+    void set_target_weight_tier(WeightTier tier) noexcept { target_weight_tier_ = tier; }
     const DFlashConfig& config() const noexcept { return cfg_; }
     bool use_int8_weights() const noexcept { return mlp_prec_ != DFlashWeightPrec::BF16; }
     bool use_int4_weights() const noexcept {
@@ -331,6 +332,7 @@ private:
     bool             min_k_env_set_ = false;
     bool             tau_env_set_   = false;
     bool             cut_env_set_   = false;
+    WeightTier       target_weight_tier_ = WeightTier::Native;
 
     // Weights
     MetalBuffer fc_w_;            // [H, 4*H] INT8 or BF16
@@ -517,6 +519,15 @@ private:
     MetalPipeline pl_v015_linear_nax_int8_t32x64w2_swz_;
     MetalPipeline pl_v015_write_kv_1layer_batch_large_;
     bool          has_v015_large_batch_ingest_ = false;
+    // v0.16.0 DFlash2 fused 3-dispatch large-prompt batched ingest (0-bit-diff across all 5 layers K & V!)
+    MetalPipeline pl_v016_concat_fc_int8_t32x128w4_esg_;
+    MetalPipeline pl_v016_rmsnorm_rope_bf16_;
+    MetalPipeline pl_v016_kv_fused_all5_t32x128w4_esg_rc_;
+    bool          has_v016_large_batch_ingest_ = false;
+    // v0.16.0 Sub-1.0ms DFlash2 draft kernels (uint4-x SIMT m8 PCN & Unembed + adaptive attn tail, strict 0-diff!)
+    MetalPipeline pl_v016_pcn_ss_nvfp4_simt_m8_lg8_u4_;
+    MetalPipeline pl_v016_unembed_fp8_simt_m8_1r_u4_;
+    bool          has_v016_df_opt_ = false;
     MetalPipeline pl_v015_ln_kp_int8_8sg_bk768_;
     MetalPipeline pl_v015_pcn_ss_nvfp4_h64_m32_bn32_;
     MetalPipeline pl_v015_swiglu_nvfp4_m32_k2_;
