@@ -18723,6 +18723,10 @@ int test_v011_fast_batch(const std::string& metallib_path) {
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         };
 
+        // Isolate v0.10 vs v0.11..v0.14 in [V011.2] (`v0.15` uint4 conv_next_mix is tested in [V015.4])
+        const bool had_no_v015_b = (std::getenv("DYNAMO_NO_V015_BATCH_OPT") != nullptr);
+        if (!had_no_v015_b) ::setenv("DYNAMO_NO_V015_BATCH_OPT", "1", 1);
+
         std::vector<int32_t> t_v10, t_v11;
         run_one(false, &t_v10);
         run_one(true,  &t_v11);
@@ -18747,6 +18751,7 @@ int test_v011_fast_batch(const std::string& metallib_path) {
                 sb += 0.5 * (b1 + b2);
             }
         }
+        if (!had_no_v015_b) ::unsetenv("DYNAMO_NO_V015_BATCH_OPT");
         const double ma = sa / double(kCycles - 1);
         const double mb = sb / double(kCycles - 1);
         std::printf("  [V011.2 ABBA %s turbo-v5] v010=%.2fms -> v011=%.2fms (delta=%.2fms, %.3fx, exact=0diff)\n",
@@ -19255,6 +19260,10 @@ int test_v012_fast_batch(const std::string& metallib_path) {
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         };
 
+        // Isolate v0.11 vs v0.12..v0.14 in [V012.1] (`v0.15` uint4 conv_next_mix is tested in [V015.4])
+        const bool had_no_v015_b12 = (std::getenv("DYNAMO_NO_V015_BATCH_OPT") != nullptr);
+        if (!had_no_v015_b12) ::setenv("DYNAMO_NO_V015_BATCH_OPT", "1", 1);
+
         std::vector<int32_t> t_v11, t_v12;
         (void)run_mode(false, &t_v11);
         (void)run_mode(true,  &t_v12);
@@ -19273,6 +19282,7 @@ int test_v012_fast_batch(const std::string& metallib_path) {
             const double a2 = run_mode(false, nullptr);
             if (cyc > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
         }
+        if (!had_no_v015_b12) ::unsetenv("DYNAMO_NO_V015_BATCH_OPT");
         const double ma = sa / double(kCycles - 1);
         const double mb = sb / double(kCycles - 1);
         std::printf("  [V012.1 ABBA %s turbo-v5] v011=%.2fms -> v012=%.2fms (delta=%+.2fms, %.3fx, exact=0diff)\n",
@@ -20712,6 +20722,10 @@ int test_v014_fast_batch(const std::string& metallib_path) {
             return std::chrono::duration<double, std::milli>(t1 - t0).count();
         };
 
+        // Isolate v0.13 vs v0.14 in [V014.1] (`v0.15` uint4 conv_next_mix is tested in [V015.4])
+        const bool had_no_v015_b14 = (std::getenv("DYNAMO_NO_V015_BATCH_OPT") != nullptr);
+        if (!had_no_v015_b14) ::setenv("DYNAMO_NO_V015_BATCH_OPT", "1", 1);
+
         std::vector<int32_t> t_v13, t_v14;
         uint32_t d_v13 = 0u, d_v14 = 0u;
         (void)run_mode(false, &t_v13, &d_v13);
@@ -20735,6 +20749,7 @@ int test_v014_fast_batch(const std::string& metallib_path) {
             const double a2 = run_mode(false, nullptr, nullptr);
             if (cyc > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
         }
+        if (!had_no_v015_b14) ::unsetenv("DYNAMO_NO_V015_BATCH_OPT");
         const double ma = sa / double(kCycles - 1);
         const double mb = sb / double(kCycles - 1);
         std::printf("  [V014.1 ABBA %s turbo-v5] v013=%.2fms(%ud) -> v014=%.2fms(%ud) (delta=%+.2fms, %.3fx, exact=0diff)\n",

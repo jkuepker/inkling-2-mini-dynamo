@@ -2187,6 +2187,7 @@ kernel void dynamo_prompt_logprobs_stage1(
     threadgroup int   tg_ids[128];
     threadgroup uint  tg_any[2];
     threadgroup float tg_red[2];
+    threadgroup float tg_sum[2];
     threadgroup uint  tg_cnt[2];
 
     tg_vals[tid]       = -INFINITY;
@@ -2215,8 +2216,10 @@ kernel void dynamo_prompt_logprobs_stage1(
         uint sg_hit = simd_any(beats) ? 1u : 0u;
         if (lane == 0u) tg_any[sg_id] = sg_hit;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint any_hit = tg_any[0] | tg_any[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if ((tg_any[0] | tg_any[1]) != 0u) {
+        if (any_hit != 0u) {
             tg_vals[tid + 64u] = c;
             tg_ids[tid + 64u]  = id;
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2247,13 +2250,13 @@ kernel void dynamo_prompt_logprobs_stage1(
         }
     }
     local_sum = simd_sum(local_sum);
-    if (lane == 0u) tg_red[sg_id] = local_sum;
+    if (lane == 0u) tg_sum[sg_id] = local_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const ulong c_off = ulong(t) * p.num_chunks + chunk;
     if (tid == 0u) {
         s1_max[c_off]    = chunk_max;
-        s1_sum[c_off]    = tg_red[0] + tg_red[1];
+        s1_sum[c_off]    = tg_sum[0] + tg_sum[1];
         s1_better[c_off] = chunk_better;
     }
 
@@ -2308,8 +2311,10 @@ kernel void dynamo_prompt_logprobs_stage2(
         uint sg_hit = simd_any(beats) ? 1u : 0u;
         if (lane == 0u) tg_any[sg_id] = sg_hit;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        const uint any_hit = tg_any[0] | tg_any[1];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if ((tg_any[0] | tg_any[1]) != 0u) {
+        if (any_hit != 0u) {
             tg_vals[tid + 64u] = v;
             tg_ids[tid + 64u]  = id;
             threadgroup_barrier(mem_flags::mem_threadgroup);

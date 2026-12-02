@@ -3840,10 +3840,12 @@ void MoeDispatcher::encode_moe(MetalCommandStream& s, const MoeExpertDispatch& p
                 else if (kMoeM96Mode != 0 && p.num_rows >= kMoeM96MinT)            nv_f16_bm = 96u;
                 else if (!kLegacyNvF16Hyb && p.num_rows <= 64u) {
                     nv_f16_bm = 64u;
+                    static const bool kV015NvSb8L4 = (std::getenv("DYNAMO_V015_NV_SB8L4") != nullptr &&
+                                                      std::strcmp(std::getenv("DYNAMO_V015_NV_SB8L4"), "0") != 0);
                     nv_f16_v2 = kNvF16UseV2 ? NvF16BatchMode::M64R4v2
                               : ((!kV011NvMoeLegacy && (H & 255u) == 0u && (I & 127u) == 0u)
                                  ? (kV013MoeLegacy ? NvF16BatchMode::M64R6v4
-                                                   : (kV015MoeLegacy ? NvF16BatchMode::V013R6Sb8Adp : NvF16BatchMode::V015Sb8L4))
+                                                   : ((!kV015MoeLegacy && kV015NvSb8L4) ? NvF16BatchMode::V015Sb8L4 : NvF16BatchMode::V013R6Sb8Adp))
                                  : NvF16BatchMode::M64R6v3);
                 }
                 else if (p.num_rows >= 25u && p.num_rows <= 40u)                   nv_f16_bm = 16u;
