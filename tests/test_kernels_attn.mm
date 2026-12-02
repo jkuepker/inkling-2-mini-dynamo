@@ -12224,6 +12224,7 @@ bool test_v012_t1_accuracy(std::mt19937& rng, MetalDevice& dev, MetalCommandStre
             bd.kv_dtype = tc.dtype; bd.is_full_visit = tc.is_full; bd.open_verify = true; bd.has_hot_bf16 = tc.has_hot;
             disp.set_v011_batch_splitk_opt_enabled(true);
             disp.set_v011_batch_splitk_cfg(0u, 0u, 0u);
+            disp.set_v013_batch_attn_opt_enabled(false);
             disp.set_v012_batch_attn_opt_enabled(v12_en);
             disp.set_v012_batch_cfg(tc.bf_mode, tc.wht_mode);
             (void)strm.begin_frame();
@@ -12262,6 +12263,7 @@ bool test_v012_t1_accuracy(std::mt19937& rng, MetalDevice& dev, MetalCommandStre
     }
     disp.set_v012_batch_cfg(0u, 0u);
     disp.set_v012_batch_attn_opt_enabled(true);
+    disp.set_v013_batch_attn_opt_enabled(true);
     std::printf("[%s] V0.12.0 T1 Batch Attn (w2/w4/w8 + Ragged B=16 + Wrap) | bf16_rel=%.3e wht_rel=%.3e kv_mm=%zu ring_mm=%zu hot_mm=%zu\n",
                 ok ? "PASS" : "FAIL", worst_bf, worst_wht, kv_mm, rg_mm, ht_mm);
     return ok;
@@ -13791,6 +13793,1494 @@ void run_bench_v012_t3(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& 
     }
 }
 
+bool test_v013_t1_accuracy(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    constexpr uint32_t H = kNumQHeads, Hk = kNumKVHeads, Dh = kHeadDim, d_rel = kDRel, E_rel = kRelExtent;
+    constexpr uint32_t ring_cap = 1040u, page_tok = 256u, conv_rr = 19u;
+    constexpr uint32_t max_B = 16u, max_R = 96u, n_pg = 18u;
+
+    std::vector<int32_t> pt_v(n_pg);
+    for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+    std::shuffle(pt_v.begin(), pt_v.end(), rng);
+    MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+    MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+    MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+    MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.35f));
+    MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H * Dh, 0.6f));
+    MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H * d_rel, 0.6f));
+    MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H * Dh, 0.5f));
+    MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H, 0.5f));
+    MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * Dh, 0.5f));
+    MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * Dh, 0.5f));
+    MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * 4u, 0.15f));
+    MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * 4u, 0.15f));
+    MetalBuffer b_oa  = alloc_zero(dev, size_t(max_R) * H * Dh * 2u);
+    MetalBuffer b_ob  = alloc_zero(dev, size_t(max_R) * H * Dh * 2u);
+    MetalBuffer b_dsc = alloc_zero(dev, sizeof(attn_abi::BatchAttnStreamDesc) * max_B);
+
+    const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+    const size_t swa_rows  = size_t(Hk) * ring_cap;
+    const size_t cr_elems  = size_t(conv_rr) * Hk * Dh;
+
+    std::vector<uint16_t> bf_init_k = rand_bf16(rng, full_rows * Dh, 0.35f);
+    std::vector<uint16_t> bf_init_v = rand_bf16(rng, full_rows * Dh, 0.35f);
+    std::vector<uint16_t> cr_init_k = rand_bf16(rng, cr_elems, 0.35f);
+    std::vector<uint16_t> cr_init_v = rand_bf16(rng, cr_elems, 0.35f);
+
+    std::vector<MetalBuffer> rk_a(max_B), rv_a(max_B), rk_b(max_B), rv_b(max_B);
+    std::vector<MetalBuffer> kk_a(max_B), kv_a(max_B), kk_b(max_B), kv_b(max_B);
+    for (uint32_t b = 0; b < max_B; ++b) {
+        rk_a[b] = alloc_zero(dev, cr_elems * 2u); rv_a[b] = alloc_zero(dev, cr_elems * 2u);
+        rk_b[b] = alloc_zero(dev, cr_elems * 2u); rv_b[b] = alloc_zero(dev, cr_elems * 2u);
+        kk_a[b] = alloc_zero(dev, full_rows * Dh * 2u); kv_a[b] = alloc_zero(dev, full_rows * Dh * 2u);
+        kk_b[b] = alloc_zero(dev, full_rows * Dh * 2u); kv_b[b] = alloc_zero(dev, full_rows * Dh * 2u);
+    }
+    (void)dev.commit_residency_shards();
+
+    struct V13Case {
+        const char* name;
+        bool is_full;
+        uint32_t var;
+        uint32_t swa_sp;
+        uint32_t full_sp;
+        std::vector<uint32_t> pos0;
+        std::vector<uint32_t> rcnt;
+    };
+    const std::vector<V13Case> cases = {
+        {"auto B=4  SWA  R=1  sp=4 wrp", false, 0u, 4u, 4u, {1024, 1043, 2040, 16},   {1, 1, 1, 1}},
+        {"auto B=4  Full R=1  sp=4    ", true,  0u, 4u, 4u, {1024, 2048, 3072, 4090}, {1, 1, 1, 1}},
+        {"auto B=16 SWA  R=51(m5) wrap", false, 0u, 1u, 1u,
+         {1024,1043,2040,3072, 64,1036,1040,4096, 512,1022,1055,2048, 16,1039,2044,3080},
+         {4,3,4,2, 5,3,3,4, 2,3,4,3, 4,2,3,2}},
+        {"auto B=16 Full R=51(m5)     ", true,  0u, 1u, 1u,
+         {1024,1043,2040,3072, 64,1036,1040,4090, 512,1022,1055,2048, 16,1039,2044,3080},
+         {4,3,4,2, 5,3,3,4, 2,3,4,3, 4,2,3,2}},
+        {"auto B=8  SWA  R=5  wrap    ", false, 0u, 1u, 1u, {1024,1043,2040,3072, 64,1036,1040,4096}, {5,4,3,5, 2,4,5,3}},
+        {"auto B=4  SWA  R=5  sp=1 wrp", false, 0u, 1u, 1u, {1036, 1043, 2040, 4096}, {5, 4, 3, 5}},
+        {"auto B=4  Full R=5  sp=2    ", true,  0u, 2u, 2u, {1024, 2048, 3072, 4090}, {5, 4, 3, 5}},
+        {"auto B=16 SWA  R=56(m6) wrap", false, 0u, 1u, 1u,
+         {1024,1043,2040,3072, 64,1036,1040,4096, 512,1022,1055,2048, 16,1039,2044,3080},
+         {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2}},
+        {"auto B=16 Full R=56(m6)     ", true,  0u, 1u, 1u,
+         {1024,1043,2040,3072, 64,1036,1040,4090, 512,1022,1055,2048, 16,1039,2044,3080},
+         {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2}},
+    };
+
+    bool ok = true;
+    double worst_f32 = 0.0, worst_f16 = 0.0;
+    size_t kv_mm = 0, rg_mm = 0;
+    for (const auto& tc : cases) {
+        const uint32_t B = uint32_t(tc.pos0.size());
+        const size_t n_rows = tc.is_full ? full_rows : swa_rows;
+        const size_t k_bytes = n_rows * Dh * 2u;
+        uint32_t max_r = 0u, tot_r = 0u;
+        for (uint32_t b = 0; b < B; ++b) {
+            tot_r += tc.rcnt[b]; max_r = std::max(max_r, tc.rcnt[b]);
+            std::memcpy(rk_a[b].host_ptr, cr_init_k.data(), cr_elems * 2u);
+            std::memcpy(rk_b[b].host_ptr, cr_init_k.data(), cr_elems * 2u);
+            std::memcpy(rv_a[b].host_ptr, cr_init_v.data(), cr_elems * 2u);
+            std::memcpy(rv_b[b].host_ptr, cr_init_v.data(), cr_elems * 2u);
+            std::memcpy(kk_a[b].host_ptr, bf_init_k.data(), k_bytes);
+            std::memcpy(kk_b[b].host_ptr, bf_init_k.data(), k_bytes);
+            std::memcpy(kv_a[b].host_ptr, bf_init_v.data(), k_bytes);
+            std::memcpy(kv_b[b].host_ptr, bf_init_v.data(), k_bytes);
+        }
+        auto run_side = [&](bool v13_en, MetalBuffer& out_b,
+                            std::vector<MetalBuffer>& rkv, std::vector<MetalBuffer>& rvv,
+                            std::vector<MetalBuffer>& kkv, std::vector<MetalBuffer>& kvv) {
+            std::memset(out_b.host_ptr, 0, size_t(tot_r) * H * Dh * 2u);
+            auto* d = static_cast<attn_abi::BatchAttnStreamDesc*>(b_dsc.host_ptr);
+            uint32_t roff = 0u;
+            for (uint32_t b = 0; b < B; ++b) {
+                d[b] = {rkv[b].view().gpu_addr, rvv[b].view().gpu_addr,
+                        kkv[b].view().gpu_addr, kvv[b].view().gpu_addr,
+                        tc.is_full ? b_pt.view().gpu_addr : disp.dummy_view().gpu_addr,
+                        tc.pos0[b], roff, tc.rcnt[b], {0u, 0u, 0u}};
+                roff += tc.rcnt[b];
+            }
+            BatchAttnDecodeDispatch bd{};
+            bd.q_raw = b_q.view(); bd.r_raw = b_r.view(); bd.gate = b_g.view(); bd.sink = b_s.view();
+            bd.k_raw = b_k.view(); bd.v_raw = b_v.view();
+            bd.k_taps = tc.is_full ? b_kt.view() : BufferView{};
+            bd.v_taps = tc.is_full ? b_vt.view() : BufferView{};
+            bd.q_l2_scale = b_qsc.view(); bd.rel_l2_scale = b_rsc.view(); bd.rel_proj_t = b_rpj.view();
+            bd.k_sconv_w = b_ksw.view(); bd.v_sconv_w = b_vsw.view();
+            bd.stream_descs = b_dsc.view();
+            bd.out_gated = out_b.view();
+            bd.num_streams = B; bd.max_rcnt = max_r; bd.ring_capacity = ring_cap; bd.page_tokens = page_tok;
+            bd.kv_dtype = KVDtype::BF16; bd.is_full_visit = tc.is_full; bd.open_verify = true;
+            disp.set_v012_batch_attn_opt_enabled(true);
+            disp.set_v012_batch_cfg(0u, 0u);
+            disp.set_v013_batch_attn_opt_enabled(v13_en);
+            disp.set_v013_batch_bf16_cfg(tc.var, tc.swa_sp, tc.full_sp);
+            (void)strm.begin_frame();
+            disp.encode_attn_decode_batch(strm, bd);
+            uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+        };
+        run_side(false, b_oa, rk_a, rv_a, kk_a, kv_a);
+        run_side(true,  b_ob, rk_b, rv_b, kk_b, kv_b);
+
+        const auto* oa = static_cast<const uint16_t*>(b_oa.host_ptr);
+        const auto* ob = static_cast<const uint16_t*>(b_ob.host_ptr);
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < size_t(tot_r) * H * Dh; ++i) {
+            const double fa = bf2f(oa[i]), fb = bf2f(ob[i]);
+            num += (fa - fb) * (fa - fb); den += fa * fa;
+        }
+        const double rel = std::sqrt(num / std::max(den, 1e-18));
+        const bool is_f16 = (tc.var == 3u || tc.var == 4u);
+        if (is_f16) worst_f16 = std::max(worst_f16, rel); else worst_f32 = std::max(worst_f32, rel);
+        size_t c_kv = 0, c_rg = 0;
+        for (uint32_t b = 0; b < B; ++b) {
+            if (std::memcmp(rk_a[b].host_ptr, rk_b[b].host_ptr, cr_elems * 2u) != 0) ++c_rg;
+            if (std::memcmp(rv_a[b].host_ptr, rv_b[b].host_ptr, cr_elems * 2u) != 0) ++c_rg;
+            if (std::memcmp(kk_a[b].host_ptr, kk_b[b].host_ptr, k_bytes) != 0) ++c_kv;
+            if (std::memcmp(kv_a[b].host_ptr, kv_b[b].host_ptr, k_bytes) != 0) ++c_kv;
+        }
+        kv_mm += c_kv; rg_mm += c_rg;
+        const bool pass = (rel <= 5e-4) && (c_kv == 0) && (c_rg == 0);
+        std::printf("  [%s] V013-T1A %-28s rel_l2=%.3e kv=%zu rg=%zu\n",
+                    pass ? "PASS" : "FAIL", tc.name, rel, c_kv, c_rg);
+        if (!pass) {
+            uint32_t ro = 0u;
+            for (uint32_t b = 0; b < B; ++b) {
+                double sn = 0.0, sd = 0.0;
+                uint32_t nan_a = 0, nan_b = 0;
+                for (size_t i = size_t(ro) * H * Dh; i < size_t(ro + tc.rcnt[b]) * H * Dh; ++i) {
+                    const double fa = bf2f(oa[i]), fb = bf2f(ob[i]);
+                    if (std::isnan(fa)) ++nan_a;
+                    if (std::isnan(fb)) ++nan_b;
+                    sn += (fa - fb) * (fa - fb); sd += fa * fa;
+                }
+                const double srel = std::sqrt(sn / std::max(sd, 1e-18));
+                if (srel > 4e-4 || nan_a || nan_b) {
+                    std::printf("       stream b=%u pos0=%u rcnt=%u rel=%.3e nan_a=%u nan_b=%u a0=%.4f b0=%.4f\n",
+                                b, tc.pos0[b], tc.rcnt[b], srel, nan_a, nan_b,
+                                bf2f(oa[size_t(ro) * H * Dh]), bf2f(ob[size_t(ro) * H * Dh]));
+                    if (srel > 0.1 && b == 0u) {
+                        for (uint32_t r = 0; r < tc.rcnt[b]; ++r) {
+                            for (uint32_t h = 0; h < 6u; ++h) {
+                                double rn = 0.0, rd = 0.0;
+                                const size_t base = (size_t(ro + r) * H + h) * Dh;
+                                for (uint32_t d = 0; d < Dh; ++d) {
+                                    const double fa = bf2f(oa[base + d]), fb = bf2f(ob[base + d]);
+                                    rn += (fa - fb) * (fa - fb); rd += fa * fa;
+                                }
+                                std::printf("         r=%u h=%u rel=%.3e a=%.5f b=%.5f\n",
+                                            r, h, std::sqrt(rn / std::max(rd, 1e-18)),
+                                            bf2f(oa[base]), bf2f(ob[base]));
+                            }
+                        }
+                    }
+                }
+                ro += tc.rcnt[b];
+            }
+        }
+        if (!pass && !is_f16) ok = false;
+    }
+    disp.set_v013_batch_bf16_cfg(0u, 0u, 0u);
+    disp.set_v013_batch_attn_opt_enabled(true);
+    std::printf("[%s] V0.13.0 T1A BF16 Batch NAX | f32_rel=%.3e kv_mm=%zu ring_mm=%zu\n",
+                ok ? "PASS" : "FAIL", worst_f32, kv_mm, rg_mm);
+
+    // --- V0.13.0 T1B: WHT-Q4 Batch NAX Accuracy (v12 baseline vs v13 w4/w2/w8/w4rg/w2rg) ---
+    {
+        const size_t hot_elems = size_t(68u) * 2u * Hk * Dh;
+        std::vector<int8_t>   qk_init(full_rows * Dh);
+        std::vector<uint8_t>  qv_init(full_rows * (Dh / 2u));
+        std::vector<__fp16> sk_init(full_rows * 8u);
+        std::vector<__fp16> sv_init(full_rows * 4u);
+        std::uniform_int_distribution<int> id8(-120, 120), iu8(0, 255);
+        std::uniform_real_distribution<float> fsc(0.005f, 0.04f);
+        for (auto& x : qk_init) x = int8_t(id8(rng));
+        for (auto& x : qv_init) x = uint8_t(iu8(rng));
+        for (auto& x : sk_init) x = __fp16(fsc(rng));
+        for (auto& x : sv_init) x = __fp16(fsc(rng));
+        std::vector<uint16_t> hot_init = rand_bf16(rng, hot_elems, 0.35f);
+
+        MetalBuffer b_wdsc = alloc_zero(dev, sizeof(attn_abi::BatchAttnWhtStreamDesc) * max_B);
+        std::vector<MetalBuffer> wk_a(max_B), wv_a(max_B), wk_b(max_B), wv_b(max_B);
+        std::vector<MetalBuffer> sk_a(max_B), sv_a(max_B), sk_b(max_B), sv_b(max_B);
+        std::vector<MetalBuffer> ht_a(max_B), ht_b(max_B);
+        for (uint32_t b = 0; b < max_B; ++b) {
+            wk_a[b] = alloc_zero(dev, full_rows * Dh);        wk_b[b] = alloc_zero(dev, full_rows * Dh);
+            wv_a[b] = alloc_zero(dev, full_rows * (Dh / 2u)); wv_b[b] = alloc_zero(dev, full_rows * (Dh / 2u));
+            sk_a[b] = alloc_zero(dev, full_rows * 8u * 2u);   sk_b[b] = alloc_zero(dev, full_rows * 8u * 2u);
+            sv_a[b] = alloc_zero(dev, full_rows * 4u * 2u);   sv_b[b] = alloc_zero(dev, full_rows * 4u * 2u);
+            ht_a[b] = alloc_zero(dev, hot_elems * 2u);        ht_b[b] = alloc_zero(dev, hot_elems * 2u);
+        }
+        (void)dev.commit_residency_shards();
+
+        struct WhtCase {
+            const char* name;
+            bool is_full;
+            bool has_hot;
+            uint32_t var; // 1=w4, 2=w2, 3=w8, 4=w4rg, 5=w2rg
+            uint32_t sp;
+            std::vector<uint32_t> pos0;
+            std::vector<uint32_t> rcnt;
+        };
+        const std::vector<WhtCase> wcases = {
+            {"auto B=16 SWA  R=51(m5) hot", false, true,  0u, 0u,
+             {1024,1043,2040,3072, 64,1036,1040,4096, 512,1022,1055,2048, 16,1039,2044,3080},
+             {4,3,4,2, 5,3,3,4, 2,3,4,3, 4,2,3,2}},
+            {"auto B=16 Full R=51(m5) hot", true,  true,  0u, 0u,
+             {1024,1043,2040,3072, 64,1036,1040,4090, 512,1022,1055,2048, 16,1039,2044,3080},
+             {4,3,4,2, 5,3,3,4, 2,3,4,3, 4,2,3,2}},
+            {"auto B=16 SWA  R=56(m6) hot", false, true,  0u, 0u,
+             {1024,1043,2040,3072, 64,1036,1040,4096, 512,1022,1055,2048, 16,1039,2044,3080},
+             {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2}},
+            {"auto B=16 Full R=56(m6) hot", true,  true,  0u, 0u,
+             {1024,1043,2040,3072, 64,1036,1040,4090, 512,1022,1055,2048, 16,1039,2044,3080},
+             {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2}},
+            {"w2rg B=16 SWA  R=56(m6) hot", false, true,  5u, 1u,
+             {1024,1043,2040,3072, 64,1036,1040,4096, 512,1022,1055,2048, 16,1039,2044,3080},
+             {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2}},
+            {"w2rg B=16 Full R=56(m6) noh", true,  false, 5u, 1u,
+             {1024,1043,2040,3072, 64,1036,1040,4090, 512,1022,1055,2048, 16,1039,2044,3080},
+             {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2}},
+            {"auto B=4  SWA  R=1  ht wrp ", false, true,  0u, 0u, {1024, 1043, 2040, 16},   {1, 1, 1, 1}},
+            {"auto B=4  Full R=4  ht     ", true,  true,  0u, 0u, {1024, 2048, 3072, 4090}, {4, 3, 4, 2}},
+            {"auto B=4  SWA  R=5  ht wrp ", false, true,  0u, 0u, {1036, 1043, 2040, 4096}, {5, 4, 3, 5}},
+            {"auto B=4  Full R=6  ht     ", true,  true,  0u, 0u, {1024, 2048, 3072, 4090}, {6, 5, 4, 6}},
+            {"auto B=4  SWA  R=6  ht wrp ", false, true,  0u, 0u, {1036, 1043, 2040, 4096}, {6, 5, 4, 6}},
+        };
+
+        double worst_wht = 0.0;
+        size_t wht_state_mm = 0;
+        for (const auto& tc : wcases) {
+            const uint32_t B = uint32_t(tc.pos0.size());
+            const size_t n_rows = tc.is_full ? full_rows : swa_rows;
+            uint32_t max_r = 0u, tot_r = 0u;
+            for (uint32_t b = 0; b < B; ++b) {
+                tot_r += tc.rcnt[b]; max_r = std::max(max_r, tc.rcnt[b]);
+                std::memcpy(rk_a[b].host_ptr, cr_init_k.data(), cr_elems * 2u);
+                std::memcpy(rk_b[b].host_ptr, cr_init_k.data(), cr_elems * 2u);
+                std::memcpy(rv_a[b].host_ptr, cr_init_v.data(), cr_elems * 2u);
+                std::memcpy(rv_b[b].host_ptr, cr_init_v.data(), cr_elems * 2u);
+                std::memcpy(wk_a[b].host_ptr, qk_init.data(), n_rows * Dh);
+                std::memcpy(wk_b[b].host_ptr, qk_init.data(), n_rows * Dh);
+                std::memcpy(wv_a[b].host_ptr, qv_init.data(), n_rows * (Dh / 2u));
+                std::memcpy(wv_b[b].host_ptr, qv_init.data(), n_rows * (Dh / 2u));
+                std::memcpy(sk_a[b].host_ptr, sk_init.data(), n_rows * 8u * 2u);
+                std::memcpy(sk_b[b].host_ptr, sk_init.data(), n_rows * 8u * 2u);
+                std::memcpy(sv_a[b].host_ptr, sv_init.data(), n_rows * 4u * 2u);
+                std::memcpy(sv_b[b].host_ptr, sv_init.data(), n_rows * 4u * 2u);
+                std::memcpy(ht_a[b].host_ptr, hot_init.data(), hot_elems * 2u);
+                std::memcpy(ht_b[b].host_ptr, hot_init.data(), hot_elems * 2u);
+            }
+            auto run_wside = [&](bool v13_en, MetalBuffer& out_b,
+                                 std::vector<MetalBuffer>& rkv, std::vector<MetalBuffer>& rvv,
+                                 std::vector<MetalBuffer>& wkv, std::vector<MetalBuffer>& wvv,
+                                 std::vector<MetalBuffer>& skv, std::vector<MetalBuffer>& svv,
+                                 std::vector<MetalBuffer>& htv) {
+                std::memset(out_b.host_ptr, 0, size_t(tot_r) * H * Dh * 2u);
+                auto* d = static_cast<attn_abi::BatchAttnWhtStreamDesc*>(b_wdsc.host_ptr);
+                uint32_t roff = 0u;
+                for (uint32_t b = 0; b < B; ++b) {
+                    d[b] = {rkv[b].view().gpu_addr, rvv[b].view().gpu_addr,
+                            wkv[b].view().gpu_addr, wvv[b].view().gpu_addr,
+                            skv[b].view().gpu_addr, svv[b].view().gpu_addr,
+                            tc.has_hot ? htv[b].view().gpu_addr : disp.dummy_view().gpu_addr,
+                            tc.is_full ? b_pt.view().gpu_addr : disp.dummy_view().gpu_addr,
+                            tc.pos0[b], roff, tc.rcnt[b], {0u}};
+                    roff += tc.rcnt[b];
+                }
+                BatchAttnDecodeDispatch bd{};
+                bd.q_raw = b_q.view(); bd.r_raw = b_r.view(); bd.gate = b_g.view(); bd.sink = b_s.view();
+                bd.k_raw = b_k.view(); bd.v_raw = b_v.view();
+                bd.k_taps = tc.is_full ? b_kt.view() : BufferView{};
+                bd.v_taps = tc.is_full ? b_vt.view() : BufferView{};
+                bd.q_l2_scale = b_qsc.view(); bd.rel_l2_scale = b_rsc.view(); bd.rel_proj_t = b_rpj.view();
+                bd.k_sconv_w = b_ksw.view(); bd.v_sconv_w = b_vsw.view();
+                bd.stream_descs = b_wdsc.view(); bd.out_gated = out_b.view();
+                bd.num_streams = B; bd.max_rcnt = max_r; bd.ring_capacity = ring_cap; bd.page_tokens = page_tok;
+                bd.kv_dtype = KVDtype::WHT_KQ8B16_VQ4B32; bd.is_full_visit = tc.is_full;
+                bd.open_verify = true; bd.has_hot_bf16 = tc.has_hot;
+                disp.set_v012_batch_attn_opt_enabled(true);
+                disp.set_v012_batch_cfg(0u, 0u);
+                disp.set_v013_wht_opt_enabled(v13_en);
+                disp.set_v013_batch_wht_cfg(tc.var, tc.sp, tc.sp);
+                (void)strm.begin_frame();
+                disp.encode_attn_decode_batch(strm, bd);
+                uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+            };
+            run_wside(false, b_oa, rk_a, rv_a, wk_a, wv_a, sk_a, sv_a, ht_a);
+            run_wside(true,  b_ob, rk_b, rv_b, wk_b, wv_b, sk_b, sv_b, ht_b);
+
+            const auto* oa = static_cast<const uint16_t*>(b_oa.host_ptr);
+            const auto* ob = static_cast<const uint16_t*>(b_ob.host_ptr);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < size_t(tot_r) * H * Dh; ++i) {
+                const double fa = bf2f(oa[i]), fb = bf2f(ob[i]);
+                num += (fa - fb) * (fa - fb); den += fa * fa;
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-18));
+            worst_wht = std::max(worst_wht, rel);
+            size_t st_mm = 0;
+            for (uint32_t b = 0; b < B; ++b) {
+                if (std::memcmp(rk_a[b].host_ptr, rk_b[b].host_ptr, cr_elems * 2u) != 0) ++st_mm;
+                if (std::memcmp(rv_a[b].host_ptr, rv_b[b].host_ptr, cr_elems * 2u) != 0) ++st_mm;
+                if (std::memcmp(wk_a[b].host_ptr, wk_b[b].host_ptr, n_rows * Dh) != 0) ++st_mm;
+                if (std::memcmp(wv_a[b].host_ptr, wv_b[b].host_ptr, n_rows * (Dh / 2u)) != 0) ++st_mm;
+                if (std::memcmp(sk_a[b].host_ptr, sk_b[b].host_ptr, n_rows * 8u * 2u) != 0) ++st_mm;
+                if (std::memcmp(sv_a[b].host_ptr, sv_b[b].host_ptr, n_rows * 4u * 2u) != 0) ++st_mm;
+                if (std::memcmp(ht_a[b].host_ptr, ht_b[b].host_ptr, hot_elems * 2u) != 0) ++st_mm;
+            }
+            wht_state_mm += st_mm;
+            const bool pass = (rel <= 1.2e-3) && (st_mm == 0);
+            std::printf("  [%s] V013-T1B %-28s rel_l2=%.3e state_mm=%zu\n",
+                        pass ? "PASS" : "FAIL", tc.name, rel, st_mm);
+            if (!pass) {
+                static int werr_cnt = 0;
+                if (werr_cnt < 3) {
+                    ++werr_cnt;
+                    uint32_t ro = 0u;
+                    for (uint32_t b = 0; b < B; ++b) {
+                        double sn = 0.0, sd = 0.0;
+                        for (size_t i = size_t(ro) * H * Dh; i < size_t(ro + tc.rcnt[b]) * H * Dh; ++i) {
+                            const double fa = bf2f(oa[i]), fb = bf2f(ob[i]);
+                            sn += (fa - fb) * (fa - fb); sd += fa * fa;
+                        }
+                        const double srel = std::sqrt(sn / std::max(sd, 1e-18));
+                        if (srel > 1e-3) {
+                            std::printf("    b=%2u pos0=%4u rcnt=%u rel=%.3e", b, tc.pos0[b], tc.rcnt[b], srel);
+                            for (uint32_t r = 0; r < tc.rcnt[b]; ++r) {
+                                double rn = 0.0, rd = 0.0;
+                                for (size_t i = size_t(ro + r) * H * Dh; i < size_t(ro + r + 1u) * H * Dh; ++i) {
+                                    const double fa = bf2f(oa[i]), fb = bf2f(ob[i]);
+                                    rn += (fa - fb) * (fa - fb); rd += fa * fa;
+                                }
+                                std::printf(" r%u=%.1e", r, std::sqrt(rn / std::max(rd, 1e-18)));
+                            }
+                            std::printf("\n");
+                            if (b == 0u && werr_cnt == 1) {
+                                for (uint32_t r = 0; r < tc.rcnt[b]; ++r) {
+                                    for (uint32_t h = 0; h < 6u; ++h) {
+                                        double hn = 0.0, hd = 0.0;
+                                        const size_t base = (size_t(ro + r) * H + h) * Dh;
+                                        for (uint32_t d = 0; d < Dh; ++d) {
+                                            const double fa = bf2f(oa[base + d]), fb = bf2f(ob[base + d]);
+                                            hn += (fa - fb) * (fa - fb); hd += fa * fa;
+                                        }
+                                        std::printf("      r=%u h=%u (ql=%2u) rel=%.2e a0=%.5f b0=%.5f\n",
+                                                    r, h, r * 3u + (h % 3u), std::sqrt(hn / std::max(hd, 1e-18)),
+                                                    bf2f(oa[base]), bf2f(ob[base]));
+                                    }
+                                }
+                            }
+                        }
+                        ro += tc.rcnt[b];
+                    }
+                }
+                ok = false;
+            }
+        }
+        disp.set_v013_batch_wht_cfg(0u, 0u, 0u);
+        disp.set_v013_wht_opt_enabled(true);
+        std::printf("[%s] V0.13.0 T1B WHT-Q4 Batch NAX | rel=%.3e state_mm=%zu\n",
+                    (ok && wht_state_mm == 0) ? "PASS" : "FAIL", worst_wht, wht_state_mm);
+    }
+    return ok;
+}
+
+void run_bench_v013_t1(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    std::printf("\n=== V0.13.0 TARGET 1A SWEEP & PAIRED ABBA (dropping cycle 0): BF16 Batch NAX ===\n");
+    constexpr uint32_t H = kNumQHeads, Hk = kNumKVHeads, Dh = kHeadDim, d_rel = kDRel, E_rel = kRelExtent;
+    constexpr uint32_t ring_cap = 1040u, page_tok = 256u, conv_rr = 19u;
+    constexpr uint32_t max_B = 16u, max_R = 96u, n_pg = 68u;
+
+    std::vector<int32_t> pt_v(n_pg);
+    for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+    MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+    MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+    MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+    MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.3f));
+    MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+    MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+    MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H * Dh, 0.5f));
+    MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H * d_rel, 0.5f));
+    MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H * Dh, 0.5f));
+    MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * H, 0.5f));
+    MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * Dh, 0.5f));
+    MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * Dh, 0.5f));
+    MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * 4u, 0.1f));
+    MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, size_t(max_R) * Hk * 4u, 0.1f));
+    MetalBuffer b_o   = alloc_zero(dev, size_t(max_R) * H * Dh * 2u);
+    MetalBuffer b_dsc = alloc_zero(dev, sizeof(attn_abi::BatchAttnStreamDesc) * max_B);
+
+    const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+    const size_t swa_rows  = size_t(Hk) * ring_cap;
+    const size_t cr_elems  = size_t(conv_rr) * Hk * Dh;
+    std::vector<uint16_t> bf_tpl(full_rows * Dh);
+    for (size_t i = 0; i < bf_tpl.size(); ++i) bf_tpl[i] = uint16_t(0x3D00u + (i & 0xFFu));
+
+    std::vector<MetalBuffer> rk(max_B), rv(max_B), bf_kf(max_B), bf_vf(max_B), bf_ks(max_B), bf_vs(max_B);
+    for (uint32_t b = 0; b < max_B; ++b) {
+        rk[b]    = alloc_zero(dev, cr_elems * 2u);
+        rv[b]    = alloc_zero(dev, cr_elems * 2u);
+        bf_kf[b] = alloc_fill(dev, bf_tpl);
+        bf_vf[b] = alloc_fill(dev, bf_tpl);
+        bf_ks[b] = alloc_zero(dev, swa_rows * Dh * 2u);
+        bf_vs[b] = alloc_zero(dev, swa_rows * Dh * 2u);
+        std::memcpy(bf_ks[b].host_ptr, bf_tpl.data(), swa_rows * Dh * 2u);
+        std::memcpy(bf_vs[b].host_ptr, bf_tpl.data(), swa_rows * Dh * 2u);
+    }
+    (void)dev.commit_residency_shards();
+
+    auto run_us = [&](const std::function<void()>& fn, uint32_t reps) -> double {
+        (void)strm.begin_frame();
+        for (uint32_t r = 0; r < reps; ++r) {
+            fn();
+            if (r + 1u < reps) strm.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+        return strm.last_gpu_duration_us() / double(reps);
+    };
+    struct PairRes { double a_us, b_us; };
+    auto abba = [&](const std::function<void()>& fa, const std::function<void()>& fb, uint32_t reps, int cycles = 4) {
+        (void)run_us(fa, reps); (void)run_us(fb, reps);
+        double sa = 0.0, sb = 0.0;
+        for (int c = 0; c < cycles; ++c) {
+            const double a1 = run_us(fa, reps), b1 = run_us(fb, reps);
+            const double b2 = run_us(fb, reps), a2 = run_us(fa, reps);
+            if (c > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
+        }
+        return PairRes{sa / double(cycles - 1), sb / double(cycles - 1)};
+    };
+    auto mk_bd = [&](bool is_full, uint32_t B, uint32_t pos0, uint32_t rcnt) {
+        auto* d = static_cast<attn_abi::BatchAttnStreamDesc*>(b_dsc.host_ptr);
+        for (uint32_t b = 0; b < B; ++b) {
+            d[b] = {rk[b].view().gpu_addr, rv[b].view().gpu_addr,
+                    (is_full ? bf_kf[b] : bf_ks[b]).view().gpu_addr,
+                    (is_full ? bf_vf[b] : bf_vs[b]).view().gpu_addr,
+                    is_full ? b_pt.view().gpu_addr : disp.dummy_view().gpu_addr,
+                    pos0, b * rcnt, rcnt, {0u, 0u, 0u}};
+        }
+        BatchAttnDecodeDispatch bd{};
+        bd.q_raw = b_q.view(); bd.r_raw = b_r.view(); bd.gate = b_g.view(); bd.sink = b_s.view();
+        bd.k_raw = b_k.view(); bd.v_raw = b_v.view();
+        bd.k_taps = is_full ? b_kt.view() : BufferView{};
+        bd.v_taps = is_full ? b_vt.view() : BufferView{};
+        bd.q_l2_scale = b_qsc.view(); bd.rel_l2_scale = b_rsc.view(); bd.rel_proj_t = b_rpj.view();
+        bd.k_sconv_w = b_ksw.view(); bd.v_sconv_w = b_vsw.view();
+        bd.stream_descs = b_dsc.view(); bd.out_gated = b_o.view();
+        bd.num_streams = B; bd.max_rcnt = rcnt; bd.ring_capacity = ring_cap; bd.page_tokens = page_tok;
+        bd.kv_dtype = KVDtype::BF16; bd.is_full_visit = is_full; bd.open_verify = true;
+        return bd;
+    };
+    auto mk_rag = [&](bool is_full, int rmode) {
+        const uint32_t rcnts_51[16] = {4,3,4,2, 5,3,3,4, 2,3,4,3, 4,2,3,2};
+        const uint32_t rcnts_56[16] = {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2};
+        const uint32_t* rv_arr = (rmode == 0) ? rcnts_51 : rcnts_56;
+        const uint32_t max_r   = (rmode == 0) ? 5u : 6u;
+        auto* d = static_cast<attn_abi::BatchAttnStreamDesc*>(b_dsc.host_ptr);
+        uint32_t roff = 0u;
+        for (uint32_t b = 0; b < 16u; ++b) {
+            const uint32_t p0 = 1024u + ((b * 19u + 7u) & 63u);
+            d[b] = {rk[b].view().gpu_addr, rv[b].view().gpu_addr,
+                    (is_full ? bf_kf[b] : bf_ks[b]).view().gpu_addr,
+                    (is_full ? bf_vf[b] : bf_vs[b]).view().gpu_addr,
+                    is_full ? b_pt.view().gpu_addr : disp.dummy_view().gpu_addr,
+                    p0, roff, rv_arr[b], {0u, 0u, 0u}};
+            roff += rv_arr[b];
+        }
+        BatchAttnDecodeDispatch bd{};
+        bd.q_raw = b_q.view(); bd.r_raw = b_r.view(); bd.gate = b_g.view(); bd.sink = b_s.view();
+        bd.k_raw = b_k.view(); bd.v_raw = b_v.view();
+        bd.k_taps = is_full ? b_kt.view() : BufferView{};
+        bd.v_taps = is_full ? b_vt.view() : BufferView{};
+        bd.q_l2_scale = b_qsc.view(); bd.rel_l2_scale = b_rsc.view(); bd.rel_proj_t = b_rpj.view();
+        bd.k_sconv_w = b_ksw.view(); bd.v_sconv_w = b_vsw.view();
+        bd.stream_descs = b_dsc.view(); bd.out_gated = b_o.view();
+        bd.num_streams = 16u; bd.max_rcnt = max_r; bd.ring_capacity = ring_cap; bd.page_tokens = page_tok;
+        bd.kv_dtype = KVDtype::BF16; bd.is_full_visit = is_full; bd.open_verify = true;
+        return bd;
+    };
+
+    // Warmup
+    disp.set_v012_batch_attn_opt_enabled(true); disp.set_v012_batch_cfg(0u, 0u);
+    disp.set_v013_batch_attn_opt_enabled(false);
+    { auto bdw = mk_bd(true, 16u, 4096u, 4u); for (int w = 0; w < 4; ++w) (void)run_us([&] { disp.encode_attn_decode_batch(strm, bdw); }, 4u); }
+
+    // 1. Variant Sweep at B=16 RAGGED R=56(m6) & R=51(m5) and B=16 R=4 L=1024/4096
+    std::printf("\n--- 1. Variant Sweep @ B=16 (v12 baseline vs w4 / w2 / w4h / w2h / w4q / w4p64) ---\n");
+    const char* vnames[6] = {"w4_f32 ", "w2_f32 ", "w4_f16 ", "w2_f16 ", "w4q_f32", "p64_f32"};
+    for (int rmode = 0; rmode < 2; ++rmode) {
+        auto bds = mk_rag(false, rmode);
+        auto bdf = mk_rag(true,  rmode);
+        std::printf("  [B=16 RAGGED %s]:\n", rmode == 0 ? "R=51(m5)" : "R=56(m6)");
+        for (uint32_t v = 1u; v <= 6u; ++v) {
+            if (rmode == 0 && v >= 5u) continue;
+            const auto rs = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bds); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, 1u, 1u); disp.encode_attn_decode_batch(strm, bds); }, 4u, 4);
+            const auto rf = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bdf); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, 1u, 1u); disp.encode_attn_decode_batch(strm, bdf); }, 4u, 4);
+            const double ta = (rs.a_us * 36.0 + rf.a_us * 12.0) * 1e-3;
+            const double tb = (rs.b_us * 36.0 + rf.b_us * 12.0) * 1e-3;
+            std::printf("    %s | SWA %5.1f->%5.1f (%4.2fx) | Full %5.1f->%5.1f (%4.2fx) | 48v: %5.2f->%5.2f ms (%+.2f ms, %4.2fx)\n",
+                        vnames[v - 1u], rs.a_us, rs.b_us, rs.a_us / rs.b_us,
+                        rf.a_us, rf.b_us, rf.a_us / rf.b_us, ta, tb, tb - ta, ta / tb);
+        }
+    }
+    for (uint32_t L : {1024u, 4096u}) {
+        auto bds = mk_bd(false, 16u, L, 4u);
+        auto bdf = mk_bd(true,  16u, L, 4u);
+        std::printf("  [B=16 L=%u R=4]:\n", L);
+        for (uint32_t v = 1u; v <= 6u; ++v) {
+            const auto rs = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bds); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, 1u, 1u); disp.encode_attn_decode_batch(strm, bds); }, 4u, 4);
+            const auto rf = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bdf); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, 1u, 1u); disp.encode_attn_decode_batch(strm, bdf); }, 3u, 4);
+            const double ta = (rs.a_us * 36.0 + rf.a_us * 12.0) * 1e-3;
+            const double tb = (rs.b_us * 36.0 + rf.b_us * 12.0) * 1e-3;
+            std::printf("    %s | SWA %5.1f->%5.1f (%4.2fx) | Full %6.1f->%6.1f (%4.2fx) | 48v: %5.2f->%5.2f ms (%+.2f ms, %4.2fx)\n",
+                        vnames[v - 1u], rs.a_us, rs.b_us, rs.a_us / rs.b_us,
+                        rf.a_us, rf.b_us, rf.a_us / rf.b_us, ta, tb, tb - ta, ta / tb);
+        }
+    }
+
+    // 2. B=4 Variant + Split-K Sweep (L=1024, 4096; R=1, 2, 4, 6)
+    std::printf("\n--- 2. B=4 Variant & Split-K Sweep (v12 baseline vs v13 w4/w2/w4h/w2h x sp=1,2,4) ---\n");
+    for (uint32_t L : {1024u, 4096u}) {
+        for (uint32_t rcnt : {1u, 2u, 4u, 6u}) {
+            if (L == 4096u && (rcnt == 1u || rcnt == 2u)) continue;
+            auto bds = mk_bd(false, 4u, L, rcnt);
+            auto bdf = mk_bd(true,  4u, L, rcnt);
+            std::printf("  [B=4 L=%u R=%u]:\n", L, rcnt);
+            for (uint32_t v : {1u, 2u, 3u, 4u}) {
+                for (uint32_t sp : {1u, 2u, 4u}) {
+                    const auto rs = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bds); },
+                                         [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, sp, sp); disp.encode_attn_decode_batch(strm, bds); }, 8u, 4);
+                    const auto rf = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bdf); },
+                                         [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, sp, sp); disp.encode_attn_decode_batch(strm, bdf); }, 6u, 4);
+                    const double ta = (rs.a_us * 36.0 + rf.a_us * 12.0) * 1e-3;
+                    const double tb = (rs.b_us * 36.0 + rf.b_us * 12.0) * 1e-3;
+                    std::printf("    %s sp=%u | SWA %5.1f->%5.1f (%4.2fx) | Full %5.1f->%5.1f (%4.2fx) | 48v: %5.2f->%5.2f ms (%+.2f ms, %4.2fx)\n",
+                                vnames[v - 1u], sp, rs.a_us, rs.b_us, rs.a_us / rs.b_us,
+                                rf.a_us, rf.b_us, rf.a_us / rf.b_us, ta, tb, tb - ta, ta / tb);
+                }
+            }
+        }
+    }
+
+    // 3. B=16 R=1, 2, 6, L=1024, 16384 check
+    std::printf("\n--- 3. B=16 R=1, 2, 6 & L=16384 Sweep ---\n");
+    for (uint32_t rcnt : {1u, 2u, 6u}) {
+        auto bds = mk_bd(false, 16u, 1024u, rcnt);
+        auto bdf = mk_bd(true,  16u, 1024u, rcnt);
+        for (uint32_t v : {1u, 2u, 3u, 4u}) {
+            const auto rs = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bds); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, 1u, 1u); disp.encode_attn_decode_batch(strm, bds); }, 4u, 4);
+            const auto rf = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_batch(strm, bdf); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true); disp.set_v013_batch_bf16_cfg(v, 1u, 1u); disp.encode_attn_decode_batch(strm, bdf); }, 4u, 4);
+            const double ta = (rs.a_us * 36.0 + rf.a_us * 12.0) * 1e-3;
+            const double tb = (rs.b_us * 36.0 + rf.b_us * 12.0) * 1e-3;
+            std::printf("  B=16 L= 1024 R=%u %s | SWA %5.1f->%5.1f (%4.2fx) | Full %6.1f->%6.1f (%4.2fx) | 48v: %5.2f->%5.2f ms (%+.2f ms, %4.2fx)\n",
+                        rcnt, vnames[v - 1u], rs.a_us, rs.b_us, rs.a_us / rs.b_us,
+                        rf.a_us, rf.b_us, rf.a_us / rf.b_us, ta, tb, tb - ta, ta / tb);
+        }
+    }
+    disp.set_v013_batch_bf16_cfg(0u, 0u, 0u);
+    disp.set_v013_batch_attn_opt_enabled(true);
+}
+
+void run_diag_v013(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    std::printf("\n=== V0.13.0 WHT-Q4 BATCH OCCUPANCY & PAIRED ABBA SWEEP (dropping cycle 0) ===\n");
+    const char* pnames[] = {
+        "ink_attn_decode_mr1_g3_batch_v13_w4",
+        "ink_attn_decode_mr5_g3_batch_v13_w2",
+        "ink_attn_decode_mr5_g3_batch_v13_w4",
+        "ink_attn_decode_mr5_g3_batch_v13_w8",
+        "ink_attn_decode_mr6_g3_batch_v13_w4",
+        "ink_attn_decode_mr1_whtq4_g3_batch_v12",
+        "ink_attn_decode_mr4_whtq4_g3_batch_v12",
+        "ink_attn_decode_mr6_whtq4_g3_batch_v12",
+        "ink_attn_decode_mr4_whtq4_g3_batch_v12_w8",
+        "ink_attn_decode_mr6_whtq4_g3_batch_v12_w8",
+        "ink_attn_decode_mr1_whtq4_g3_batch_v13_w4",
+        "ink_attn_decode_mr4_whtq4_g3_batch_v13_w4",
+        "ink_attn_decode_mr5_whtq4_g3_batch_v13_w4",
+        "ink_attn_decode_mr6_whtq4_g3_batch_v13_w4",
+        "ink_attn_decode_mr6_whtq4_g3_batch_v13_w4rg",
+        "ink_attn_decode_mr1_whtq4_g3_batch_v13_w2",
+        "ink_attn_decode_mr4_whtq4_g3_batch_v13_w2",
+        "ink_attn_decode_mr5_whtq4_g3_batch_v13_w2",
+        "ink_attn_decode_mr6_whtq4_g3_batch_v13_w2",
+        "ink_attn_decode_mr6_whtq4_g3_batch_v13_w2rg",
+        "ink_attn_decode_mr4_whtq4_g3_batch_v13_w8",
+        "ink_attn_decode_mr5_whtq4_g3_batch_v13_w8",
+        "ink_attn_decode_mr6_whtq4_g3_batch_v13_w8",
+    };
+    for (const char* nm : pnames) {
+        MetalPipeline pl{};
+        if (dev.get_pipeline(nm, &pl).ok()) {
+            std::printf("  %-46s max_thr=%4u (%2u warps/core)\n",
+                        nm, pl.max_threads_per_threadgroup, pl.max_threads_per_threadgroup / 32u);
+        }
+    }
+
+    constexpr uint32_t H = kNumQHeads, Hk = kNumKVHeads, Dh = kHeadDim, d_rel = kDRel, E_rel = kRelExtent;
+    constexpr uint32_t ring_cap = 1040u, page_tok = 256u, conv_rr = 19u, max_B = 16u, n_pg = 20u;
+    const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+    const size_t hot_elems = size_t(68u) * 2u * Hk * Dh;
+
+    std::vector<int32_t> pt_v(n_pg); for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+    MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+    MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+    MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+    MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.35f));
+    MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, max_B * 6u * H * Dh, 0.5f));
+    MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, max_B * 6u * H * d_rel, 0.5f));
+    MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, max_B * 6u * H * Dh, 0.5f));
+    MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, max_B * 6u * H, 0.5f));
+    MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, max_B * 6u * Hk * Dh, 0.5f));
+    MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, max_B * 6u * Hk * Dh, 0.5f));
+    MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, max_B * 6u * Hk * 4u, 0.1f));
+    MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, max_B * 6u * Hk * 4u, 0.1f));
+    MetalBuffer b_o   = alloc_zero(dev, max_B * 6u * H * Dh * 2u);
+    MetalBuffer b_dsc = alloc_zero(dev, sizeof(attn_abi::BatchAttnWhtStreamDesc) * max_B);
+
+    std::vector<int8_t>   qk_tpl(full_rows * Dh, int8_t(17));
+    std::vector<uint8_t>  qv_tpl(full_rows * (Dh / 2u), uint8_t(0x77));
+    std::vector<__fp16>   sk_tpl(full_rows * 8u, __fp16(0.02f));
+    std::vector<__fp16>   sv_tpl(full_rows * 4u, __fp16(0.02f));
+    std::vector<uint16_t> ht_tpl = rand_bf16(rng, hot_elems, 0.35f);
+    std::vector<MetalBuffer> rk(max_B), rv(max_B), wk(max_B), wv(max_B), sk(max_B), sv(max_B), ht(max_B);
+    for (uint32_t b = 0; b < max_B; ++b) {
+        rk[b] = alloc_zero(dev, conv_rr * Hk * Dh * 2u);
+        rv[b] = alloc_zero(dev, conv_rr * Hk * Dh * 2u);
+        wk[b] = alloc_fill(dev, qk_tpl);
+        wv[b] = alloc_fill(dev, qv_tpl);
+        sk[b] = alloc_fill(dev, sk_tpl);
+        sv[b] = alloc_fill(dev, sv_tpl);
+        ht[b] = alloc_fill(dev, ht_tpl);
+    }
+    (void)dev.commit_residency_shards();
+
+    auto run_wht_us = [&](const BatchAttnDecodeDispatch& bd, bool v13_en, uint32_t var, uint32_t sp, uint32_t reps) -> double {
+        disp.set_v012_batch_attn_opt_enabled(true);
+        disp.set_v012_batch_cfg(0u, 0u);
+        disp.set_v013_wht_opt_enabled(v13_en);
+        disp.set_v013_batch_wht_cfg(var, sp, sp);
+        (void)strm.begin_frame();
+        for (uint32_t i = 0; i < reps; ++i) {
+            disp.encode_attn_decode_batch(strm, bd);
+            if (i + 1u < reps) strm.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+        return strm.last_gpu_duration_us() / double(reps);
+    };
+    auto setup_wbd = [&](bool is_full, uint32_t B_cur, const std::vector<uint32_t>& p0s,
+                         const std::vector<uint32_t>& rcs, uint32_t max_r) {
+        auto* d = static_cast<attn_abi::BatchAttnWhtStreamDesc*>(b_dsc.host_ptr);
+        uint32_t ro = 0u;
+        for (uint32_t b = 0; b < B_cur; ++b) {
+            d[b] = {rk[b].view().gpu_addr, rv[b].view().gpu_addr,
+                    wk[b].view().gpu_addr, wv[b].view().gpu_addr,
+                    sk[b].view().gpu_addr, sv[b].view().gpu_addr,
+                    ht[b].view().gpu_addr,
+                    is_full ? b_pt.view().gpu_addr : disp.dummy_view().gpu_addr,
+                    p0s[b], ro, rcs[b], {0u}};
+            ro += rcs[b];
+        }
+        BatchAttnDecodeDispatch bd{};
+        bd.q_raw = b_q.view(); bd.r_raw = b_r.view(); bd.gate = b_g.view(); bd.sink = b_s.view();
+        bd.k_raw = b_k.view(); bd.v_raw = b_v.view();
+        bd.k_taps = is_full ? b_kt.view() : BufferView{};
+        bd.v_taps = is_full ? b_vt.view() : BufferView{};
+        bd.q_l2_scale = b_qsc.view(); bd.rel_l2_scale = b_rsc.view(); bd.rel_proj_t = b_rpj.view();
+        bd.k_sconv_w = b_ksw.view(); bd.v_sconv_w = b_vsw.view();
+        bd.stream_descs = b_dsc.view(); bd.out_gated = b_o.view();
+        bd.num_streams = B_cur; bd.max_rcnt = max_r; bd.ring_capacity = ring_cap; bd.page_tokens = page_tok;
+        bd.kv_dtype = KVDtype::WHT_KQ8B16_VQ4B32; bd.is_full_visit = is_full;
+        bd.open_verify = true; bd.has_hot_bf16 = true;
+        return bd;
+    };
+    auto abba_wht = [&](const char* lbl, uint32_t B_cur, const std::vector<uint32_t>& p0s,
+                        const std::vector<uint32_t>& rcs, uint32_t max_r,
+                        uint32_t var, uint32_t sp, uint32_t reps) {
+        auto run_side_pair = [&](bool is_full, double& out_a, double& out_b) {
+            auto bd = setup_wbd(is_full, B_cur, p0s, rcs, max_r);
+            (void)run_wht_us(bd, false, 0u, 0u, reps);
+            (void)run_wht_us(bd, true,  var, sp, reps);
+            double sa = 0.0, sb = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                const double a1 = run_wht_us(bd, false, 0u, 0u, reps);
+                const double b1 = run_wht_us(bd, true,  var, sp, reps);
+                const double b2 = run_wht_us(bd, true,  var, sp, reps);
+                const double a2 = run_wht_us(bd, false, 0u, 0u, reps);
+                if (c > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
+            }
+            out_a = sa / 3.0; out_b = sb / 3.0;
+        };
+        double sa = 0, sb = 0, fa = 0, fb = 0;
+        run_side_pair(false, sa, sb);
+        run_side_pair(true,  fa, fb);
+        const double ta = (sa * 36.0 + fa * 12.0) * 1e-3, tb = (sb * 36.0 + fb * 12.0) * 1e-3;
+        std::printf("  %-28s | SWA %5.1f->%5.1f (%4.2fx) | Full %5.1f->%5.1f (%4.2fx) | 48v: %5.2f->%5.2f ms (%+.2f, %4.2fx)\n",
+                    lbl, sa, sb, sa / sb, fa, fb, fa / fb, ta, tb, tb - ta, ta / tb);
+    };
+
+    const std::vector<uint32_t> p16_rag = {1031,1050,1069,1088, 1043,1062,1081,1036, 1055,1074,1029,1048, 1067,1086,1041,1060};
+    const std::vector<uint32_t> r16_51  = {4,3,4,2, 5,3,3,4, 2,3,4,3, 4,2,3,2};
+    const std::vector<uint32_t> r16_56  = {4,4,3,5, 6,3,4,2, 3,4,3,4, 5,2,2,2};
+    const std::vector<uint32_t> p16_1k(16, 1024u), r16_1(16, 1u), r16_2(16, 2u), r16_4(16, 4u), r16_6(16, 6u);
+    const std::vector<uint32_t> p4_1k(4, 1024u), p4_4k(4, 4096u), r4_1(4, 1u), r4_2(4, 2u), r4_4(4, 4u), r4_5(4, 5u), r4_6(4, 6u);
+
+    // Warmup GPU clocks so first ABBA entry is thermally steady
+    { auto bdw = setup_wbd(true, 16u, p16_1k, r16_4, 4u); for (int w = 0; w < 6; ++w) (void)run_wht_us(bdw, false, 0u, 0u, 4u); }
+
+    std::printf("\n--- WHT-Q4 Batch Paired ABBA (v12 baseline vs v13 auto) ---\n");
+    abba_wht("B16 R51(m5) auto(w4)",   16u, p16_rag, r16_51, 5u, 0u, 0u, 4u);
+    abba_wht("B16 R56(m6) auto(w8)",   16u, p16_rag, r16_56, 6u, 0u, 0u, 4u);
+    abba_wht("B16 R56(m6) w2rg",       16u, p16_rag, r16_56, 6u, 5u, 1u, 4u);
+    abba_wht("B16 1K R=1  auto(w4)",   16u, p16_1k,  r16_1,  1u, 0u, 0u, 4u);
+    abba_wht("B16 1K R=2  auto(w4)",   16u, p16_1k,  r16_2,  2u, 0u, 0u, 4u);
+    abba_wht("B16 1K R=4  auto(w4)",   16u, p16_1k,  r16_4,  4u, 0u, 0u, 4u);
+    abba_wht("B16 1K R=6  auto(w8)",   16u, p16_1k,  r16_6,  6u, 0u, 0u, 4u);
+    abba_wht("B16 1K R=6  w2rg",       16u, p16_1k,  r16_6,  6u, 5u, 1u, 4u);
+    abba_wht("B4  1K R=1  auto(w8)",    4u, p4_1k,   r4_1,   1u, 0u, 0u, 6u);
+    abba_wht("B4  1K R=2  auto(w8)",    4u, p4_1k,   r4_2,   2u, 0u, 0u, 6u);
+    abba_wht("B4  1K R=4  auto(w8)",    4u, p4_1k,   r4_4,   4u, 0u, 0u, 6u);
+    abba_wht("B4  1K R=5  auto(w8)",    4u, p4_1k,   r4_5,   5u, 0u, 0u, 6u);
+    abba_wht("B4  1K R=6  auto(w8)",    4u, p4_1k,   r4_6,   6u, 0u, 0u, 6u);
+    abba_wht("B4  4K R=4  auto(w8)",    4u, p4_4k,   r4_4,   4u, 0u, 0u, 5u);
+    abba_wht("B4  4K R=4  w8 sp=4",     4u, p4_4k,   r4_4,   4u, 3u, 4u, 5u);
+    abba_wht("B4  4K R=6  auto(w8)",    4u, p4_4k,   r4_6,   6u, 0u, 0u, 5u);
+    abba_wht("B4  4K R=6  w8 sp=4",     4u, p4_4k,   r4_6,   6u, 3u, 4u, 5u);
+    disp.set_v013_batch_wht_cfg(0u, 0u, 0u);
+    disp.set_v013_wht_opt_enabled(true);
+}
+
+void run_diag_v013_wht1(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    std::printf("\n=== V0.13.0 TARGET 1B-2 WHT-Q4 c=1: ACCURACY + PAIRED ABBA SWEEP ===\n");
+    constexpr uint32_t H = kNumQHeads, Hk = kNumKVHeads, Dh = kHeadDim, d_rel = kDRel, E_rel = kRelExtent;
+    constexpr uint32_t ring_cap = 1040u, page_tok = 256u, conv_rr = 19u, Rmax = 16u;
+    constexpr uint32_t n_pg = 132u; // 33792 tokens > 32K
+
+    std::vector<int32_t> pt_v(n_pg);
+    for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+    MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+    MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+    MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+    MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.35f));
+    MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, Rmax * H * Dh, 0.55f));
+    MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, Rmax * H * d_rel, 0.55f));
+    MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, Rmax * H * Dh, 0.6f));
+    MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, Rmax * H, 0.5f));
+    MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * Dh, 0.45f));
+    MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * Dh, 0.45f));
+    MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * 4u, 0.2f));
+    MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * 4u, 0.2f));
+    MetalBuffer b_o   = alloc_zero(dev, Rmax * H * Dh * 2u);
+    MetalBuffer b_o1  = alloc_zero(dev, Rmax * H * Dh * 2u);
+    MetalBuffer b_ws  = alloc_zero(dev, 64u * 1024u * 1024u);
+
+    const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+    std::vector<uint8_t>  kq_dat(full_rows * Dh), vq_dat(full_rows * (Dh / 2u));
+    std::vector<uint16_t> ksc_dat(full_rows * 8u, 0x2E66u), vsc_dat(full_rows * 4u, 0x2E66u);
+    for (size_t i = 0; i < kq_dat.size(); ++i) kq_dat[i] = uint8_t((i * 131u + 17u) & 0xFFu);
+    for (size_t i = 0; i < vq_dat.size(); ++i) vq_dat[i] = uint8_t((i * 73u + 5u) & 0xFFu);
+    MetalBuffer b_kk = alloc_fill(dev, kq_dat), b_kv = alloc_fill(dev, vq_dat);
+    MetalBuffer b_sk = alloc_fill(dev, ksc_dat), b_sv = alloc_fill(dev, vsc_dat);
+    MetalBuffer b_ht = alloc_zero(dev, 68u * 2u * Hk * Dh * 2u);
+    MetalBuffer b_rk = alloc_zero(dev, conv_rr * Hk * Dh * 2u), b_rv = alloc_zero(dev, conv_rr * Hk * Dh * 2u);
+    (void)dev.commit_residency_shards();
+
+    auto run_sync = [&](const std::function<void()>& fn) {
+        (void)strm.begin_frame();
+        fn();
+        uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+    };
+    auto run_us = [&](const std::function<void()>& fn, uint32_t reps) -> double {
+        (void)strm.begin_frame();
+        for (uint32_t r = 0; r < reps; ++r) {
+            fn();
+            if (r + 1u < reps) strm.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+        return strm.last_gpu_duration_us() / double(reps);
+    };
+    struct PairRes { double a_us, b_us; };
+    auto abba = [&](const std::function<void()>& fa, const std::function<void()>& fb, uint32_t reps, int cycles) {
+        // Warmup + drop cycle 0
+        (void)run_us(fa, reps); (void)run_us(fb, reps);
+        double sa = 0.0, sb = 0.0;
+        for (int c = 0; c < cycles; ++c) {
+            const double a1 = run_us(fa, reps), b1 = run_us(fb, reps);
+            const double b2 = run_us(fb, reps), a2 = run_us(fa, reps);
+            if (c > 0) { sa += a1 + a2; sb += b1 + b2; }
+        }
+        const double denom = 2.0 * double(std::max(1, cycles - 1));
+        return PairRes{sa / denom, sb / denom};
+    };
+    auto mk = [&](bool is_full, uint32_t pos0, uint32_t r_off, uint32_t R, MetalBuffer& out) {
+        AttnDecodeFusedDispatch ad{};
+        ad.q_raw = b_q.view(size_t(r_off)*H*Dh*2u, size_t(R)*H*Dh*2u);
+        ad.r_raw = b_r.view(size_t(r_off)*H*d_rel*2u, size_t(R)*H*d_rel*2u);
+        ad.gate  = b_g.view(size_t(r_off)*H*Dh*2u, size_t(R)*H*Dh*2u);
+        ad.sink  = b_s.view(size_t(r_off)*H*2u, size_t(R)*H*2u);
+        ad.k_raw = b_k.view(size_t(r_off)*Hk*Dh*2u, size_t(R)*Hk*Dh*2u);
+        ad.v_raw = b_v.view(size_t(r_off)*Hk*Dh*2u, size_t(R)*Hk*Dh*2u);
+        ad.k_taps = is_full ? b_kt.view(size_t(r_off)*Hk*4u*2u, size_t(R)*Hk*4u*2u) : BufferView{};
+        ad.v_taps = is_full ? b_vt.view(size_t(r_off)*Hk*4u*2u, size_t(R)*Hk*4u*2u) : BufferView{};
+        ad.q_l2_scale = b_qsc.view(); ad.rel_l2_scale = b_rsc.view(); ad.rel_proj_t = b_rpj.view();
+        ad.k_sconv_w = b_ksw.view(); ad.v_sconv_w = b_vsw.view();
+        ad.conv_ring_k = b_rk.view(); ad.conv_ring_v = b_rv.view();
+        ad.kv_cache_k = b_kk.view(); ad.kv_cache_v = b_kv.view();
+        ad.kv_scales_k = b_sk.view(); ad.kv_scales_v = b_sv.view();
+        ad.kv_hot_bf16 = b_ht.view(); ad.page_table = is_full ? b_pt.view() : BufferView{};
+        ad.out_gated = out.view(size_t(r_off)*H*Dh*2u, size_t(R)*H*Dh*2u);
+        ad.scratch_split_kv = b_ws.view();
+        ad.pos0 = pos0 + r_off; ad.num_rows = R; ad.ring_capacity = ring_cap; ad.page_tokens = page_tok;
+        ad.kv_dtype = KVDtype::WHT_KQ8B16_VQ4B32; ad.is_full_visit = is_full; ad.open_verify = true; ad.exact_rows = true;
+        return ad;
+    };
+
+    // 1. Strict 0-bit-diff R=1 == R=5/7/8 + vs v12 accuracy on all 4 v13 WHT-Q4 modes
+    {
+        struct VCase { const char* name; uint32_t mode; bool is_full; uint32_t pos0; uint32_t R; };
+        const VCase vcases[] = {
+            {"SWA w4c128 R=5",      0u, false, 1036u, 5u},
+            {"SWA w4c128 R=7",      0u, false, 1036u, 7u},
+            {"Full w8c256 R=5",     1u, true,  1500u, 5u},
+            {"Full w4c512 R=5",     2u, true,  4096u, 5u},
+            {"Full w4c1024 R=5",    3u, true,  8200u, 5u},
+            {"Full w4c1024 R=7",    3u, true,  8200u, 7u},
+            {"Full strad 8192 R=7", 4u, true,  8188u, 7u},
+        };
+        for (const auto& vc : vcases) {
+            const size_t n_rows = vc.is_full ? (size_t(40u) * Hk * page_tok) : (size_t(Hk) * ring_cap);
+            auto reset_kv = [&]() {
+                std::memcpy(b_kk.host_ptr, kq_dat.data(), n_rows * Dh);
+                std::memcpy(b_kv.host_ptr, vq_dat.data(), n_rows * (Dh / 2u));
+                std::memcpy(b_sk.host_ptr, ksc_dat.data(), n_rows * 8u * 2u);
+                std::memcpy(b_sv.host_ptr, vsc_dat.data(), n_rows * 4u * 2u);
+                std::memset(b_ht.host_ptr, 0, b_ht.size);
+                std::memset(b_rk.host_ptr, 0, b_rk.size);
+                std::memset(b_rv.host_ptr, 0, b_rv.size);
+            };
+            reset_kv();
+            disp.set_v011_wht_nax_modes(vc.is_full ? 0u : vc.mode, vc.is_full ? vc.mode : 4u);
+            disp.set_v013_wht_opt_enabled(false);
+            run_sync([&] { auto ad = mk(vc.is_full, vc.pos0, 0u, vc.R, b_o1); disp.encode_attn_decode_fused(strm, ad); });
+            std::vector<uint16_t> ref_v(size_t(vc.R) * H * Dh);
+            std::memcpy(ref_v.data(), b_o1.host_ptr, ref_v.size() * 2u);
+
+            reset_kv();
+            disp.set_v013_wht_opt_enabled(true);
+            run_sync([&] { auto ad = mk(vc.is_full, vc.pos0, 0u, vc.R, b_o); disp.encode_attn_decode_fused(strm, ad); });
+
+            reset_kv();
+            for (uint32_t r = 0; r < vc.R; ++r) {
+                run_sync([&] { auto ad = mk(vc.is_full, vc.pos0, r, 1u, b_o1); disp.encode_attn_decode_fused(strm, ad); });
+            }
+            const auto* po = static_cast<const uint16_t*>(b_o.host_ptr);
+            const auto* p1 = static_cast<const uint16_t*>(b_o1.host_ptr);
+            size_t r1_mm = 0; double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < size_t(vc.R) * H * Dh; ++i) {
+                if (po[i] != p1[i]) ++r1_mm;
+                const double fa = bf2f(ref_v[i]), fb = bf2f(po[i]);
+                num += (fa - fb) * (fa - fb); den += fa * fa;
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-18));
+            std::printf("  [%s] %-22s rel_vs_v12=%.3e r1_mm=%zu\n",
+                        (rel < 1e-3 && r1_mm == 0) ? "PASS" : "FAIL", vc.name, rel, r1_mm);
+        }
+    }
+
+    // Warmup GPU
+    disp.set_v011_wht_nax_modes(0u, 4u);
+    disp.set_v013_wht_opt_enabled(false);
+    { auto aw = mk(true, 32768u, 0u, 5u, b_o); for (int w = 0; w < 4; ++w) (void)run_us([&] { disp.encode_attn_decode_fused(strm, aw); }, 5u); }
+
+    std::printf("\n--- SWA + Full Paired ABBA (v12 vs v13 auto) ---\n");
+    for (uint32_t R : {1u, 2u, 4u, 5u, 6u, 7u, 8u}) {
+        auto ads = mk(false, 32768u, 0u, R, b_o);
+        auto ad4 = mk(true,   4096u, 0u, R, b_o);
+        auto ad16= mk(true,  16384u, 0u, R, b_o);
+        auto ad32= mk(true,  32768u, 0u, R, b_o);
+        const auto rs  = abba([&] { disp.set_v013_wht_opt_enabled(false); disp.encode_attn_decode_fused(strm, ads); },
+                              [&] { disp.set_v013_wht_opt_enabled(true);  disp.encode_attn_decode_fused(strm, ads); }, 10u, 4);
+        const auto r4  = abba([&] { disp.set_v013_wht_opt_enabled(false); disp.encode_attn_decode_fused(strm, ad4); },
+                              [&] { disp.set_v013_wht_opt_enabled(true);  disp.encode_attn_decode_fused(strm, ad4); }, 10u, 4);
+        const auto r16 = abba([&] { disp.set_v013_wht_opt_enabled(false); disp.encode_attn_decode_fused(strm, ad16); },
+                              [&] { disp.set_v013_wht_opt_enabled(true);  disp.encode_attn_decode_fused(strm, ad16); },  5u, 4);
+        const auto r32 = abba([&] { disp.set_v013_wht_opt_enabled(false); disp.encode_attn_decode_fused(strm, ad32); },
+                              [&] { disp.set_v013_wht_opt_enabled(true);  disp.encode_attn_decode_fused(strm, ad32); },  5u, 4);
+        const double t32a = (rs.a_us * 40.0 + r32.a_us * 8.0) * 1e-3;
+        const double t32b = (rs.b_us * 40.0 + r32.b_us * 8.0) * 1e-3;
+        std::printf("  R=%u | SWA %4.1f->%4.1f(%4.2fx) | F4K %5.1f->%5.1f(%4.2fx) | F16K %5.1f->%5.1f(%4.2fx) | F32K %5.1f->%5.1f(%4.2fx) | 48v@32K %4.2f->%4.2fms (%4.2fx)\n",
+                    R, rs.a_us, rs.b_us, rs.a_us / rs.b_us, r4.a_us, r4.b_us, r4.a_us / r4.b_us,
+                    r16.a_us, r16.b_us, r16.a_us / r16.b_us, r32.a_us, r32.b_us, r32.a_us / r32.b_us,
+                    t32a, t32b, t32a / t32b);
+    }
+    disp.set_v011_wht_nax_modes(0u, 4u);
+    disp.set_v013_wht_opt_enabled(true);
+}
+
+void run_diag_v013_bf16(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    std::printf("\n=== V0.13.0 TARGET 2 BF16 c=1 AUTO PAIRED ABBA (v12 vs v13, dropping cycle 0) ===\n");
+    constexpr uint32_t H = kNumQHeads, Hk = kNumKVHeads, Dh = kHeadDim, d_rel = kDRel, E_rel = kRelExtent;
+    constexpr uint32_t ring_cap = 1040u, page_tok = 256u, conv_rr = 19u, Rmax = 16u, n_pg = 132u;
+
+    std::vector<int32_t> pt_v(n_pg);
+    for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+    MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+    MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+    MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+    MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.35f));
+    MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+    MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, Rmax * H * Dh, 0.55f));
+    MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, Rmax * H * d_rel, 0.55f));
+    MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, Rmax * H * Dh, 0.6f));
+    MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, Rmax * H, 0.5f));
+    MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * Dh, 0.45f));
+    MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * Dh, 0.45f));
+    MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * 4u, 0.2f));
+    MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * 4u, 0.2f));
+    MetalBuffer b_o   = alloc_zero(dev, Rmax * H * Dh * 2u);
+    MetalBuffer b_ws  = alloc_zero(dev, 64u * 1024u * 1024u);
+    const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+    MetalBuffer b_kk = alloc_fill(dev, rand_bf16(rng, full_rows * Dh, 0.45f));
+    MetalBuffer b_kv = alloc_fill(dev, rand_bf16(rng, full_rows * Dh, 0.45f));
+    MetalBuffer b_rk = alloc_zero(dev, conv_rr * Hk * Dh * 2u);
+    MetalBuffer b_rv = alloc_zero(dev, conv_rr * Hk * Dh * 2u);
+    (void)dev.commit_residency_shards();
+
+    auto run_us = [&](const std::function<void()>& fn, uint32_t reps) -> double {
+        (void)strm.begin_frame();
+        for (uint32_t r = 0; r < reps; ++r) {
+            fn();
+            if (r + 1u < reps) strm.stage_barrier(StageBarrier::DispatchToDispatch);
+        }
+        uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+        return strm.last_gpu_duration_us() / double(reps);
+    };
+    struct PairRes { double a_us, b_us; };
+    auto abba = [&](const std::function<void()>& fa, const std::function<void()>& fb, uint32_t reps, int cycles) {
+        (void)run_us(fa, reps); (void)run_us(fb, reps);
+        double sa = 0.0, sb = 0.0;
+        for (int c = 0; c < cycles; ++c) {
+            const double a1 = run_us(fa, reps), b1 = run_us(fb, reps);
+            const double b2 = run_us(fb, reps), a2 = run_us(fa, reps);
+            if (c > 0) { sa += a1 + a2; sb += b1 + b2; }
+        }
+        const double denom = 2.0 * double(std::max(1, cycles - 1));
+        return PairRes{sa / denom, sb / denom};
+    };
+    auto mk = [&](bool is_full, uint32_t pos0, uint32_t R) {
+        AttnDecodeFusedDispatch ad{};
+        ad.q_raw = b_q.view(0, size_t(R)*H*Dh*2u); ad.r_raw = b_r.view(0, size_t(R)*H*d_rel*2u);
+        ad.gate  = b_g.view(0, size_t(R)*H*Dh*2u); ad.sink  = b_s.view(0, size_t(R)*H*2u);
+        ad.k_raw = b_k.view(0, size_t(R)*Hk*Dh*2u); ad.v_raw = b_v.view(0, size_t(R)*Hk*Dh*2u);
+        ad.k_taps = is_full ? b_kt.view(0, size_t(R)*Hk*4u*2u) : BufferView{};
+        ad.v_taps = is_full ? b_vt.view(0, size_t(R)*Hk*4u*2u) : BufferView{};
+        ad.q_l2_scale = b_qsc.view(); ad.rel_l2_scale = b_rsc.view(); ad.rel_proj_t = b_rpj.view();
+        ad.k_sconv_w = b_ksw.view(); ad.v_sconv_w = b_vsw.view();
+        ad.conv_ring_k = b_rk.view(); ad.conv_ring_v = b_rv.view();
+        ad.kv_cache_k = b_kk.view(); ad.kv_cache_v = b_kv.view();
+        ad.page_table = is_full ? b_pt.view() : BufferView{};
+        ad.out_gated = b_o.view(0, size_t(R)*H*Dh*2u); ad.scratch_split_kv = b_ws.view();
+        ad.pos0 = pos0; ad.num_rows = R; ad.ring_capacity = ring_cap; ad.page_tokens = page_tok;
+        ad.kv_dtype = KVDtype::BF16; ad.is_full_visit = is_full; ad.open_verify = true; ad.exact_rows = true;
+        return ad;
+    };
+    disp.set_v013_batch_attn_opt_enabled(false);
+    { auto aw = mk(true, 16384u, 5u); for (int w = 0; w < 4; ++w) (void)run_us([&] { disp.encode_attn_decode_fused(strm, aw); }, 5u); }
+
+    for (uint32_t L : {4096u, 16384u, 32768u}) {
+        const uint32_t reps_f = (L >= 16384u) ? 4u : 8u;
+        for (uint32_t R : {1u, 2u, 4u, 5u, 6u, 7u, 8u}) {
+            auto ads = mk(false, L, R);
+            auto adf = mk(true,  L, R);
+            const auto rs = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_fused(strm, ads); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true);  disp.encode_attn_decode_fused(strm, ads); }, 10u, 4);
+            const auto rf = abba([&] { disp.set_v013_batch_attn_opt_enabled(false); disp.encode_attn_decode_fused(strm, adf); },
+                                 [&] { disp.set_v013_batch_attn_opt_enabled(true);  disp.encode_attn_decode_fused(strm, adf); }, reps_f, 4);
+            const double ta = (rs.a_us * 40.0 + rf.a_us * 8.0) * 1e-3;
+            const double tb = (rs.b_us * 40.0 + rf.b_us * 8.0) * 1e-3;
+            std::printf("  L=%5u R=%u | SWA %4.1f->%4.1f(%4.2fx) | Full %5.1f->%5.1f(%4.2fx) | 48v: %4.2f->%4.2fms (%+.2fms, %4.2fx)\n",
+                        L, R, rs.a_us, rs.b_us, rs.a_us / rs.b_us, rf.a_us, rf.b_us, rf.a_us / rf.b_us, ta, tb, tb - ta, ta / tb);
+        }
+    }
+    disp.set_v013_batch_attn_opt_enabled(true);
+}
+
+void run_diag_v013_t3(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    std::printf("\n=== V0.13.0 TARGET 3 PACKED PREFILL NAX & FULL pos0>0 FP32: OCCUPANCY + PARITY + ABBA SWEEP ===\n");
+    const char* pnames[] = {
+        "ink_attn_prefill_swa_batch_v12",
+        "ink_attn_prefill_full_batch_v12",
+        "ink_attn_prefill_full_batch_v13_f32",
+    };
+    for (const char* nm : pnames) {
+        MetalPipeline pl{};
+        if (dev.get_pipeline(nm, &pl).ok()) {
+            std::printf("  %-48s max_thr=%4u (%2u warps/core)\n",
+                        nm, pl.max_threads_per_threadgroup, pl.max_threads_per_threadgroup / 32u);
+        }
+    }
+
+    constexpr uint32_t H = kNumQHeads, Hk = kNumKVHeads, Dh = kHeadDim, d_rel = kDRel, E_rel = kRelExtent;
+    constexpr uint32_t ring_cap = 1040u, page_tok = 256u, conv_rr = 19u, n_pg = 12u; // 3072 tok/stream
+    constexpr uint32_t maxB = 8u, maxT = 4800u;
+
+    std::vector<int32_t> pt_v(n_pg);
+    for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+    MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+    MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+    MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+    MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.25f));
+    MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+    MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+    MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * H * Dh, 0.8f));
+    MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * H * d_rel, 0.8f));
+    MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * H * Dh, 0.5f));
+    MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * H, 0.5f));
+    MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * Hk * Dh, 0.4f));
+    MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * Hk * Dh, 0.4f));
+    MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * Hk * 4u, 0.1f));
+    MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, size_t(maxT) * Hk * 4u, 0.1f));
+    MetalBuffer b_oa  = alloc_zero(dev, size_t(maxT) * H * Dh * 2u);
+    MetalBuffer b_ob  = alloc_zero(dev, size_t(maxT) * H * Dh * 2u);
+    MetalBuffer b_ws  = alloc_zero(dev, 96ull * 1024u * 1024u);
+
+    const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+    const size_t swa_rows  = size_t(Hk) * ring_cap;
+    std::vector<MetalBuffer> rk(maxB), rv(maxB), kk_f(maxB), kv_f(maxB), kk_s(maxB), kv_s(maxB);
+    std::vector<MetalBuffer> kqf(maxB), vqf(maxB), skf(maxB), svf(maxB), kqs(maxB), vqs(maxB), sks(maxB), svs(maxB), ht(maxB);
+    for (uint32_t b = 0; b < maxB; ++b) {
+        rk[b]   = alloc_fill(dev, rand_bf16(rng, size_t(conv_rr) * Hk * Dh, 0.3f));
+        rv[b]   = alloc_fill(dev, rand_bf16(rng, size_t(conv_rr) * Hk * Dh, 0.3f));
+        kk_f[b] = alloc_fill(dev, rand_bf16(rng, full_rows * Dh, 0.35f));
+        kv_f[b] = alloc_fill(dev, rand_bf16(rng, full_rows * Dh, 0.35f));
+        kk_s[b] = alloc_fill(dev, rand_bf16(rng, swa_rows * Dh, 0.35f));
+        kv_s[b] = alloc_fill(dev, rand_bf16(rng, swa_rows * Dh, 0.35f));
+        kqf[b]  = alloc_zero(dev, full_rows * Dh);        std::memset(kqf[b].host_ptr, 0x15, kqf[b].size);
+        vqf[b]  = alloc_zero(dev, full_rows * (Dh / 2u)); std::memset(vqf[b].host_ptr, 0x79, vqf[b].size);
+        skf[b]  = alloc_fill(dev, std::vector<uint16_t>(full_rows * 8u, 0x2E66u));
+        svf[b]  = alloc_fill(dev, std::vector<uint16_t>(full_rows * 4u, 0x2E66u));
+        kqs[b]  = alloc_zero(dev, swa_rows * Dh);         std::memset(kqs[b].host_ptr, 0x15, kqs[b].size);
+        vqs[b]  = alloc_zero(dev, swa_rows * (Dh / 2u));  std::memset(vqs[b].host_ptr, 0x79, vqs[b].size);
+        sks[b]  = alloc_fill(dev, std::vector<uint16_t>(swa_rows * 8u, 0x2E66u));
+        svs[b]  = alloc_fill(dev, std::vector<uint16_t>(swa_rows * 4u, 0x2E66u));
+        ht[b]   = alloc_fill(dev, rand_bf16(rng, 68u * 2u * Hk * Dh, 0.35f));
+    }
+    (void)dev.commit_residency_shards();
+
+    // 1. Strict 0-bit-exact parity check across ALL 4 v13 variants (including Full pos0>0 BF16 & WHT4!)
+    std::printf("\n--- 1. Strict 0-Bit-Exact Parity (v13 single vs packed + vs v12 accuracy, all 4 variants) ---\n");
+    struct PCase { const char* name; KVDtype dt; bool is_full; std::vector<uint32_t> p0; std::vector<uint32_t> len; };
+    const PCase pcases[] = {
+        {"SWA  BF16 4x512 p0=0",        KVDtype::BF16,              false, {0u,0u,0u,0u},       {512u,512u,512u,512u}},
+        {"Full BF16 4x512 p0=0",        KVDtype::BF16,              true,  {0u,0u,0u,0u},       {512u,512u,512u,512u}},
+        {"Full BF16 pos0>0 {512,1024,17,256}", KVDtype::BF16,       true,  {512u,1024u,17u,256u},{352u,512u,333u,400u}},
+        {"Full WHT4 pos0>0 {512,1024,17,256}", KVDtype::WHT_KQ8B16_VQ4B32, true, {512u,1024u,17u,256u},{352u,512u,333u,400u}},
+    };
+    const char* vnames[1] = {"sg36_f32 "};
+    for (uint32_t var = 0u; var < 1u; ++var) {
+        for (const auto& pc : pcases) {
+            const uint32_t B = uint32_t(pc.len.size());
+            const bool is_q = (pc.dt != KVDtype::BF16);
+            uint32_t tot_T = 0u; for (uint32_t l : pc.len) tot_T += l;
+            std::vector<BatchPrefillStreamInput> st(B);
+            uint32_t ro = 0u;
+            for (uint32_t b = 0; b < B; ++b) {
+                st[b] = {rk[b].view(), rv[b].view(),
+                         pc.is_full ? (is_q ? kqf[b].view() : kk_f[b].view()) : (is_q ? kqs[b].view() : kk_s[b].view()),
+                         pc.is_full ? (is_q ? vqf[b].view() : kv_f[b].view()) : (is_q ? vqs[b].view() : kv_s[b].view()),
+                         is_q ? (pc.is_full ? skf[b].view() : sks[b].view()) : BufferView{},
+                         is_q ? (pc.is_full ? svf[b].view() : svs[b].view()) : BufferView{},
+                         is_q ? ht[b].view() : BufferView{},
+                         pc.is_full ? b_pt.view() : BufferView{},
+                         pc.p0[b], ro, pc.len[b]};
+                ro += pc.len[b];
+            }
+            auto run_bp = [&](bool packed_en, bool v13_en, MetalBuffer& out) {
+                BatchAttnPrefillDispatch bp{};
+                bp.q_raw = b_q.view(0, size_t(tot_T)*H*Dh*2u); bp.r_raw = b_r.view(0, size_t(tot_T)*H*d_rel*2u);
+                bp.gate  = b_g.view(0, size_t(tot_T)*H*Dh*2u); bp.sink  = b_s.view(0, size_t(tot_T)*H*2u);
+                bp.k_raw = b_k.view(0, size_t(tot_T)*Hk*Dh*2u); bp.v_raw = b_v.view(0, size_t(tot_T)*Hk*Dh*2u);
+                bp.k_taps = pc.is_full ? b_kt.view(0, size_t(tot_T)*Hk*4u*2u) : BufferView{};
+                bp.v_taps = pc.is_full ? b_vt.view(0, size_t(tot_T)*Hk*4u*2u) : BufferView{};
+                bp.q_l2_scale = b_qsc.view(); bp.rel_l2_scale = b_rsc.view(); bp.rel_proj_t = b_rpj.view();
+                bp.k_sconv_w = b_ksw.view(); bp.v_sconv_w = b_vsw.view();
+                bp.out_gated = out.view(0, size_t(tot_T)*H*Dh*2u); bp.scratch = b_ws.view();
+                bp.streams = st.data(); bp.num_streams = B; bp.ring_capacity = ring_cap; bp.page_tokens = page_tok;
+                bp.kv_dtype = pc.dt; bp.is_full_visit = pc.is_full; bp.rel_on_the_fly = true;
+                disp.set_v012_packed_prefill_opt_enabled(packed_en);
+                disp.set_v013_prefill_attn_opt_enabled(v13_en);
+                (void)strm.begin_frame();
+                disp.encode_attn_prefill_nax_batch(strm, bp);
+                uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+            };
+            auto rst_ring = [&]() {
+                for (uint32_t b = 0; b < B; ++b) {
+                    std::memset(rk[b].host_ptr, 0, rk[b].size);
+                    std::memset(rv[b].host_ptr, 0, rv[b].size);
+                    if (is_q) std::memset(ht[b].host_ptr, 0, ht[b].size);
+                }
+            };
+            rst_ring(); run_bp(false, false, b_oa);
+            std::vector<uint16_t> v12_ref(size_t(tot_T) * H * Dh);
+            std::memcpy(v12_ref.data(), b_oa.host_ptr, v12_ref.size() * 2u);
+            rst_ring(); run_bp(false, true,  b_oa);
+            rst_ring(); run_bp(true,  true,  b_ob);
+            const auto* pa = static_cast<const uint16_t*>(b_oa.host_ptr);
+            const auto* pb = static_cast<const uint16_t*>(b_ob.host_ptr);
+            size_t bmm = 0; double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < v12_ref.size(); ++i) {
+                if (pa[i] != pb[i]) ++bmm;
+                const double f0 = bf2f(v12_ref[i]), f1 = bf2f(pb[i]);
+                num += (f0 - f1) * (f0 - f1); den += f0 * f0;
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-18));
+            std::printf("  [%s] %s %-36s bit_mm=%zu rel_vs_v12=%.3e\n",
+                        (bmm == 0 && rel < 3e-3) ? "PASS" : "FAIL", vnames[var], pc.name, bmm, rel);
+        }
+    }
+
+    // 2. Paired ABBA Sweep: v12 vs v13 (v0..v3) dropping cycle 0!
+    auto run_once = [&](const std::function<void()>& fn, uint32_t* out_nd = nullptr) -> double {
+        (void)strm.begin_frame();
+        fn();
+        if (out_nd) *out_nd = strm.dispatches_in_current_frame();
+        uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+        return strm.last_gpu_duration_us();
+    };
+    auto abba = [&](const std::function<void()>& fa, const std::function<void()>& fb,
+                    double& out_a_ms, double& out_b_ms, uint32_t& nd_a, uint32_t& nd_b) {
+        (void)run_once(fa, &nd_a); (void)run_once(fb, &nd_b);
+        double sa = 0.0, sb = 0.0;
+        constexpr int kC = 4; // drop cycle 0!
+        for (int c = 0; c < kC; ++c) {
+            const double a1 = run_once(fa), b1 = run_once(fb);
+            const double b2 = run_once(fb), a2 = run_once(fa);
+            if (c > 0) { sa += a1 + a2; sb += b1 + b2; }
+        }
+        out_a_ms = (sa / (2.0 * (kC - 1))) * 1e-3;
+        out_b_ms = (sb / (2.0 * (kC - 1))) * 1e-3;
+    };
+
+    std::printf("\n--- 2. Paired ABBA Sweep: v12 (packed) vs v13 variants (dropping cycle 0) ---\n");
+    auto bench_t3 = [&](const char* lbl, KVDtype dt, const std::vector<uint32_t>& p0s,
+                        const std::vector<uint32_t>& lens, int mode) {
+        const uint32_t B = uint32_t(lens.size());
+        const bool is_q = (dt != KVDtype::BF16);
+        uint32_t tot_T = 0u; for (uint32_t l : lens) tot_T += l;
+        std::vector<BatchPrefillStreamInput> st_s(B), st_f(B);
+        uint32_t ro = 0u;
+        for (uint32_t b = 0; b < B; ++b) {
+            st_s[b] = {rk[b].view(), rv[b].view(), is_q ? kqs[b].view() : kk_s[b].view(), is_q ? vqs[b].view() : kv_s[b].view(),
+                       is_q ? sks[b].view() : BufferView{}, is_q ? svs[b].view() : BufferView{}, is_q ? ht[b].view() : BufferView{},
+                       BufferView{}, p0s[b], ro, lens[b]};
+            st_f[b] = {rk[b].view(), rv[b].view(), is_q ? kqf[b].view() : kk_f[b].view(), is_q ? vqf[b].view() : kv_f[b].view(),
+                       is_q ? skf[b].view() : BufferView{}, is_q ? svf[b].view() : BufferView{}, is_q ? ht[b].view() : BufferView{},
+                       b_pt.view(), p0s[b], ro, lens[b]};
+            ro += lens[b];
+        }
+        auto mk_bp = [&](bool is_full) {
+            BatchAttnPrefillDispatch bp{};
+            bp.q_raw = b_q.view(0, size_t(tot_T)*H*Dh*2u); bp.r_raw = b_r.view(0, size_t(tot_T)*H*d_rel*2u);
+            bp.gate  = b_g.view(0, size_t(tot_T)*H*Dh*2u); bp.sink  = b_s.view(0, size_t(tot_T)*H*2u);
+            bp.k_raw = b_k.view(0, size_t(tot_T)*Hk*Dh*2u); bp.v_raw = b_v.view(0, size_t(tot_T)*Hk*Dh*2u);
+            bp.k_taps = is_full ? b_kt.view(0, size_t(tot_T)*Hk*4u*2u) : BufferView{};
+            bp.v_taps = is_full ? b_vt.view(0, size_t(tot_T)*Hk*4u*2u) : BufferView{};
+            bp.q_l2_scale = b_qsc.view(); bp.rel_l2_scale = b_rsc.view(); bp.rel_proj_t = b_rpj.view();
+            bp.k_sconv_w = b_ksw.view(); bp.v_sconv_w = b_vsw.view();
+            bp.out_gated = b_ob.view(0, size_t(tot_T)*H*Dh*2u); bp.scratch = b_ws.view();
+            bp.streams = is_full ? st_f.data() : st_s.data(); bp.num_streams = B;
+            bp.ring_capacity = ring_cap; bp.page_tokens = page_tok;
+            bp.kv_dtype = dt; bp.is_full_visit = is_full; bp.rel_on_the_fly = true;
+            return bp;
+        };
+        const auto bp_s = mk_bp(false), bp_f = mk_bp(true);
+        const uint32_t n_vis = (mode == 0) ? 48u : ((mode == 1) ? 40u : 8u);
+        auto run_sched = [&](bool v13_en) {
+            disp.set_v012_packed_prefill_opt_enabled(true);
+            disp.set_v013_prefill_attn_opt_enabled(v13_en);
+            for (uint32_t v = 0u; v < n_vis; ++v) {
+                const bool is_f = (mode == 2) || (mode == 0 && (v % 6u == 5u));
+                disp.encode_attn_prefill_nax_batch(strm, is_f ? bp_f : bp_s);
+                strm.stage_barrier(StageBarrier::DispatchToDispatch);
+            }
+        };
+        std::printf("  [%s]:\n", lbl);
+        for (uint32_t var = 0u; var < 1u; ++var) {
+            double ams = 0.0, bms = 0.0; uint32_t nda = 0, ndb = 0;
+            abba([&] { run_sched(false); }, [&] { run_sched(true); }, ams, bms, nda, ndb);
+            std::printf("    %s | v12=%6.2fms (%3ud) -> v13=%6.2fms (%3ud) | %5.2fx (%+6.2fms)\n",
+                        vnames[var], ams, nda, bms, ndb, ams / std::max(bms, 1e-9), bms - ams);
+        }
+    };
+    bench_t3("BF16 4x1174 pos0=0    (48v mix)", KVDtype::BF16, {0u,0u,0u,0u}, {1174u,1174u,1174u,1174u}, 0);
+    bench_t3("BF16 4x1174 pos0=0    (40v SWA)", KVDtype::BF16, {0u,0u,0u,0u}, {1174u,1174u,1174u,1174u}, 1);
+    bench_t3("BF16 4x1174 pos0=0    ( 8v Ful)", KVDtype::BF16, {0u,0u,0u,0u}, {1174u,1174u,1174u,1174u}, 2);
+    bench_t3("BF16 4x1174 pos0=1024 (48v mix)", KVDtype::BF16, {1024u,1024u,1024u,1024u}, {1174u,1174u,1174u,1174u}, 0);
+    bench_t3("BF16 4x1174 pos0=1024 ( 8v Ful)", KVDtype::BF16, {1024u,1024u,1024u,1024u}, {1174u,1174u,1174u,1174u}, 2);
+    bench_t3("WHT4 4x1174 pos0=1024 (48v mix)", KVDtype::WHT_KQ8B16_VQ4B32, {1024u,1024u,1024u,1024u}, {1174u,1174u,1174u,1174u}, 0);
+    disp.set_v013_prefill_attn_opt_enabled(true);
+    disp.set_v012_packed_prefill_opt_enabled(true);
+}
+
+bool test_v013_t2_t3_accuracy(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    bool ok = true;
+    constexpr uint32_t H = kNumQHeads, Hk = kNumKVHeads, Dh = kHeadDim, d_rel = kDRel, E_rel = kRelExtent;
+    constexpr uint32_t ring_cap = 1040u, page_tok = 256u, conv_rr = 19u;
+    const bool orig_ba = disp.v013_batch_attn_opt_enabled();
+    const bool orig_pf = disp.v013_prefill_attn_opt_enabled();
+    const bool orig_pk = disp.v012_packed_prefill_opt_enabled();
+
+    auto run_sync = [&](const std::function<void()>& fn) {
+        (void)strm.begin_frame(); fn(); uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+    };
+
+    // Part A: BF16 c=1 v13 (w8c256 mr2g SWA + w4c512 4K + w4c1024 8K/16K/straddle) strict R=1==R=k + kv_mm==0
+    {
+        constexpr uint32_t Rmax = 8u, n_pg = 68u; // 17,408 tokens
+        std::vector<int32_t> pt_v(n_pg);
+        for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+        MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+        MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+        MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+        MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.35f));
+        MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+        MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.25f));
+        MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, Rmax * H * Dh, 0.55f));
+        MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, Rmax * H * d_rel, 0.55f));
+        MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, Rmax * H * Dh, 0.6f));
+        MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, Rmax * H, 0.5f));
+        MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * Dh, 0.45f));
+        MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * Dh, 0.45f));
+        MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * 4u, 0.2f));
+        MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, Rmax * Hk * 4u, 0.2f));
+        MetalBuffer b_oa  = alloc_zero(dev, Rmax * H * Dh * 2u);
+        MetalBuffer b_ob  = alloc_zero(dev, Rmax * H * Dh * 2u);
+        MetalBuffer b_ws  = alloc_zero(dev, 64u * 1024u * 1024u);
+        const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+        const auto kk_init = rand_bf16(rng, full_rows * Dh, 0.45f);
+        const auto kv_init = rand_bf16(rng, full_rows * Dh, 0.45f);
+        const auto rk_init = rand_bf16(rng, conv_rr * Hk * Dh, 0.3f);
+        const auto rv_init = rand_bf16(rng, conv_rr * Hk * Dh, 0.3f);
+        MetalBuffer b_kk = alloc_fill(dev, kk_init);
+        MetalBuffer b_kv = alloc_fill(dev, kv_init);
+        MetalBuffer b_rk = alloc_fill(dev, rk_init);
+        MetalBuffer b_rv = alloc_fill(dev, rv_init);
+        (void)dev.commit_residency_shards();
+
+        auto rst = [&]() {
+            std::memcpy(b_kk.host_ptr, kk_init.data(), kk_init.size() * 2u);
+            std::memcpy(b_kv.host_ptr, kv_init.data(), kv_init.size() * 2u);
+            std::memcpy(b_rk.host_ptr, rk_init.data(), rk_init.size() * 2u);
+            std::memcpy(b_rv.host_ptr, rv_init.data(), rv_init.size() * 2u);
+        };
+        auto mk = [&](bool is_full, uint32_t pos0, uint32_t r0, uint32_t R, MetalBuffer& out) {
+            AttnDecodeFusedDispatch ad{};
+            ad.q_raw = b_q.view(size_t(r0)*H*Dh*2u, size_t(R)*H*Dh*2u);
+            ad.r_raw = b_r.view(size_t(r0)*H*d_rel*2u, size_t(R)*H*d_rel*2u);
+            ad.gate  = b_g.view(size_t(r0)*H*Dh*2u, size_t(R)*H*Dh*2u);
+            ad.sink  = b_s.view(size_t(r0)*H*2u, size_t(R)*H*2u);
+            ad.k_raw = b_k.view(size_t(r0)*Hk*Dh*2u, size_t(R)*Hk*Dh*2u);
+            ad.v_raw = b_v.view(size_t(r0)*Hk*Dh*2u, size_t(R)*Hk*Dh*2u);
+            ad.k_taps = is_full ? b_kt.view(size_t(r0)*Hk*4u*2u, size_t(R)*Hk*4u*2u) : BufferView{};
+            ad.v_taps = is_full ? b_vt.view(size_t(r0)*Hk*4u*2u, size_t(R)*Hk*4u*2u) : BufferView{};
+            ad.q_l2_scale = b_qsc.view(); ad.rel_l2_scale = b_rsc.view(); ad.rel_proj_t = b_rpj.view();
+            ad.k_sconv_w = b_ksw.view(); ad.v_sconv_w = b_vsw.view();
+            ad.conv_ring_k = b_rk.view(); ad.conv_ring_v = b_rv.view();
+            ad.kv_cache_k = b_kk.view(); ad.kv_cache_v = b_kv.view();
+            ad.page_table = is_full ? b_pt.view() : BufferView{};
+            ad.out_gated = out.view(size_t(r0)*H*Dh*2u, size_t(R)*H*Dh*2u);
+            ad.scratch_split_kv = b_ws.view();
+            ad.pos0 = pos0 + r0; ad.num_rows = R; ad.ring_capacity = ring_cap; ad.page_tokens = page_tok;
+            ad.kv_dtype = KVDtype::BF16; ad.is_full_visit = is_full; ad.open_verify = true; ad.exact_rows = true;
+            return ad;
+        };
+        struct BCase { bool is_full; uint32_t pos0; uint32_t R; };
+        const BCase cases[] = {
+            {false, 4096u, 4u}, {false, 4096u, 5u}, {false, 4096u, 6u}, {false, 4096u, 8u},
+            {true,  4096u, 4u}, {true,  4096u, 5u}, {true,  8190u, 5u}, {true,  8254u, 5u}, {true, 16384u, 5u}, {true, 16384u, 6u},
+        };
+        double max_rel = 0.0; size_t tot_r1_mm = 0, tot_kv_mm = 0;
+        for (const auto& c : cases) {
+            rst(); disp.set_v013_batch_attn_opt_enabled(false);
+            run_sync([&] { auto ad = mk(c.is_full, c.pos0, 0u, c.R, b_oa); disp.encode_attn_decode_fused(strm, ad); });
+            std::vector<uint16_t> ref_o(size_t(c.R)*H*Dh);
+            std::memcpy(ref_o.data(), b_oa.host_ptr, ref_o.size()*2u);
+
+            rst(); disp.set_v013_batch_attn_opt_enabled(orig_ba);
+            run_sync([&] { auto ad = mk(c.is_full, c.pos0, 0u, c.R, b_oa); disp.encode_attn_decode_fused(strm, ad); });
+            std::vector<uint16_t> kk_r(full_rows*Dh), kv_r(full_rows*Dh);
+            std::memcpy(kk_r.data(), b_kk.host_ptr, kk_r.size()*2u);
+            std::memcpy(kv_r.data(), b_kv.host_ptr, kv_r.size()*2u);
+
+            rst();
+            for (uint32_t r = 0; r < c.R; ++r) {
+                run_sync([&] { auto ad = mk(c.is_full, c.pos0, r, 1u, b_ob); disp.encode_attn_decode_fused(strm, ad); });
+            }
+            const auto* po = static_cast<const uint16_t*>(b_oa.host_ptr);
+            const auto* p1 = static_cast<const uint16_t*>(b_ob.host_ptr);
+            const auto* pkk = static_cast<const uint16_t*>(b_kk.host_ptr);
+            const auto* pkv = static_cast<const uint16_t*>(b_kv.host_ptr);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < ref_o.size(); ++i) {
+                if (po[i] != p1[i]) ++tot_r1_mm;
+                const double fa = bf2f(ref_o[i]), fb = bf2f(po[i]);
+                num += (fa - fb)*(fa - fb); den += fa*fa;
+            }
+            for (size_t i = 0; i < kk_r.size(); ++i) {
+                if (kk_r[i] != pkk[i] || kv_r[i] != pkv[i]) ++tot_kv_mm;
+            }
+            max_rel = std::max(max_rel, std::sqrt(num / std::max(den, 1e-18)));
+        }
+        const bool pass_a = (tot_r1_mm == 0 && tot_kv_mm == 0 && max_rel < 5e-4);
+        std::printf("[%s] V0.13.0 T2 BF16 c=1 Exact-NAX (9 cases incl. mr2g + 8190 straddle + 16K) | max_rel=%.3e r1_mm=%zu kv_mm=%zu\n",
+                    pass_a ? "PASS" : "FAIL", max_rel, tot_r1_mm, tot_kv_mm);
+        ok &= pass_a;
+    }
+
+    // Part B: Target 3 Full pos0>0 FP32 Packed == Single-Stream 0-Bit-Exact Parity (BF16 & WHT4, pos0%32 != 0!)
+    {
+        constexpr uint32_t n_pg = 8u, B = 4u;
+        const std::vector<uint32_t> p0s  = {512u, 1024u, 17u, 256u};
+        const std::vector<uint32_t> lens = {352u, 512u, 333u, 400u};
+        uint32_t tot_T = 0u; for (uint32_t l : lens) tot_T += l;
+        std::vector<int32_t> pt_v(n_pg);
+        for (uint32_t i = 0; i < n_pg; ++i) pt_v[i] = int32_t(i);
+        MetalBuffer b_pt  = alloc_fill(dev, pt_v);
+        MetalBuffer b_qsc = alloc_fill(dev, rand_bf16(rng, H * Dh, 1.0f));
+        MetalBuffer b_rsc = alloc_fill(dev, rand_bf16(rng, H * d_rel, 1.0f));
+        MetalBuffer b_rpj = alloc_fill(dev, rand_bf16(rng, E_rel * d_rel, 0.25f));
+        MetalBuffer b_ksw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+        MetalBuffer b_vsw = alloc_fill(dev, rand_bf16(rng, 4u * Hk * Dh, 0.2f));
+        MetalBuffer b_q   = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*H*Dh, 0.8f));
+        MetalBuffer b_r   = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*H*d_rel, 0.8f));
+        MetalBuffer b_g   = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*H*Dh, 0.5f));
+        MetalBuffer b_s   = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*H, 0.5f));
+        MetalBuffer b_k   = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*Hk*Dh, 0.4f));
+        MetalBuffer b_v   = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*Hk*Dh, 0.4f));
+        MetalBuffer b_kt  = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*Hk*4u, 0.1f));
+        MetalBuffer b_vt  = alloc_fill(dev, rand_bf16(rng, size_t(tot_T)*Hk*4u, 0.1f));
+        MetalBuffer b_oa  = alloc_zero(dev, size_t(tot_T)*H*Dh*2u);
+        MetalBuffer b_ob  = alloc_zero(dev, size_t(tot_T)*H*Dh*2u);
+        MetalBuffer b_ws  = alloc_zero(dev, 96ull*1024u*1024u);
+
+        const size_t full_rows = size_t(n_pg) * Hk * page_tok;
+        std::vector<MetalBuffer> rk(B), rv(B), kk(B), kv(B), kq(B), vq(B), sk(B), sv(B), ht(B);
+        std::vector<std::vector<uint16_t>> rk0(B), rv0(B), kk0(B), kv0(B), sk0(B), sv0(B), ht0(B);
+        for (uint32_t b = 0; b < B; ++b) {
+            rk0[b] = rand_bf16(rng, size_t(conv_rr)*Hk*Dh, 0.3f); rv0[b] = rand_bf16(rng, size_t(conv_rr)*Hk*Dh, 0.3f);
+            kk0[b] = rand_bf16(rng, full_rows*Dh, 0.35f); kv0[b] = rand_bf16(rng, full_rows*Dh, 0.35f);
+            sk0[b].assign(full_rows*8u, 0x2E66u); sv0[b].assign(full_rows*4u, 0x2E66u);
+            ht0[b] = rand_bf16(rng, 68u*2u*Hk*Dh, 0.35f);
+            rk[b] = alloc_fill(dev, rk0[b]); rv[b] = alloc_fill(dev, rv0[b]);
+            kk[b] = alloc_fill(dev, kk0[b]); kv[b] = alloc_fill(dev, kv0[b]);
+            kq[b] = alloc_zero(dev, full_rows*Dh); vq[b] = alloc_zero(dev, full_rows*(Dh/2u));
+            sk[b] = alloc_fill(dev, sk0[b]); sv[b] = alloc_fill(dev, sv0[b]); ht[b] = alloc_fill(dev, ht0[b]);
+        }
+        (void)dev.commit_residency_shards();
+
+        size_t tot_bmm = 0, tot_kv_mm = 0, tot_rg_mm = 0, tot_ht_mm = 0;
+        double max_rel = 0.0;
+        for (KVDtype dt : {KVDtype::BF16, KVDtype::WHT_KQ8B16_VQ4B32}) {
+            const bool is_q = (dt != KVDtype::BF16);
+            auto rst_b = [&]() {
+                for (uint32_t b = 0; b < B; ++b) {
+                    std::memcpy(rk[b].host_ptr, rk0[b].data(), rk0[b].size()*2u);
+                    std::memcpy(rv[b].host_ptr, rv0[b].data(), rv0[b].size()*2u);
+                    if (!is_q) {
+                        std::memcpy(kk[b].host_ptr, kk0[b].data(), kk0[b].size()*2u);
+                        std::memcpy(kv[b].host_ptr, kv0[b].data(), kv0[b].size()*2u);
+                    } else {
+                        std::memset(kq[b].host_ptr, 0x15, kq[b].size);
+                        std::memset(vq[b].host_ptr, 0x79, vq[b].size);
+                        std::memcpy(sk[b].host_ptr, sk0[b].data(), sk0[b].size()*2u);
+                        std::memcpy(sv[b].host_ptr, sv0[b].data(), sv0[b].size()*2u);
+                        std::memcpy(ht[b].host_ptr, ht0[b].data(), ht0[b].size()*2u);
+                    }
+                }
+            };
+            std::vector<BatchPrefillStreamInput> st(B);
+            uint32_t ro = 0u;
+            for (uint32_t b = 0; b < B; ++b) {
+                st[b] = {rk[b].view(), rv[b].view(), is_q ? kq[b].view() : kk[b].view(), is_q ? vq[b].view() : kv[b].view(),
+                         is_q ? sk[b].view() : BufferView{}, is_q ? sv[b].view() : BufferView{},
+                         is_q ? ht[b].view() : BufferView{}, b_pt.view(), p0s[b], ro, lens[b]};
+                ro += lens[b];
+            }
+            auto run_bp = [&](bool packed_en, bool v13_en, MetalBuffer& out) {
+                BatchAttnPrefillDispatch bp{};
+                bp.q_raw = b_q.view(); bp.r_raw = b_r.view(); bp.gate = b_g.view(); bp.sink = b_s.view();
+                bp.k_raw = b_k.view(); bp.v_raw = b_v.view(); bp.k_taps = b_kt.view(); bp.v_taps = b_vt.view();
+                bp.q_l2_scale = b_qsc.view(); bp.rel_l2_scale = b_rsc.view(); bp.rel_proj_t = b_rpj.view();
+                bp.k_sconv_w = b_ksw.view(); bp.v_sconv_w = b_vsw.view();
+                bp.out_gated = out.view(); bp.scratch = b_ws.view();
+                bp.streams = st.data(); bp.num_streams = B; bp.ring_capacity = ring_cap; bp.page_tokens = page_tok;
+                bp.kv_dtype = dt; bp.is_full_visit = true; bp.rel_on_the_fly = true;
+                disp.set_v012_packed_prefill_opt_enabled(packed_en);
+                disp.set_v013_prefill_attn_opt_enabled(v13_en);
+                run_sync([&] { disp.encode_attn_prefill_nax_batch(strm, bp); });
+            };
+            rst_b(); run_bp(false, false, b_oa);
+            std::vector<uint16_t> v12_ref(size_t(tot_T)*H*Dh);
+            std::memcpy(v12_ref.data(), b_oa.host_ptr, v12_ref.size()*2u);
+
+            rst_b(); run_bp(false, orig_pf, b_oa);
+            std::vector<std::vector<uint8_t>> kk_s(B), kv_s(B), sk_s(B), sv_s(B), rk_s(B), rv_s(B), ht_s(B);
+            for (uint32_t b = 0; b < B; ++b) {
+                const auto& bk = is_q ? kq[b] : kk[b]; const auto& bv = is_q ? vq[b] : kv[b];
+                kk_s[b].assign(static_cast<uint8_t*>(bk.host_ptr), static_cast<uint8_t*>(bk.host_ptr) + bk.size);
+                kv_s[b].assign(static_cast<uint8_t*>(bv.host_ptr), static_cast<uint8_t*>(bv.host_ptr) + bv.size);
+                rk_s[b].assign(static_cast<uint8_t*>(rk[b].host_ptr), static_cast<uint8_t*>(rk[b].host_ptr) + rk[b].size);
+                rv_s[b].assign(static_cast<uint8_t*>(rv[b].host_ptr), static_cast<uint8_t*>(rv[b].host_ptr) + rv[b].size);
+                if (is_q) {
+                    sk_s[b].assign(static_cast<uint8_t*>(sk[b].host_ptr), static_cast<uint8_t*>(sk[b].host_ptr) + sk[b].size);
+                    sv_s[b].assign(static_cast<uint8_t*>(sv[b].host_ptr), static_cast<uint8_t*>(sv[b].host_ptr) + sv[b].size);
+                    ht_s[b].assign(static_cast<uint8_t*>(ht[b].host_ptr), static_cast<uint8_t*>(ht[b].host_ptr) + ht[b].size);
+                }
+            }
+            rst_b(); run_bp(true, orig_pf, b_ob);
+            const auto* pa = static_cast<const uint16_t*>(b_oa.host_ptr);
+            const auto* pb = static_cast<const uint16_t*>(b_ob.host_ptr);
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < v12_ref.size(); ++i) {
+                if (pa[i] != pb[i]) ++tot_bmm;
+                const double f0 = bf2f(v12_ref[i]), f1 = bf2f(pb[i]);
+                num += (f0 - f1)*(f0 - f1); den += f0*f0;
+            }
+            max_rel = std::max(max_rel, std::sqrt(num / std::max(den, 1e-18)));
+            for (uint32_t b = 0; b < B; ++b) {
+                const auto& bk = is_q ? kq[b] : kk[b]; const auto& bv = is_q ? vq[b] : kv[b];
+                if (std::memcmp(kk_s[b].data(), bk.host_ptr, bk.size) != 0) ++tot_kv_mm;
+                if (std::memcmp(kv_s[b].data(), bv.host_ptr, bv.size) != 0) ++tot_kv_mm;
+                if (std::memcmp(rk_s[b].data(), rk[b].host_ptr, rk[b].size) != 0) ++tot_rg_mm;
+                if (std::memcmp(rv_s[b].data(), rv[b].host_ptr, rv[b].size) != 0) ++tot_rg_mm;
+                if (is_q) {
+                    if (std::memcmp(sk_s[b].data(), sk[b].host_ptr, sk[b].size) != 0) ++tot_kv_mm;
+                    if (std::memcmp(sv_s[b].data(), sv[b].host_ptr, sv[b].size) != 0) ++tot_kv_mm;
+                    if (std::memcmp(ht_s[b].data(), ht[b].host_ptr, ht[b].size) != 0) ++tot_ht_mm;
+                }
+            }
+        }
+        const bool pass_b = (tot_bmm == 0 && tot_kv_mm == 0 && tot_rg_mm == 0 && tot_ht_mm == 0 && max_rel < 3e-3);
+        std::printf("[%s] V0.13.0 T3 Full pos0>0 FP32 Packed==Single (BF16+WHT4 {512,1024,17,256}) | bit_mm=%zu kv_mm=%zu ring_mm=%zu hot_mm=%zu rel=%.3e\n",
+                    pass_b ? "PASS" : "FAIL", tot_bmm, tot_kv_mm, tot_rg_mm, tot_ht_mm, max_rel);
+        ok &= pass_b;
+    }
+
+    disp.set_v013_batch_attn_opt_enabled(orig_ba);
+    disp.set_v013_prefill_attn_opt_enabled(orig_pf);
+    disp.set_v012_packed_prefill_opt_enabled(orig_pk);
+    return ok;
+}
+
 std::string resolve_metallib(int argc, char** argv) {
     if (argc > 1 && std::filesystem::exists(argv[1])) return argv[1];
     const char* candidates[] = {
@@ -13941,6 +15431,32 @@ int main(int argc, char** argv) {
                 run_bench_v012_t3(rng, *dev, *strm, disp);
                 return 0;
             }
+            if (std::string(argv[i]) == "--test-v013-t1") {
+                return test_v013_t1_accuracy(rng, *dev, *strm, disp) ? 0 : 1;
+            }
+            if (std::string(argv[i]) == "--bench-v013-t1") {
+                run_bench_v013_t1(rng, *dev, *strm, disp);
+                return 0;
+            }
+            if (std::string(argv[i]) == "--diag-v013") {
+                run_diag_v013(rng, *dev, *strm, disp);
+                return 0;
+            }
+            if (std::string(argv[i]) == "--diag-v013-wht1") {
+                run_diag_v013_wht1(rng, *dev, *strm, disp);
+                return 0;
+            }
+            if (std::string(argv[i]) == "--diag-v013-bf16") {
+                run_diag_v013_bf16(rng, *dev, *strm, disp);
+                return 0;
+            }
+            if (std::string(argv[i]) == "--diag-v013-t3") {
+                run_diag_v013_t3(rng, *dev, *strm, disp);
+                return 0;
+            }
+            if (std::string(argv[i]) == "--test-v013-t2-t3") {
+                return test_v013_t2_t3_accuracy(rng, *dev, *strm, disp) ? 0 : 1;
+            }
         }
         bool all_ok = true;
         all_ok &= test_wht128_and_p12(rng, *dev, *strm, disp);
@@ -13970,6 +15486,8 @@ int main(int argc, char** argv) {
         all_ok &= test_v011_t4_accuracy(rng, *dev, *strm, disp);
         all_ok &= test_v012_t1_accuracy(rng, *dev, *strm, disp);
         all_ok &= test_v012_t2_packed_prefill_parity(rng, *dev, *strm, disp);
+        all_ok &= test_v013_t1_accuracy(rng, *dev, *strm, disp);
+        all_ok &= test_v013_t2_t3_accuracy(rng, *dev, *strm, disp);
 
         std::printf("\n============================================\n");
         std::printf("Module 3 (kernels-attn-loop) G0 Suite: %s\n", all_ok ? "ALL PASSED" : "FAILED");
