@@ -484,6 +484,14 @@ private:
     MetalPipeline pl_v012_top16_s2_remap_cand_batch_;
     MetalPipeline pl_v012_concat_fc_int8_m64_;
     bool          has_v012_df_opt_    = false;
+    // v0.13.0 DFlash2 fused & tuned kernels (Section 18 — verified ABBA wins, strict 0-diff!)
+    MetalPipeline pl_v013_attn_single_q16_v2_3tg_half_;
+    MetalPipeline pl_v013_attn_fused_q16_v2_3tg_half_;
+    MetalPipeline pl_v013_topk16_s1_fast_bf16_;
+    MetalPipeline pl_v013_top16_s2_remap_cand_batch_;
+    MetalPipeline pl_v013_build_ln1_kp0_int8_nax_u16_half_;
+    MetalPipeline pl_unembed_fp8_nax_direct_m16_sg4_;
+    bool          has_v013_df_fuse_   = false;
     MetalPipeline pl_concat_fc_int8_ss_;
     MetalPipeline pl_ingest_kv_norm_rope_all5_nvfp4_h16_;
     MetalPipeline pl_ingest_kv_norm_proj_all5_nvfp4_h16_;

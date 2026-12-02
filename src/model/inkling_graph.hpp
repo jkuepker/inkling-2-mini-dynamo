@@ -515,12 +515,24 @@ private:
     MetalPipeline pl_v012_pk_mix_route_part_;
     MetalPipeline pl_v012_pk_conv_next_mix_;
     MetalPipeline pl_v012_pk_visit_prep_u_;
+    MetalPipeline pl_v013_pk_loop_full_route_msgu_;
     MetalPipeline pl_v011_p12_decode_bf16_;
     MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m16_;
     MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m32_;
     MetalPipeline pl_v011_loop_down_nax_sk_direct_bf16_m64_;
     MetalPipeline pl_v012_loop_norm_route_bn16_sk_m16_;
     MetalPipeline pl_v012_inproj_aux_fp8_nax_direct_m16_;
+    // v0.13.0 Fast-Batch Dispatch Collapse pipelines (`R <= 8`, -94d, strict 0-bit-diff!)
+    MetalPipeline pl_v013_batch_precomp_h_msg_;
+    MetalPipeline pl_v013_batch_mix_route_down_m1_;
+    MetalPipeline pl_v013_batch_mix_route_down_m2_;
+    MetalPipeline pl_v013_batch_conv_next_mix_down_m1_;
+    MetalPipeline pl_v013_batch_conv_next_mix_down_m2_;
+    MetalPipeline pl_v013_batch_visit_prep_down_m1_;
+    MetalPipeline pl_v013_batch_visit_prep_down_m2_;
+    MetalPipeline pl_v013_loop_gf_y_bf16_h_m16_;
+    MetalPipeline pl_v013_batch_mix_route_base_1disp_m1_;
+    MetalPipeline pl_v013_batch_mix_route_base_1disp_m2_;
     MetalBuffer   ctrl_bf16_buf_;
     struct CachedCtrlViews {
         QuantWeightView down;
@@ -532,8 +544,10 @@ private:
     bool          has_packed_fix_pipelines_   = false;
     bool          has_v011_packed_opt_        = false;
     bool          has_v012_packed_opt_        = false;
+    bool          has_v013_packed_fuse_       = false;
     bool          has_batch_v011_opt_         = false;
     bool          has_batch_v012_opt_         = false;
+    bool          has_v013_batch_opt_         = false;
     bool          has_ctrl_bf16_cache_        = false;
     bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;
@@ -573,6 +587,9 @@ private:
     MetalBuffer   batch_attn_descs_;
     MetalBuffer   batch_attn_wht_descs_;
     MetalBuffer   batch_msgs_norm_buf_;
+    MetalBuffer   batch_h_msg_buf_;
+    MetalBuffer   batch_h_bf16_buf_;
+    MetalBuffer   batch_ctrl_wr_ptrs_;
     MetalBuffer   batch_conv_attn_ptrs_;
     MetalBuffer   batch_conv_mlp_ptrs_;
     MetalBuffer   packed_dummy_conv_ring_;
