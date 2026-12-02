@@ -256,6 +256,31 @@ void CompositeKernelRegistry::encode_attn_prefill_nax(MetalCommandStream& s, con
 #endif
 }
 
+void CompositeKernelRegistry::encode_attn_decode_batch(MetalCommandStream& s, const BatchAttnDecodeDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_attn_decode_batch(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
+bool CompositeKernelRegistry::supports_batch_attn_prefill(const BatchAttnPrefillDispatch& p) const noexcept {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    return impl_->attn.supports_batch_attn_prefill(p);
+#else
+    (void)p;
+    return false;
+#endif
+}
+
+void CompositeKernelRegistry::encode_attn_prefill_nax_batch(MetalCommandStream& s, const BatchAttnPrefillDispatch& p) {
+#if DYNAMO_HAS_ATTN_DISPATCHER
+    impl_->attn.encode_attn_prefill_nax_batch(s, p);
+#else
+    (void)s; (void)p;
+#endif
+}
+
 void CompositeKernelRegistry::encode_wo_postnorm_route(MetalCommandStream& s, const WoPostNormRouteDispatch& p) {
 #if DYNAMO_HAS_ATTN_DISPATCHER
     impl_->attn.encode_wo_postnorm_route(s, p);
@@ -3194,16 +3219,81 @@ Status InklingGraph::run_packed_prefill_step(SequenceKVState* const* slots,
         }
         pk_flush(2);
 
-        // Step 2: Concurrent per-stream Attention (NAX Flash Prefill for T > 16, split-K for T <= 16)
+        // Step 2: Packed Multi-Stream NAX Flash Prefill (v0.12.0: 384->96d) for T > 16, split-K for T <= 16
         uint32_t total_split_rows = 0u;
+        uint32_t num_nax_streams = 0u;
+        bool nax_kv_uniform = true;
+        KVDtype nax_kv_dtype = KVDtype::BF16;
         for (uint32_t b = 0u; b < num_streams; ++b) {
-            if (chunk_lens[b] <= 16u) total_split_rows += chunk_lens[b];
+            if (chunk_lens[b] <= 16u) {
+                total_split_rows += chunk_lens[b];
+            } else {
+                if (num_nax_streams == 0u) nax_kv_dtype = slots[b]->kv_dtype;
+                else if (slots[b]->kv_dtype != nax_kv_dtype) nax_kv_uniform = false;
+                ++num_nax_streams;
+            }
         }
+        static const bool kNoV012PackedAttnWire = (std::getenv("DYNAMO_NO_V012_PACKED_ATTN_WIRE") != nullptr);
+        bool ran_packed_attn_batch = false;
+#if DYNAMO_HAS_ATTN_DISPATCHER
+        if (!kNoV012PackedAttnWire && comp_kernels_ != nullptr &&
+            num_nax_streams >= 2u && num_nax_streams <= 64u && nax_kv_uniform) {
+            BatchPrefillStreamInput batch_inputs[64];
+            uint32_t bi = 0u;
+            for (uint32_t b = 0u; b < num_streams; ++b) {
+                if (chunk_lens[b] <= 16u) continue;
+                const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
+                BatchPrefillStreamInput& st = batch_inputs[bi++];
+                st.conv_ring_k = kv.conv_ring_k;
+                st.conv_ring_v = kv.conv_ring_v;
+                st.kv_cache_k  = kv.kv_cache_k;
+                st.kv_cache_v  = kv.kv_cache_v;
+                st.kv_scales_k = kv.kv_scales_k;
+                st.kv_scales_v = kv.kv_scales_v;
+                st.kv_hot_bf16 = kv.kv_hot_bf16;
+                st.page_table  = kv.page_table;
+                st.pos0        = positions[b];
+                st.row_off     = row_offsets[b];
+                st.num_tokens  = chunk_lens[b];
+            }
+            BatchAttnPrefillDispatch bp{};
+            bp.q_raw          = scratch_q_;
+            bp.r_raw          = scratch_r_;
+            bp.gate           = scratch_gate_;
+            bp.sink           = scratch_sink_;
+            bp.k_raw          = scratch_k_;
+            bp.v_raw          = scratch_v_;
+            bp.k_taps         = scratch_k_taps_;
+            bp.v_taps         = scratch_v_taps_;
+            bp.q_l2_scale     = lw.q_l2_clip;
+            bp.rel_l2_scale   = lw.rel_l2_clip;
+            bp.rel_proj_t     = lw.rel_proj_t;
+            bp.k_sconv_w      = lw.k_sconv;
+            bp.v_sconv_w      = lw.v_sconv;
+            bp.out_gated      = scratch_attn_gated_;
+            bp.scratch        = scratch_prefill_ws_;
+            bp.streams        = batch_inputs;
+            bp.num_streams    = bi;
+            bp.visit_idx      = ve.visit_idx;
+            bp.ring_capacity  = kSlidingWindow + kRingMargin;
+            bp.page_tokens    = cfg_.kv_page_tokens;
+            bp.kv_dtype       = nax_kv_dtype;
+            bp.is_full_visit  = ve.is_full;
+            bp.int8_qk        = cfg_.enable_int8_qk_prefill && ve.is_full;
+            bp.rel_on_the_fly = true;
+            if (comp_kernels_->supports_batch_attn_prefill(bp)) {
+                if (out_trace) out_trace->prefill_nax_visits += bi;
+                comp_kernels_->encode_attn_prefill_nax_batch(stream_, bp);
+                ran_packed_attn_batch = true;
+            }
+        }
+#endif
         const uint64_t split_per_row = scratch_split_kv_.size / std::max<uint32_t>(total_split_rows, 1u);
         uint32_t split_row_cursor = 0u;
         for (uint32_t b = 0u; b < num_streams; ++b) {
             const uint32_t roff = row_offsets[b];
             const uint32_t rcnt = chunk_lens[b];
+            if (rcnt > 16u && ran_packed_attn_batch) continue;
             const VisitKVViews kv = resolve_visit_kv_views(kv_mgr_, *slots[b], ve.visit_idx);
             if (rcnt > 16u) {
                 if (out_trace) ++out_trace->prefill_nax_visits;
@@ -5538,6 +5628,41 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
         const bool use_batch_attn_v = use_batch_attn &&
             !(batch_is_wht && ve.is_full && num_streams <= 4u && max_pos_b >= 8192u && !kBatchV090Legacy);
         if (use_batch_attn_v) {
+            const bool has_hot_v = batch_is_wht && (vi < visit_has_hot_bf16.size()) && (visit_has_hot_bf16[vi] != 0u);
+            const BufferView visit_descs = batch_is_wht
+                ? batch_attn_wht_descs_.view(static_cast<uint64_t>(vi) * 16ULL * 96ULL, 16ULL * 96ULL)
+                : batch_attn_descs_.view(static_cast<uint64_t>(vi) * 16ULL * 64ULL, 16ULL * 64ULL);
+            static const bool kNoV012BatchAttnWire = (std::getenv("DYNAMO_NO_V012_BATCH_ATTN_WIRE") != nullptr);
+#if DYNAMO_HAS_ATTN_DISPATCHER
+            if (!kNoV012BatchAttnWire && comp_kernels_ != nullptr && (!kForceAttnH24 || is_verify || batch_is_wht)) {
+                BatchAttnDecodeDispatch bad{};
+                bad.q_raw         = scratch_q_;
+                bad.r_raw         = scratch_r_;
+                bad.gate          = scratch_gate_;
+                bad.sink          = scratch_sink_;
+                bad.k_raw         = scratch_k_;
+                bad.v_raw         = scratch_v_;
+                bad.k_taps        = safe_bv(scratch_k_taps_);
+                bad.v_taps        = safe_bv(scratch_v_taps_);
+                bad.q_l2_scale    = safe_bv(lw.q_l2_clip);
+                bad.rel_l2_scale  = safe_bv(lw.rel_l2_clip);
+                bad.rel_proj_t    = safe_bv(lw.rel_proj_t);
+                bad.k_sconv_w     = safe_bv(lw.k_sconv);
+                bad.v_sconv_w     = safe_bv(lw.v_sconv);
+                bad.stream_descs  = visit_descs;
+                bad.out_gated     = scratch_attn_gated_;
+                bad.num_streams   = num_streams;
+                bad.max_rcnt      = is_verify ? max_rcnt : 1u;
+                bad.ring_capacity = kSlidingWindow + kRingMargin;
+                bad.page_tokens   = cfg_.kv_page_tokens;
+                bad.kv_dtype      = batch_is_wht ? batch_kv_dtype : KVDtype::BF16;
+                bad.is_full_visit = ve.is_full;
+                bad.open_verify   = use_open_verify;
+                bad.has_hot_bf16  = has_hot_v;
+                comp_kernels_->encode_attn_decode_batch(stream_, bad);
+            } else
+#endif
+            {
             struct BatchAttnDecodeParams {
                 uint32_t R, H, Hk, Dh, d_rel, E_rel, window, ring_cap, page_tokens, conv_rr, pos0, flags;
                 uint32_t kv_dtype, nq_stride, pkv_stride, num_splits, max_vis, tau_floor;
@@ -5548,7 +5673,6 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
                 uint32_t pos_lane[16];
                 uint32_t tree_parent[4];
             };
-            const bool has_hot_v = batch_is_wht && (vi < visit_has_hot_bf16.size()) && (visit_has_hot_bf16[vi] != 0u);
             BatchAttnDecodeParams ap{};
             ap.R           = num_streams;
             ap.H           = kNumQHeads;
@@ -5575,9 +5699,6 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             ap.cscale      = ve.is_full ? (1.0f / 3.0f) : kConvScaleStatic;
             ap.tau_alpha   = kLogScalingAlpha;
 
-            const BufferView visit_descs = batch_is_wht
-                ? batch_attn_wht_descs_.view(static_cast<uint64_t>(vi) * 16ULL * 96ULL, 16ULL * 96ULL)
-                : batch_attn_descs_.view(static_cast<uint64_t>(vi) * 16ULL * 64ULL, 16ULL * 64ULL);
             const BufferView abufs[15] = {
                 scratch_q_, scratch_r_, scratch_gate_, scratch_sink_,
                 scratch_k_, scratch_v_,
@@ -5614,6 +5735,7 @@ Status InklingGraph::run_batched_step_impl(SequenceKVState* const* slots,
             } else {
                 stream_.dispatch_threadgroups(pl_batch_attn_m1_h24_, kNumQHeads, 1u, num_streams,
                                               256u, 1u, 1u, abufs, 15u, &ap, sizeof(ap));
+            }
             }
         } else {
         const uint64_t split_per_row = is_verify ? (scratch_split_kv_.size / std::max<uint32_t>(total_rows, 1u)) : split_kv_per_seq_;

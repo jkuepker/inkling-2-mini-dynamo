@@ -26,6 +26,9 @@
 
 namespace dynamo {
 
+struct BatchAttnDecodeDispatch;
+struct BatchAttnPrefillDispatch;
+
 // Composite KernelRegistry composing Worker 2 (MoeDispatcher), Worker 3 (AttnDispatcher),
 // and Worker 4 (DSparkDrafter + GpuSampler). Auto-wires on Phase 2 merge via __has_include!
 class CompositeKernelRegistry final : public KernelRegistry {
@@ -78,6 +81,11 @@ public:
                                     const uint32_t win_lanes[16],
                                     uint32_t win_len,
                                     uint32_t num_cand_rows);
+
+    // v0.12.0 Batched Decode & Packed Multi-Stream Prefill Attention hooks forwarded to AttnDispatcher
+    void encode_attn_decode_batch(MetalCommandStream& s, const BatchAttnDecodeDispatch& p);
+    bool supports_batch_attn_prefill(const BatchAttnPrefillDispatch& p) const noexcept;
+    void encode_attn_prefill_nax_batch(MetalCommandStream& s, const BatchAttnPrefillDispatch& p);
 
 private:
     struct Impl;

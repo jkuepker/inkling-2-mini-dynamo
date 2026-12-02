@@ -3655,7 +3655,7 @@ void AttnDispatcher::encode_attn_prefill_nax_batch(MetalCommandStream& s, const 
         const bool use_int8_b = p.int8_qk || (is_full && kAutoInt8MinKv > 0u && total_keys_b >= kAutoInt8MinKv && st.num_tokens >= 320u);
         const uint32_t qt_b = ceil_div(st.num_tokens, 32u);
         const bool stream_ok = packed_global_ok && !use_int8_b &&
-                               (!is_full || (st.pos0 + st.num_tokens <= 3072u)) &&
+                               (!is_full || (st.pos0 == 0u && st.num_tokens <= 3072u)) &&
                                (packed_idx.size() < 64u) &&
                                (tot_qt_accum + qt_b <= kBatchPfMetaMaxQTile);
         if (stream_ok) {
