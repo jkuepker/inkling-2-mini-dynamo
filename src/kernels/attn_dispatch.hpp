@@ -501,6 +501,14 @@ public:
         v013_wht_full_splits_= full_splits;
     }
 
+    // v0.14.0 optimization toggles (default enabled; paired ABBA vs v0.13.0 + env rollback).
+    void set_v014_loop_collapse_opt_enabled(bool en) noexcept { v014_loop_collapse_opt_ = en; }
+    bool v014_loop_collapse_opt_enabled() const noexcept { return v014_loop_collapse_opt_; }
+    void set_v014_wht_opt_enabled(bool en) noexcept { v014_wht_opt_ = en; }
+    bool v014_wht_opt_enabled() const noexcept { return v014_wht_opt_; }
+    void set_v014_prefill_opt_enabled(bool en) noexcept { v014_prefill_opt_ = en; }
+    bool v014_prefill_opt_enabled() const noexcept { return v014_prefill_opt_; }
+
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
         return v.valid() ? v : dummy_buf_.view();
@@ -654,6 +662,12 @@ private:
     MetalPipeline pso_in_proj_split_m4_[4];
     MetalPipeline pso_in_proj_split_m8_[4];
     MetalPipeline pso_in_proj_split_m8_v12_[4];
+    // v0.14.0 Target 1: Loop-collapse & K-tiled TG-SRAM InProj/Loop kernels (strict 0-bit-diff)
+    MetalPipeline pso_loop_prep_down_v14_bf16_;
+    MetalPipeline pso_loop_gf_v14_bf16_;
+    MetalPipeline pso_loop_gf_v14_gen_;
+    MetalPipeline pso_in_proj_split_v14_nvfp4_m4_h4_;
+    MetalPipeline pso_in_proj_split_v14_m8_[4];
     MetalPipeline pso_cast_bf16_to_half_guarded_;
     MetalPipeline pso_in_proj_nax_;
     MetalPipeline pso_in_proj_nax_bm16_;
@@ -698,6 +712,12 @@ private:
     MetalPipeline pso_route_topk_from_logits_;
     MetalPipeline pso_route_nax_topk_fused_;
     MetalPipeline pso_route_par_;
+    // v0.14.0 Target 1: 100%-active NormRoute, K-tiled RoutePar, & 768-tiled WoPostNorm
+    MetalPipeline pso_norm_route_from_y_v14_m1_;
+    MetalPipeline pso_norm_route_from_y_v14_mr_;
+    MetalPipeline pso_route_par_v14_;
+    MetalPipeline pso_wo_postnorm_v14_m4_[3]; // 0=bf16, 1=p12, 2=fp8
+    MetalPipeline pso_wo_postnorm_v14_m8_[3]; // 0=bf16, 1=p12, 2=fp8
 
     // attn_decode.metal
     MetalPipeline pso_decode_prologue_;
@@ -728,6 +748,10 @@ private:
     MetalPipeline pso_decode_bf16_nax_v13_w4c512_[6];  // 0=mr1, 1=mr2, 2=mr2g(R=3..4), 3=mr8, 4=mr16, 5=tree
     MetalPipeline pso_decode_bf16_nax_v13_w8c256_mr2g_;// SWA + Full 1K-3K R=3..8 (HAS_R1=false -> 1.14x-1.49x)
     MetalPipeline pso_decode_bf16_nax_v13_w4c1024_[7]; // 0=mr1, 1=mr2, 2=mr4, 3=mr8, 4=mr16, 5=tree, 6=mr5(>=24K)
+    // v0.14.0 Target 2: BF16 c=1 SWA w4c128 (uniform PAR_S2=true) & Full 3K-8K w4c512 (uniform PAR_S2=false + pv128 mr1 -> 0-bit-diff!)
+    MetalPipeline pso_decode_bf16_nax_v14_w4c128_[5];  // 0=mr1, 1=mr1g(R=2..6), 2=mr2g(R=7..8), 3=mr16, 4=tree
+    MetalPipeline pso_decode_bf16_nax_v14p_w4c512_mr1_;
+    MetalPipeline pso_decode_bf16_nax_v14_w4c512_mr2g_;
     MetalPipeline pso_decode_mr4_quant_;
     MetalPipeline pso_decode_mr4_quant_tree_;
     MetalPipeline pso_decode_mr8_quant_;
@@ -776,6 +800,9 @@ private:
     MetalPipeline pso_decode_whtq4_batch_v13_w4_[5];   // mr1..mr5 (B>=9)
     MetalPipeline pso_decode_whtq4_batch_v13_w8_[6];   // mr1..mr6 (B<=8 and B>=9 mr6)
     MetalPipeline pso_decode_whtq4_batch_v13_w2rg_;    // mr6 RG-split (uniform B>=9 R=6)
+    // v0.14.0 Target 2: Writer Split-K Load-Balanced + HAS_R1-fixed WHT-Q4 Batch NAX
+    MetalPipeline pso_decode_whtq4_batch_v14_w4_[5];   // mr1..mr5 (B<=4 mr2..4 + B>=9 mr1..5)
+    MetalPipeline pso_decode_whtq4_batch_v14_w8_[2];   // 0=mr5, 1=mr6
     MetalPipeline pso_decode_mr2_wht_g3_batch_simt_;
     MetalPipeline pso_decode_mr3_wht_g3_batch_simt_;
     MetalPipeline pso_decode_mr4_wht_g3_batch_simt_;
@@ -790,6 +817,11 @@ private:
     MetalPipeline pso_decode_whtq4_nax_[4][8];
     // v0.13.0 Target 1B-2: [mode: 0=w4c128, 1=w8c256, 2=w4c512, 3=w4c1024][slot: 0..7]
     MetalPipeline pso_decode_whtq4_nax_v13_[4][8];
+    // v0.14.0 Target 2: Deferred b_bias + EP_B=3 + 1-barrier Scope 2 WHT-Q4 c=1 NAX (strict 0-bit-diff!)
+    MetalPipeline pso_decode_whtq4_nax_v14_w4c128_[4];  // 0=mr1, 1=mr1g(R=2..8), 2=mr16, 3=tree
+    MetalPipeline pso_decode_whtq4_nax_v14_w8c256_[4];  // 0=mr1, 1=mr2g(R=2..8), 2=mr16, 3=tree
+    MetalPipeline pso_decode_whtq4_nax_v14_w4c512_[4];  // 0=mr1, 1=mr2g(R=2..8), 2=mr16, 3=tree
+    MetalPipeline pso_decode_whtq4_nax_v14_w4c1024_[7]; // 0=mr1, 1=mr2g, 2=mr4, 3=mr5, 4=mr8, 5=mr16, 6=tree
     MetalPipeline pso_tree_commit_compact_;
 
     bool     tree_active_       = false;
@@ -863,6 +895,18 @@ private:
     // v0.13.0 Target 3: Full pos0>0 FP32 Single-Stream & Packed Prefill NAX
     MetalPipeline pso_prefill_full_batch_v13_f32_;
     MetalPipeline pso_prefill_full_f32_s6_v13_;
+    // v0.14.0 Target 3: Prefill Attention (`6.1KB str32` SWA + `0B shuf` Full, single & packed),
+    //                   Specialized `ConvNextMix Base`, Scaled NVFP4 + Direct-Store `64x128` InProj
+    MetalPipeline pso_prefill_swa_v14_str32_;
+    MetalPipeline pso_prefill_full_v14_shuf_;
+    MetalPipeline pso_prefill_full_v14_f32_;
+    MetalPipeline pso_prefill_swa_batch_v14_str32_;
+    MetalPipeline pso_prefill_full_batch_v14_shuf_;
+    MetalPipeline pso_prefill_full_batch_v14_f32_;
+    MetalPipeline pso_conv_next_mix_v14_base_q1_;
+    MetalPipeline pso_conv_next_mix_v14_base_q3_;
+    MetalPipeline pso_vp_dequant_nvfp4_scaled_to_bf16_;
+    MetalPipeline pso_vp_inproj_main_dq_bf_64x128_v14_;
 
     bool v060_opt_ = true;
     bool v070_prefill_opt_ = true;
@@ -915,6 +959,9 @@ private:
     uint32_t v013_wht_variant_          = 0u; // 0=auto, 1=w4, 2=w2, 3=w8, 4=w4rg, 5=w2rg
     uint32_t v013_wht_swa_splits_       = 0u;
     uint32_t v013_wht_full_splits_      = 0u;
+    bool     v014_loop_collapse_opt_    = true;
+    bool     v014_wht_opt_              = true;
+    bool     v014_prefill_opt_          = true;
 };
 
 } // namespace dynamo
