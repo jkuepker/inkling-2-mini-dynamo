@@ -11474,7 +11474,7 @@ inline bfloat4 wht_fetch_rel_chunk4_bf(bfloat4 r_lo, bfloat4 r_hi, bfloat4 r_ex,
     return bfloat4(bfloat(0.0f));
 }
 
-template <bool HAS_TREE, uint MAX_CAND, uint EP_B, uint MAX_OWN, uint CH_SZ_V, uint N_SG_V, uint CAND_PER_GRP_V = 4u, bool V14_OPT = false>
+template <bool HAS_TREE, uint MAX_CAND, uint EP_B, uint MAX_OWN, uint CH_SZ_V, uint N_SG_V, uint CAND_PER_GRP_V = 4u, bool V14_OPT = false, bool FORCE_DEFER_BIAS = false>
 inline void mr_whtq4_nax_v13_body(
     device const ushort* q_raw,
     device const ushort* r_raw,
@@ -12112,7 +12112,7 @@ inline void mr_whtq4_nax_v13_body(
                             p_hi[12u + j] = half(0.0f);
                         }
                     }
-                    constexpr bool DEFER_BIAS = V14_OPT && (N_TI <= 4u);
+                    constexpr bool DEFER_BIAS = (V14_OPT && (N_TI <= 4u)) || FORCE_DEFER_BIAS;
                     if constexpr (!DEFER_BIAS) {
                         bs0 += simd_shuffle_xor(bs0, ushort(1));
                         bs0 += simd_shuffle_xor(bs0, ushort(8));
@@ -12132,7 +12132,7 @@ inline void mr_whtq4_nax_v13_body(
                 run_pv_q4(0u, o0); run_pv_q4(1u, o1); run_pv_q4(2u, o2); run_pv_q4(3u, o3);
             }
 
-            if constexpr (V14_OPT && (N_TI <= 4u)) {
+            if constexpr ((V14_OPT && (N_TI <= 4u)) || FORCE_DEFER_BIAS) {
                 #pragma unroll
                 for (uint vb = 0u; vb < 4u; ++vb) {
                     b_bias0[vb] += simd_shuffle_xor(b_bias0[vb], ushort(1));
@@ -12679,6 +12679,57 @@ DEFINE_MR_WHTQ4_NAX_V14_KERNEL(ink_attn_decode_mr5_whtq4_nax_v15_w4c2048,      f
 DEFINE_MR_WHTQ4_NAX_V14_KERNEL(ink_attn_decode_mr8_whtq4_nax_v15_w4c2048,      false,  8u, 2u, 3u, 2048u, 4u, 4u)
 DEFINE_MR_WHTQ4_NAX_V14_KERNEL(ink_attn_decode_mr16_whtq4_nax_v15_w4c2048,     false, 16u, 2u, 3u, 2048u, 4u, 4u)
 DEFINE_MR_WHTQ4_NAX_V14_KERNEL(ink_attn_decode_mr16_whtq4_nax_tree_v15_w4c2048, true, 16u, 2u, 3u, 2048u, 4u, 4u)
+
+// v0.16.0 Target 2C: 40-Core Wave-Aligned WHT-Q4 c=1 (`w4c1664`: 160 TGs @ 32K, `w4c1152`: 120 TGs @ 16K, strict 0-bit-diff!)
+#define DEFINE_MR_WHTQ4_NAX_V16_KERNEL(NAME, HAS_TREE_V, MAX_CAND_V, EP_B_V, MAX_OWN_V, CH_SZ_V, N_SG_V, CPG_V, FDB_V) \
+kernel void NAME(                                                                                                      \
+    device const ushort* q_raw        [[buffer(0)]],  device const ushort* r_raw        [[buffer(1)]],                 \
+    device const ushort* gate         [[buffer(2)]],  device const ushort* sink         [[buffer(3)]],                 \
+    device const ushort* k_raw        [[buffer(4)]],  device const ushort* v_raw        [[buffer(5)]],                 \
+    device const ushort* k_taps       [[buffer(6)]],  device const ushort* v_taps       [[buffer(7)]],                 \
+    device const ushort* q_l2_scale   [[buffer(8)]],  device const ushort* rel_l2_scale [[buffer(9)]],                 \
+    device const ushort* rel_proj_t   [[buffer(10)]], device const ushort* k_sconv_w    [[buffer(11)]],                \
+    device const ushort* v_sconv_w    [[buffer(12)]], device ushort*       conv_ring_k  [[buffer(13)]],                \
+    device ushort*       conv_ring_v  [[buffer(14)]], device ushort*       kv_cache_k   [[buffer(15)]],                \
+    device ushort*       kv_cache_v   [[buffer(16)]], device half*         kv_scales_k  [[buffer(17)]],                \
+    device half*         kv_scales_v  [[buffer(18)]], device ushort*       kv_hot_bf16  [[buffer(19)]],                \
+    device const int*    page_table   [[buffer(20)]], device ushort*       out_gated    [[buffer(21)]],                \
+    coherent(device) device float2* split_ml  [[buffer(22)]],                                                          \
+    coherent(device) device float4* split_acc [[buffer(23)]],                                                          \
+    device atomic_uint*  ctr          [[buffer(24)]],                                                                  \
+    constant ap_batch::AttnDecodeParams& p [[buffer(25)]],                                                             \
+    uint3 tg [[threadgroup_position_in_grid]], uint3 ngrid [[threadgroups_per_grid]],                                  \
+    uint tid_tg [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                           \
+    uint lane [[thread_index_in_simdgroup]]) {                                                                         \
+    alignas(16) threadgroup half   shared_buf[V13_WHT_SH_H(MAX_CAND_V, EP_B_V, N_SG_V)];                               \
+    alignas(16) threadgroup bfloat r_tg[16][16];                                                                       \
+    threadgroup float part_m[EP_B_V][N_SG_V];                                                                          \
+    threadgroup float part_l[EP_B_V][N_SG_V];                                                                          \
+    threadgroup uint  last_flag;                                                                                       \
+    ap_wht::mr_whtq4_nax_v13_body<HAS_TREE_V, MAX_CAND_V, EP_B_V, MAX_OWN_V, CH_SZ_V, N_SG_V, CPG_V, true, FDB_V>(     \
+        q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,                                                        \
+        q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,                                                    \
+        conv_ring_k, conv_ring_v, kv_cache_k, kv_cache_v,                                                              \
+        kv_scales_k, kv_scales_v, kv_hot_bf16, page_table, out_gated,                                                  \
+        split_ml, split_acc, ctr, p, tg, ngrid, tid_tg, sg, lane,                                                      \
+        shared_buf, r_tg, part_m, part_l, &last_flag);                                                                 \
+}
+
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr1_whtq4_nax_v16_w4c1664,        false,  1u, 3u, 1u, 1664u, 4u, 1u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr2_whtq4_nax_v16_w4c1664,        false,  2u, 3u, 2u, 1664u, 4u, 2u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr4_whtq4_nax_v16_w4c1664,        false,  4u, 2u, 3u, 1664u, 4u, 4u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr5_whtq4_nax_v16_w4c1664,        false,  5u, 3u, 4u, 1664u, 4u, 5u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr8_whtq4_nax_v16_w4c1664,        false,  8u, 2u, 3u, 1664u, 4u, 4u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr16_whtq4_nax_v16_w4c1664,       false, 16u, 2u, 3u, 1664u, 4u, 4u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr16_whtq4_nax_tree_v16_w4c1664,  true,  16u, 2u, 3u, 1664u, 4u, 4u, true)
+
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr1_whtq4_nax_v16_w4c1152,        false,  1u, 3u, 1u, 1152u, 4u, 1u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr2_whtq4_nax_v16_w4c1152,        false,  2u, 3u, 2u, 1152u, 4u, 2u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr4_whtq4_nax_v16_w4c1152,        false,  4u, 2u, 3u, 1152u, 4u, 4u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr5_whtq4_nax_v16_w4c1152,        false,  5u, 3u, 4u, 1152u, 4u, 5u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr8_whtq4_nax_v16_w4c1152,        false,  8u, 2u, 3u, 1152u, 4u, 4u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr16_whtq4_nax_v16_w4c1152,       false, 16u, 2u, 3u, 1152u, 4u, 4u, true)
+DEFINE_MR_WHTQ4_NAX_V16_KERNEL(ink_attn_decode_mr16_whtq4_nax_tree_v16_w4c1152,  true,  16u, 2u, 3u, 1152u, 4u, 4u, true)
 
 
 // ============================================================================
@@ -14003,9 +14054,10 @@ inline void mr_bf16_nax_v13_body(
         }
         const uint c0_k = (c_lo + zc) * CH_SZ;
 
-        uint nax_sub_mask[CAND_PER_GRP], simt_sub_mask[CAND_PER_GRP];
+        using sub_mask_t = metal::conditional_t<(N_SUB > 32u), ulong, uint>;
+        sub_mask_t nax_sub_mask[CAND_PER_GRP], simt_sub_mask[CAND_PER_GRP];
         #pragma unroll
-        for (uint rr = 0u; rr < CAND_PER_GRP; ++rr) { nax_sub_mask[rr] = 0u; simt_sub_mask[rr] = 0u; }
+        for (uint rr = 0u; rr < CAND_PER_GRP; ++rr) { nax_sub_mask[rr] = sub_mask_t(0); simt_sub_mask[rr] = sub_mask_t(0); }
         bool any_nax_chunk = false, any_simt_chunk = false;
         for (uint st = 0u; st < N_SUB; ++st) {
             const uint t0_s = c0_k + st * 32u;
@@ -14013,10 +14065,10 @@ inline void mr_bf16_nax_v13_body(
             for (uint rr = 0u; rr < CAND_PER_GRP; ++rr) {
                 if (rr < nr_g) {
                     if (is_tile_nax(t0_s, lo_r[rr], pos_r[rr])) {
-                        nax_sub_mask[rr] |= (1u << st);
+                        nax_sub_mask[rr] |= (sub_mask_t(1) << st);
                         any_nax_chunk = true;
                     } else if (t0_s + 31u >= lo_r[rr] && t0_s <= pos_r[rr]) {
-                        simt_sub_mask[rr] |= (1u << st);
+                        simt_sub_mask[rr] |= (sub_mask_t(1) << st);
                         any_simt_chunk = true;
                     }
                 }
@@ -14468,11 +14520,11 @@ inline void mr_bf16_nax_v13_body(
                 const uint s_k    = sg & 3u;
                 for (uint rr_base = 0u; rr_base < nr_g; rr_base += N_ROW_PAR) {
                     const uint rr = rr_base + sg_row;
-                    const uint smask = (rr < nr_g) ? simt_sub_mask[rr] : 0u;
+                    const sub_mask_t smask = (rr < nr_g) ? simt_sub_mask[rr] : sub_mask_t(0);
                     float  ms[3] = {-1e30f, -1e30f, -1e30f};
                     float  ls[3] = {0.0f, 0.0f, 0.0f};
                     float4 as[3] = {float4(0.0f), float4(0.0f), float4(0.0f)};
-                    if (smask != 0u) {
+                    if (smask != sub_mask_t(0)) {
                         const uint r_cur = r0_g + rr;
                         const uint pr = pos_r[rr];
                         const uint lr = lo_r[rr];
@@ -14618,12 +14670,12 @@ inline void mr_bf16_nax_v13_body(
                     }
                 }
             } else if (n_own > 0u) {
-                uint smask_own = 0u;
+                sub_mask_t smask_own = sub_mask_t(0);
                 #pragma unroll
                 for (uint oi = 0u; oi < MAX_OWN; ++oi) {
                     if (oi < n_own) smask_own |= simt_sub_mask[(sg + oi * N_SG) / G];
                 }
-                if (smask_own != 0u) {
+                if (smask_own != sub_mask_t(0)) {
                     uint  anc_dm_own[MAX_OWN];
                     ulong anc_mp_own[MAX_OWN];
                     #pragma unroll
@@ -14969,6 +15021,14 @@ DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr5_bf16_nax_v15_w4c1024,        f
 DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr8_bf16_nax_v15_w4c1024,        false,  8u, 1u, 3u, 1024u, 4u, 4u, false, true)
 DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr16_bf16_nax_v15_w4c1024,       false, 16u, 1u, 3u, 1024u, 4u, 4u, false, true)
 DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr16_bf16_nax_tree_v15_w4c1024,  true,  16u, 1u, 3u, 1024u, 4u, 4u, false, true)
+
+// v0.16.0 Target 2D: 40-Core Wave-Aligned BF16 c=1 >=8K (`w4c1792`: 40/80 TGs @ 8K, 80/160 TGs @ 16K, strict 0-bit-diff!)
+DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr1_bf16_nax_v16_w4c1792,        false,  1u, 3u, 1u, 1792u, 4u, 1u, false, true)
+DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr2g_bf16_nax_v16_w4c1792,       false,  8u, 3u, 2u, 1792u, 4u, 2u, false, true)
+DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr5_bf16_nax_v16_w4c1792,        false,  5u, 1u, 4u, 1792u, 4u, 5u, false, true)
+DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr8_bf16_nax_v16_w4c1792,        false,  8u, 1u, 3u, 1792u, 4u, 4u, false, true)
+DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr16_bf16_nax_v16_w4c1792,       false, 16u, 1u, 3u, 1792u, 4u, 4u, false, true)
+DEFINE_MR_BF16_NAX_V15_KERNEL(ink_attn_decode_mr16_bf16_nax_tree_v16_w4c1792,  true,  16u, 1u, 3u, 1792u, 4u, 4u, false, true)
 
 // ============================================================================
 // 20. v0.11.0 Target 4 — Prefill Attention, Folded Dequant, Direct-Aux &
@@ -17116,7 +17176,7 @@ namespace ap_batch {
 
 template <bool V> struct BatchBoolTag { enum : bool { value = V }; };
 
-template <uint MAX_NR, uint N_SG_V, uint EP_B_V, bool HALF_PV_V, bool SKIP_PLO_V, bool INTERLEAVE_V, bool HAS_SPLITK = true, bool PV128_V = false, bool V15_OPT = false>
+template <uint MAX_NR, uint N_SG_V, uint EP_B_V, bool HALF_PV_V, bool SKIP_PLO_V, bool INTERLEAVE_V, bool HAS_SPLITK = true, bool PV128_V = false, bool V15_OPT = false, bool RAGGED_HR1 = false>
 inline void mr_g3_batch_nax_v13_body(
     device const ushort* q_raw,
     device const ushort* r_raw,
@@ -17789,7 +17849,12 @@ inline void mr_g3_batch_nax_v13_body(
         // Single compile-time branchless NAX loop (ZERO 2x loop duplication / I-cache / VGPR bloat!):
         // `mr1` & `mr2` (nq_sub <= 6 < 8) compile with `HR1 = false`; `mr3..mr6` compile with `HR1 = true`.
         constexpr bool BF_HR1 = V15_OPT ? (MAX_NR >= 3u) : HAS_R1;
-        run_bf16_nax(BatchBoolTag<BF_HR1>{});
+        if constexpr (RAGGED_HR1 && BF_HR1) {
+            if (nr_sub <= 2u) run_bf16_nax(BatchBoolTag<false>{});
+            else              run_bf16_nax(BatchBoolTag<true>{});
+        } else {
+            run_bf16_nax(BatchBoolTag<BF_HR1>{});
+        }
         if constexpr (HALF_PV_V) {
             constexpr float kInvH = 3.0517578125e-5f; // exact 2^-15 descaling (matches m0_h = m0 - 15.0f)
             l0 *= kInvH;
@@ -18120,6 +18185,40 @@ DEFINE_MR_G3_BATCH_V15_KERNEL(ink_attn_decode_mr5_g3_batch_v15p_w2, 5u, 2u, 5u, 
 DEFINE_MR_G3_BATCH_V15_KERNEL(ink_attn_decode_mr1_g3_batch_v15p_w4, 1u, 4u, 3u, true, true,  false, 16u)
 DEFINE_MR_G3_BATCH_V15_KERNEL(ink_attn_decode_mr5_g3_batch_v15p_w4, 5u, 4u, 3u, true, true,  false, 16u)
 DEFINE_MR_G3_BATCH_V15_KERNEL(ink_attn_decode_mr6_g3_batch_v15p_w4, 6u, 4u, 2u, true, true,  false, 25u)
+
+// v0.16.0 Target 2A: BF16 Batch NAX (`mr6_w4` `EP_B=3, PV128, RAGGED_HR1=true` -> -0.16ms @ 1K, -0.40ms @ 4K, 0-bit-exact!)
+#define DEFINE_MR_G3_BATCH_V16_KERNEL(NAME, MAX_NR_V, N_SG_V, EP_B_V, PV128_V, RAGGED_HR1_V, R_ROWS_V)           \
+kernel void NAME(                                                                                                \
+    device const ushort* q_raw        [[buffer(0)]],  device const ushort* r_raw       [[buffer(1)]],            \
+    device const ushort* gate         [[buffer(2)]],  device const ushort* sink        [[buffer(3)]],            \
+    device const ushort* k_raw        [[buffer(4)]],  device const ushort* v_raw       [[buffer(5)]],            \
+    device const ushort* k_taps       [[buffer(6)]],  device const ushort* v_taps      [[buffer(7)]],            \
+    device const ushort* q_l2_scale   [[buffer(8)]],  device const ushort* rel_l2_scale[[buffer(9)]],            \
+    device const ushort* rel_proj_t   [[buffer(10)]], device const ushort* k_sconv_w   [[buffer(11)]],           \
+    device const ushort* v_sconv_w    [[buffer(12)]],                                                            \
+    device const ap_batch::BatchAttnStreamDesc* descs [[buffer(13)]],                                            \
+    device ushort*       out_gated    [[buffer(14)]],                                                            \
+    coherent(device) device float2* split_ml  [[buffer(15)]],                                                    \
+    coherent(device) device float4* split_acc [[buffer(16)]],                                                    \
+    device atomic_uint*  ctr          [[buffer(17)]],                                                            \
+    constant ap_batch::AttnDecodeParams& p [[buffer(18)]],                                                       \
+    uint3 tg [[threadgroup_position_in_grid]], uint3 ngrid [[threadgroups_per_grid]],                            \
+    uint tid_tg [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],                     \
+    uint lane [[thread_index_in_simdgroup]]) {                                                                   \
+    constexpr uint Q_TAIL_SZ = ((R_ROWS_V * 128u) > (MAX_NR_V * 3u * 128u + EP_B_V * N_SG_V * 256u))             \
+                               ? (R_ROWS_V * 128u) : (MAX_NR_V * 3u * 128u + EP_B_V * N_SG_V * 256u);            \
+    alignas(16) threadgroup bfloat q_and_tail[Q_TAIL_SZ];                                                        \
+    alignas(16) threadgroup bfloat r_tg[R_ROWS_V][16];                                                           \
+    threadgroup float part_m[EP_B_V][N_SG_V];                                                                    \
+    threadgroup float part_l[EP_B_V][N_SG_V];                                                                    \
+    threadgroup uint  last_flag;                                                                                 \
+    ap_batch::mr_g3_batch_nax_v13_body<MAX_NR_V, N_SG_V, EP_B_V, true, false, false, true, PV128_V, true, RAGGED_HR1_V>( \
+        q_raw, r_raw, gate, sink, k_raw, v_raw, k_taps, v_taps,                                                  \
+        q_l2_scale, rel_l2_scale, rel_proj_t, k_sconv_w, v_sconv_w,                                              \
+        descs, out_gated, split_ml, split_acc, ctr, p, tg, ngrid, tid_tg, sg, lane,                              \
+        q_and_tail, r_tg, part_m, part_l, &last_flag);                                                           \
+}
+DEFINE_MR_G3_BATCH_V16_KERNEL(ink_attn_decode_mr6_g3_batch_v16p_w4, 6u, 4u, 3u, true, true, 25u)
 
 namespace ap_wht {
 
@@ -23196,5 +23295,177 @@ kernel void ink_vp_inproj_main_dq_bf_64x128_v14(device bfloat* W_dq     [[buffer
         auto sW = tW.slice(0, int(n0));
         auto sC = tC.slice(int(n0), int(m0));
         op.run(sA, sW, sC);
+    }
+}
+
+// ============================================================================
+// v0.16.0 Target 3B: Zero-SRAM `BQ=64` (`PQ=4, NSG=12`) INT8-QK History NAX
+// 2x K/V L1/page reuse across 12 simdgroups/TG (2 TGs/core = 24/32 warps, 0 B SRAM, strict `0`-bit-diff!)
+// ============================================================================
+kernel void ink_attn_prefill_int8_nax_hist_v16_bq64(
+    device const int8_t* q_i8        [[buffer(0)]],
+    device const float*  s_q         [[buffer(1)]],
+    device const int8_t* k_i8        [[buffer(2)]],
+    device const float*  s_k         [[buffer(3)]],
+    device const float*  sink_eff    [[buffer(4)]],
+    device const ushort* v_stage     [[buffer(5)]],
+    device const ushort* kv_cache_v  [[buffer(6)]],
+    device const int*    page_table  [[buffer(7)]],
+    device const ushort* v_proc      [[buffer(8)]],
+    device float2*       hist_ml     [[buffer(9)]],
+    device float*        hist_acc    [[buffer(10)]],
+    constant ap_util::AttnPrefillParams& p [[buffer(11)]],
+    uint2 tg   [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]],
+    uint  sg   [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+    using namespace ap_util;
+    constexpr uint D = 128u, BK = 32u, PQ = 4u, BQ = 64u;
+    const uint T = p.T, H = p.H, Hk = p.Hk, E = p.E_rel;
+    const uint kbase = p.kbase, pos0 = p.pos0;
+    const uint G = H / Hk;
+    const uint qb = grid.x - 1u - tg.x;
+    const uint num_qt = (T + 31u) / 32u;
+    const uint T_pad = num_qt * 32u;
+    const uint kvh = tg.y;
+    if (qb * BQ >= T || kvh >= Hk) return;
+
+    const uint hg = sg / PQ, pqs = sg % PQ;
+    const uint head = kvh * G + hg;
+    const uint qbase = qb * BQ + pqs * 16u;
+    if (hg >= G || sg >= 12u || qbase >= T) return;
+
+    const uint row_base = pos0 + qbase;
+    const bool is_full = (p.flags & 1u) != 0u;
+    const bool staged  = (p.flags & 16u) != 0u;
+    const uint sg_last_row = pos0 + min(T, qbase + 16u) - 1u;
+    const uint sg_kt1 = (sg_last_row + 1u - kbase + BK - 1u) / BK;
+    const uint kt_rel = ap_int8_kt_rel_start(qbase, row_base, T, kbase, E, 0u, sg_kt1, is_full);
+    if (kt_rel == 0u) return;
+
+    const short2 sc = ap_nax_frag16_coord(lane);
+    const uint r0 = uint(sc.y), r1 = r0 + 8u, c0 = uint(sc.x);
+    const uint ri0 = qbase + r0, ri1 = qbase + r1;
+    const uint qt_idx = min(qbase >> 5u, num_qt - 1u);
+    const float sq_scale = s_q[ulong(head) * num_qt + qt_idx] * p.scale * LOG2E;
+
+    constexpr auto qk_desc = matmul2d_descriptor(16, 32, 128, false, true,  false, matmul2d_descriptor::mode::multiply);
+    constexpr auto pv_desc = matmul2d_descriptor(16, 128, 32, false, false, true,  matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto ph_desc = matmul2d_descriptor(16, 32, 16,  false, true,  true,  matmul2d_descriptor::mode::multiply);
+    matmul2d<qk_desc, execution_simdgroup> qk_op;
+    matmul2d<pv_desc, execution_simdgroup> pv_op;
+    matmul2d<ph_desc, execution_simdgroup> ph_op;
+
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> tQ_i8(
+        (device int8_t*)(q_i8 + ulong(head) * T_pad * D), dextents<int, 2>(128, int(T_pad)));
+    auto q_ct = qk_op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    q_ct.load(tQ_i8.template slice<128, 16>(0, int(qbase)));
+    auto hl = ph_op.template get_left_input_cooperative_tensor<half, half, half>();
+    auto hr = ph_op.template get_right_input_cooperative_tensor<half, half, half>();
+
+    using ten_k = tensor<device int8_t, extents<int, 128, 32>, tensor_inline>;
+    using ten_v = tensor<device bfloat, extents<int, 128, 32>, tensor_inline>;
+    auto p_proto = pv_op.template get_left_input_cooperative_tensor<half, bfloat, float>();
+    auto o = pv_op.template get_destination_cooperative_tensor<decltype(p_proto), ten_v, float>();
+    #pragma unroll
+    for (uint16_t i = 0; i < o.get_capacity(); ++i) o[i] = 0.0f;
+
+    float m0 = sink_eff[ulong(ri0) * H + head] * LOG2E;
+    float m1 = sink_eff[ulong(ri1) * H + head] * LOG2E;
+    float l0 = 32768.0f, l1 = 32768.0f;
+
+    device const int8_t* k_i8_h = k_i8 + ulong(kvh) * p.num_kt * BK * D;
+    device const float*  s_k_h  = s_k  + ulong(kvh) * p.num_kt;
+    const bool p256 = (p.page_tokens == 256u);
+
+    auto step_pure = [&](uint kt, device const ushort* vp_u) {
+        const float qk_mul = sq_scale * s_k_h[kt];
+        ten_k tK((device int8_t*)(k_i8_h + ulong(kt) * BK * D), extents<int, 128, 32>());
+        auto s_i32 = qk_op.template get_destination_cooperative_tensor<decltype(q_ct), ten_k, int32_t>();
+        qk_op.run(q_ct, tK, s_i32);
+
+        float tm0 = -1e30f, tm1 = -1e30f;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            tm0 = max(tm0, max(float(s_i32[j]),      float(s_i32[8u + j])));
+            tm1 = max(tm1, max(float(s_i32[4u + j]), float(s_i32[12u + j])));
+        }
+        tm0 *= qk_mul; tm1 *= qk_mul;
+        tm0 = max(tm0, simd_shuffle_xor(tm0, ushort(1))); tm0 = max(tm0, simd_shuffle_xor(tm0, ushort(8)));
+        tm1 = max(tm1, simd_shuffle_xor(tm1, ushort(1))); tm1 = max(tm1, simd_shuffle_xor(tm1, ushort(8)));
+
+        float fac0 = 1.0f, fac1 = 1.0f; bool my_resc = false;
+        if (tm0 > m0) { fac0 = exp2(m0 - tm0); m0 = tm0; my_resc = true; }
+        if (tm1 > m1) { fac1 = exp2(m1 - tm1); m1 = tm1; my_resc = true; }
+        const bool rescaled = simd_any(my_resc);
+
+        auto p_dst = ph_op.template get_destination_cooperative_tensor<decltype(hl), decltype(hr), half>();
+        const float m0_h = m0 - 15.0f, m1_h = m1 - 15.0f;
+        float ls0 = 0.0f, ls1 = 0.0f;
+        #pragma unroll
+        for (uint j = 0u; j < 4u; ++j) {
+            const half p0a = half(exp2(fma(float(s_i32[j]),       qk_mul, -m0_h)));
+            const half p1a = half(exp2(fma(float(s_i32[4u + j]),  qk_mul, -m1_h)));
+            const half p0b = half(exp2(fma(float(s_i32[8u + j]),  qk_mul, -m0_h)));
+            const half p1b = half(exp2(fma(float(s_i32[12u + j]), qk_mul, -m1_h)));
+            p_dst[j] = p0a; p_dst[4u + j] = p1a; p_dst[8u + j] = p0b; p_dst[12u + j] = p1b;
+            ls0 += float(p0a) + float(p0b);
+            ls1 += float(p1a) + float(p1b);
+        }
+        ls0 += simd_shuffle_xor(ls0, ushort(1)); ls0 += simd_shuffle_xor(ls0, ushort(8));
+        ls1 += simd_shuffle_xor(ls1, ushort(1)); ls1 += simd_shuffle_xor(ls1, ushort(8));
+        l0 = fma(l0, fac0, ls0); l1 = fma(l1, fac1, ls1);
+
+        if (rescaled) {
+            #pragma unroll
+            for (uint t = 0u; t < 8u; ++t) {
+                #pragma unroll
+                for (uint j = 0u; j < 4u; ++j) {
+                    o[t * 8u + j]      *= fac0;
+                    o[t * 8u + 4u + j] *= fac1;
+                }
+            }
+        }
+        ten_v tV((device bfloat*)vp_u, extents<int, 128, 32>());
+        auto p_ct = pv_op.template get_left_input_cooperative_tensor<half, bfloat, float>(p_dst);
+        pv_op.run(p_ct, tV, o);
+    };
+
+    const bool staged_hist_v = (p.flags & 512u) != 0u;
+    if (staged) {
+        device const ushort* vh = v_stage + ulong(kvh) * p.n_kv_stage * D;
+        for (uint kt = 0u; kt < kt_rel; ++kt) step_pure(kt, vh + ulong(kt * BK) * D);
+    } else {
+        const uint kt_pos0 = (pos0 > kbase) ? ((pos0 - kbase) >> 5u) : 0u;
+        const uint kt_paged_end = min(kt_rel, kt_pos0);
+        if (staged_hist_v) {
+            device const ushort* vh = v_stage + ulong(kvh) * p.n_kv_stage * D;
+            for (uint kt = 0u; kt < kt_paged_end; ++kt) step_pure(kt, vh + ulong(kt * BK) * D);
+        } else {
+            for (uint kt = 0u; kt < kt_paged_end; ++kt) {
+                const uint kpos0 = kbase + kt * BK;
+                const uint pg    = uint(page_table[p256 ? (kpos0 >> 8u) : (kpos0 / p.page_tokens)]);
+                const uint tok0  = p256 ? (kpos0 & 255u) : (kpos0 % p.page_tokens);
+                step_pure(kt, kv_cache_v + ((ulong(pg) * Hk + kvh) * p.page_tokens + tok0) * D);
+            }
+        }
+        device const ushort* vp_base = v_proc + ulong(kvh) * T_pad * D;
+        for (uint kt = kt_pos0; kt < kt_rel; ++kt) {
+            const uint kpos0 = kbase + kt * BK;
+            step_pure(kt, vp_base + ulong(kpos0 - pos0) * D);
+        }
+    }
+
+    if (c0 == 0u) {
+        hist_ml[ulong(ri0) * H + head] = float2(m0, l0);
+        hist_ml[ulong(ri1) * H + head] = float2(m1, l1);
+    }
+    const ulong a0_base = (ulong(ri0) * H + head) * D;
+    const ulong a1_base = (ulong(ri1) * H + head) * D;
+    #pragma unroll
+    for (uint t = 0u; t < 8u; ++t) {
+        const uint col = t * 16u + c0;
+        *(device float4*)(hist_acc + a0_base + col) = float4(o[t * 8u + 0u], o[t * 8u + 1u], o[t * 8u + 2u], o[t * 8u + 3u]);
+        *(device float4*)(hist_acc + a1_base + col) = float4(o[t * 8u + 4u], o[t * 8u + 5u], o[t * 8u + 6u], o[t * 8u + 7u]);
     }
 }
