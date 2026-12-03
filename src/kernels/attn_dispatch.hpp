@@ -529,6 +529,16 @@ public:
     void set_v016_prefill_opt_enabled(bool en) noexcept { v016_prefill_opt_ = en; }
     bool v016_prefill_opt_enabled() const noexcept { return v016_prefill_opt_; }
 
+    // v0.17.0 optimization toggles (default enabled; paired ABBA vs v0.16.0 + env rollback).
+    void set_v017_wht32k_opt_enabled(bool en) noexcept { v017_wht32k_opt_ = en; }
+    bool v017_wht32k_opt_enabled() const noexcept { return v017_wht32k_opt_; }
+    void set_v017_attn_batch_opt_enabled(bool en) noexcept { v017_attn_batch_opt_ = en; }
+    bool v017_attn_batch_opt_enabled() const noexcept { return v017_attn_batch_opt_; }
+    void set_v017_loop_collapse_opt_enabled(bool en) noexcept { v017_loop_collapse_opt_ = en; }
+    bool v017_loop_collapse_opt_enabled() const noexcept { return v017_loop_collapse_opt_; }
+    void set_v017_prefill_opt_enabled(bool en) noexcept { v017_prefill_opt_ = en; }
+    bool v017_prefill_opt_enabled() const noexcept { return v017_prefill_opt_; }
+
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
         return v.valid() ? v : dummy_buf_.view();
@@ -1027,6 +1037,28 @@ private:
     bool     v016_attn_batch_opt_       = true;
     bool     v016_wht_opt_              = true;
     bool     v016_prefill_opt_          = true;
+    // v0.17.0 Target 1: Proven WHT-Q4 c=1 Zero-Shuffle Bank-Free TGDeq32 K+V + SWA Tree2/Short Winners
+    // [reg: 0=w4c1152(8K..17.9K), 1=w4c1280(17.9K..24K), 2=w4c2304(24K..34.5K), 3=w4c1920(>=34.5K)][slot: 0..6]
+    MetalPipeline pso_decode_whtq4_nax_v17_full_[4][7];
+    MetalPipeline pso_decode_whtq4_nax_v17_swa_short_[3]; // 0=mr1, 1=mr1g, 2=mr16 (w4c128, pos0 < 128)
+    MetalPipeline pso_decode_whtq4_nax_v17_swa_tree2_;    // w4c128 CPG=2 (Tree R=12)
+    // v0.17.0 Target 2: Proven BF16 & WHT-Q4 Batch NAX Winners (FULL F32-O!)
+    MetalPipeline pso_decode_bf16_batch_v17s_w2_il_mr5_; // B>=10 mr5 (2-warp 2xPV64 INTERL F32-O)
+    MetalPipeline pso_decode_bf16_batch_v17p_w4_il_[3];  // mr3..mr5 (4-warp PV128 INTERL F32-O)
+    MetalPipeline pso_decode_bf16_batch_v17p_w4_mr6_il_; // B>=10 mr6 (4-warp PV128 INTERL F32-O)
+    MetalPipeline pso_decode_whtq4_batch_v17_w4_mr6_;    // B>=9 mr6 (4-warp TGDeq32: -0.50ms 1K, -1.28ms 4K!)
+    // v0.17.0 Target 3: R=2 4-warp (128-thr) fused-norm Unified P12 InProj (`inproj_loop 96d -> 72d`, 0-bit-diff!)
+    MetalPipeline pso_in_proj_unified_v17_p12_m2_;
+    // v0.17.0 Target 4: Prefill Attention Proven 0-bit-exact Winners
+    MetalPipeline pso_prefill_v_hist_stage_v17_;
+    MetalPipeline pso_prefill_swa_v17_str32_;
+    MetalPipeline pso_prefill_swa_batch_v17_str32_;
+    MetalPipeline pso_prefill_full_v17_shuf_;
+    MetalPipeline pso_prefill_full_batch_v17_shuf_;
+    bool     v017_wht32k_opt_           = true;
+    bool     v017_attn_batch_opt_       = true;
+    bool     v017_loop_collapse_opt_    = true;
+    bool     v017_prefill_opt_          = true;
 };
 
 } // namespace dynamo

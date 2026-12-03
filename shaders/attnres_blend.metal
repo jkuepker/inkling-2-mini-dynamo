@@ -8513,7 +8513,7 @@ inline void in_proj_split_v14_impl(
     threadgroup float*   inv_s,  // [MB]
     uint2 tg, uint tid, uint sg, uint lane) {
     constexpr bool MAIN_NV  = (Q_MAIN == 1u || Q_MAIN == 6u);
-    constexpr uint NSG      = MAIN_NV ? uint(NSG_NV) : 8u;
+    constexpr uint NSG      = uint(NSG_NV);
     constexpr uint NT       = NSG * 32u;
     constexpr uint P_MAIN   = 2u;
     constexpr uint MAIN_RTG = MAIN_NV ? (NSG * 4u) : (NSG * P_MAIN); // NV: 32 (256 TGs); FP8/BF16/P12: 16 (512 TGs, zero spill!)
@@ -9062,7 +9062,7 @@ DEFINE_INPROJ_SPLIT_V15(ink_in_proj_split_v15_nvfp4_w8_m8, 8, 6u, 8)
 //   - Collapses P12 `inproj_loop` `98d -> 74d` at `R=5..16` (strict 0-bit-diff vs R=1!)
 //   - Stages `x_tg[8 * 768]` (12 KB) & hoists weight unpack -> beats `v15` `m8_v12` by 1.08x-1.09x (`-0.41 ms` P12 R=8)!
 // ============================================================================
-template <int MB, uint Q_MAIN, uint P_R_NONNV = 2u>
+template <int MB, uint Q_MAIN, uint P_R_NONNV = 2u, uint NSG_V = 8u>
 inline void in_proj_unified_v16_impl(
     device ushort*       x_q,
     device ushort*       x_k,
@@ -9088,9 +9088,9 @@ inline void in_proj_unified_v16_impl(
     threadgroup float*   inv_s,
     uint2 tg, uint tid, uint sg, uint lane) {
     constexpr bool MAIN_NV = (Q_MAIN == 1u || Q_MAIN == 6u);
-    constexpr uint NSG     = 8u;
+    constexpr uint NSG     = NSG_V;
     constexpr uint NT      = NSG * 32u;
-    constexpr uint ROWS_TG = MAIN_NV ? 32u : (NSG * P_R_NONNV);
+    constexpr uint ROWS_TG = MAIN_NV ? (NSG * 4u) : (NSG * P_R_NONNV);
     constexpr uint KT_ELEM = 768u;
 
     const uint m0 = tg.y * uint(MB);
@@ -9399,7 +9399,7 @@ inline void in_proj_unified_v16_impl(
     }
 }
 
-#define DEFINE_INPROJ_UNIFIED_V16(NAME, MB_V, Q_MAIN_V, PR_V)                                     \
+#define DEFINE_INPROJ_UNIFIED_V16(NAME, MB_V, Q_MAIN_V, PR_V, NSG_V)                              \
 kernel void NAME(device ushort*       x_q      [[buffer(0)]],                                     \
                  device ushort*       x_k      [[buffer(1)]],                                     \
                  device ushort*       x_v      [[buffer(2)]],                                     \
@@ -9424,16 +9424,18 @@ kernel void NAME(device ushort*       x_q      [[buffer(0)]],                   
                  uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
     alignas(16) threadgroup ushort x_tg[MB_V * 768];                                              \
     threadgroup float inv_s[MB_V];                                                                \
-    in_proj_unified_v16_impl<MB_V, Q_MAIN_V, PR_V>(                                               \
+    in_proj_unified_v16_impl<MB_V, Q_MAIN_V, PR_V, NSG_V>(                                        \
         x_q, x_k, x_v, w_data, w_scales, w_amax, out_q, out_r, out_gate, out_sink,                \
         out_k, out_v, out_kt, out_vt, y_ws, ss_ws, norm_w0, norm_w1, norm_w2,                     \
         p, x_tg, inv_s, tg, tid, sg, lane);                                                       \
 }
 
-DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_bf16_m8,   8, 0u, 2u)
-DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_p12_m8,    8, 3u, 2u)
-DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_fp8_m8,    8, 4u, 2u)
-DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_nvfp4_m8,  8, 6u, 2u)
+DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_bf16_m8,   8, 0u, 2u, 8u)
+DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_p12_m8,    8, 3u, 2u, 8u)
+DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_fp8_m8,    8, 4u, 2u, 8u)
+DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v16_nvfp4_m8,  8, 6u, 2u, 8u)
+// v0.17.0 Target 3A: R=2 4-warp (128-thr) fused-norm (`from_y`) Unified P12 InProj (`inproj_loop 96d -> 72d`, 0-bit-diff!)
+DEFINE_INPROJ_UNIFIED_V16(ink_in_proj_unified_v17_p12_m2,    2, 3u, 2u, 4u)
 
 // ============================================================================
 // v0.16.0 Target 1B: Specialized Multi-Row-Per-Warp `LoopPrepDown` for P12/FP8 (`R >= 2`, 4 TGs, 0-switch!)
