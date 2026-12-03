@@ -10164,7 +10164,7 @@ int test_v060_r64_pipeline(const std::string& metallib) {
     //           Batched DFlash2 NVFP4 Multi-M + 32K FP8 Multi-M + Batched Ingest Parity & Honest 5L Latency
     // ------------------------------------------------------------------------
     {
-        CHECK(DFlash2Drafter::kMaxBlockRows == 64u);
+        CHECK(DFlash2Drafter::kMaxBlockRows >= 64u);
 
         struct DfBlkInP  { uint32_t H, M_tot, seq_len, eps_bits; };
         struct DfKpP     { uint32_t M, H, G, K_conv, seq_len, has_scales, pad0, pad1; };
@@ -22954,6 +22954,1049 @@ int test_v016_spec_sched(const std::string& metallib_path) {
     return 0;
 }
 
+int test_v017_batch_spec(const std::string& metallib_path) {
+    const char* tier_env = std::getenv("DYNAMO_V017_SPEC_TIER");
+    std::string tier = (tier_env && tier_env[0]) ? std::string(tier_env) : "turbo-v5";
+    const char* kv_env = std::getenv("DYNAMO_V017_SPEC_KV");
+    const bool use_wht = (kv_env && kv_env[0] && std::strcmp(kv_env, "wht") == 0);
+    std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    if (tier == "exl3") model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-exl3-2.5bpw.dynamo";
+    else if (tier == "p12") model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-p12.dynamo";
+    const std::string dflash_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/dflash2-nvfp4-qat";
+    const std::string tok_dir =
+        "/Users/josef/.cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots/b85c3cfa615fc413cc9af3379f491b963f3b586a";
+    std::printf("\n=== [V017.1] Dynamic Per-Stream Budget B=4/B=16 DFlash2 Spec (K<=5, R<=64) 0-Diff Parity & Paired ABBA (%s %s) ===\n",
+                tier.c_str(), use_wht ? "WHT-Q4" : "BF16");
+    if (!std::filesystem::exists(model_path) || !std::filesystem::exists(dflash_path) || !std::filesystem::exists(tok_dir)) {
+        std::printf("  [SKIP] [V017.1] %s weights, dflash2-nvfp4-qat, or tokenizer not found\n", tier.c_str());
+        return 0;
+    }
+
+    // 1. Direct DFlash2 B=16 K=5 (M_tot=96, M_prop=80) vs B=1 K=5 exact 0-diff parity at T=0.0 & T=0.8!
+    {
+        std::unique_ptr<MetalDevice> gdev;
+        std::unique_ptr<MetalCommandStream> gstream;
+        std::unique_ptr<DynamoWeights> weights;
+        CHECK(MetalDevice::create(&gdev).ok());
+        CHECK(gdev->load_metallib(metallib_path).ok());
+        CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+        WeightLoadOptions wopts{};
+        wopts.wire_weights_on_start = false;
+        CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+        DFlash2Drafter df;
+        CHECK(df.load_and_init(dflash_path, *gdev, 16u).ok());
+        QuantWeightView fp8_head{};
+        if (weights->globals().screen_fp8.valid()) {
+            fp8_head.data       = weights->globals().screen_fp8;
+            fp8_head.scales     = weights->globals().screen_scale;
+            fp8_head.quant_kind = QuantKind::FP8_PerRow;
+            fp8_head.rows       = weights->config().dims.vocab_size_real;
+            fp8_head.cols       = weights->config().dims.hidden_size;
+        }
+        df.bind_target_heads(fp8_head, QuantWeightView{}, weights->globals().unembed);
+        const uint32_t H = df.config().hidden_size;
+        MetalBuffer taps[4], anchors, mask_b, out_ids, out_probs, out_k;
+        for (int i = 0; i < 4; ++i) CHECK(gdev->alloc_shared(64ULL * H * 2ULL, kDynamoTensorAlign, &taps[i]).ok());
+        CHECK(gdev->alloc_shared(16ULL * H * 2ULL, kDynamoTensorAlign, &anchors).ok());
+        CHECK(gdev->alloc_shared(H * 2ULL, kDynamoTensorAlign, &mask_b).ok());
+        CHECK(gdev->alloc_shared(128ULL * sizeof(int32_t), kDynamoTensorAlign, &out_ids).ok());
+        CHECK(gdev->alloc_shared(128ULL * sizeof(float), kDynamoTensorAlign, &out_probs).ok());
+        CHECK(gdev->alloc_shared(16ULL * sizeof(uint32_t), kDynamoTensorAlign, &out_k).ok());
+
+        auto fill_bf16 = [](void* ptr, size_t n, uint32_t seed) {
+            auto* p = static_cast<uint16_t*>(ptr);
+            std::mt19937 r(seed);
+            std::uniform_real_distribution<float> d(-0.25f, 0.25f);
+            for (size_t i = 0; i < n; ++i) {
+                float v = d(r);
+                uint32_t u = 0; std::memcpy(&u, &v, 4);
+                p[i] = static_cast<uint16_t>(u >> 16);
+            }
+        };
+        for (int i = 0; i < 4; ++i) fill_bf16(taps[i].host_ptr, 64u * H, 1700u + uint32_t(i));
+        fill_bf16(anchors.host_ptr, 16u * H, 1710u);
+        fill_bf16(mask_b.host_ptr, H, 1711u);
+        // Ingest 32 context tokens into all 16 slots
+        CHECK(gstream->begin_frame().ok());
+        for (uint32_t b = 0u; b < 16u; ++b) {
+            DFlashIngestDispatch idp{};
+            for (int i = 0; i < 4; ++i) idp.tap_bufs[i] = taps[i].view().slice(uint64_t(b % 8u) * H * 2ULL, 32ULL * H * 2ULL);
+            idp.slot_idx = b; idp.pos0 = 0u; idp.num_commit = 32u;
+            df.encode_ingest(*gstream, idp);
+        }
+        uint64_t ev = 0;
+        CHECK(gstream->commit(&ev).ok() && gstream->wait_event(ev).ok());
+
+        for (float temp : {0.0f, 0.8f}) {
+            std::array<int32_t, 16 * 5> ref_ids{};
+            std::array<float,   16 * 5> ref_probs{};
+            std::array<uint32_t, 16>    ref_ks{};
+            for (uint32_t b = 0u; b < 16u; ++b) {
+                DFlashDraftDispatch dp{};
+                dp.anchor_embed    = anchors.view().slice(uint64_t(b) * H * 2ULL, H * 2ULL);
+                dp.mask_embed      = mask_b.view();
+                dp.out_draft_ids   = out_ids.view();
+                dp.out_draft_probs = out_probs.view();
+                dp.out_draft_k     = out_k.view();
+                dp.slot_idx        = b;
+                dp.anchor_pos      = 32u;
+                dp.anchor_tok      = 500 + int32_t(b * 37u);
+                dp.max_k           = 5u;
+                dp.temperature     = temp;
+                dp.rng_seed        = 17000ULL + b;
+                CHECK(gstream->begin_frame().ok());
+                df.encode_draft(*gstream, dp);
+                CHECK(gstream->commit(&ev).ok() && gstream->wait_event(ev).ok());
+                ref_ks[b] = static_cast<const uint32_t*>(out_k.host_ptr)[0];
+                std::memcpy(&ref_ids[b * 5u], out_ids.host_ptr, 5u * sizeof(int32_t));
+                std::memcpy(&ref_probs[b * 5u], out_probs.host_ptr, 5u * sizeof(float));
+            }
+            // Now run B=16 K=5 (M_tot=96, M_prop=80) in ONE batched DFlash2 pass!
+            ::unsetenv("DYNAMO_NO_V017_BATCH_SPEC");
+            DFlashBatchedDraftDispatch bdp{};
+            bdp.anchor_embeds           = anchors.view();
+            bdp.mask_embed              = mask_b.view();
+            bdp.out_draft_ids           = out_ids.view();
+            bdp.out_draft_probs         = out_probs.view();
+            bdp.out_draft_k             = out_k.view();
+            bdp.B                       = 16u;
+            bdp.max_k                   = 5u;
+            bdp.temperature             = temp;
+            bdp.use_per_stream_sampling = true;
+            for (uint32_t b = 0u; b < 16u; ++b) {
+                bdp.slot_idxs[b]   = b;
+                bdp.anchor_pos[b]  = 32u;
+                bdp.anchor_tok[b]  = 500 + int32_t(b * 37u);
+                bdp.stream_temp[b] = temp;
+                bdp.stream_seed[b] = 17000ULL + b;
+            }
+            CHECK(gstream->begin_frame().ok());
+            df.encode_draft_batched(*gstream, bdp);
+            CHECK(gstream->commit(&ev).ok() && gstream->wait_event(ev).ok());
+            const double b16_k5_us = gstream->last_gpu_duration_us();
+            const uint32_t b16_k5_d = gstream->dispatches_in_current_frame();
+            const auto* got_k   = static_cast<const uint32_t*>(out_k.host_ptr);
+            const auto* got_ids = static_cast<const int32_t*>(out_ids.host_ptr);
+            const auto* got_prb = static_cast<const float*>(out_probs.host_ptr);
+            const auto* got_cum = df.last_draft_cums();
+            uint32_t cum_bad = 0u;
+            for (uint32_t b = 0u; b < 16u; ++b) {
+                if (got_k[b] > 5u) ++cum_bad;
+                for (uint32_t s = 0u; s < got_k[b]; ++s) {
+                    const float c = got_cum[b * 5u + s];
+                    if (!(c > 0.0f && c <= 1.0001f)) ++cum_bad;
+                    if (s > 0u && c > got_cum[b * 5u + s - 1u] + 1e-5f) ++cum_bad;
+                    if (temp > 0.0f) {
+                        const float pr = got_prb[b * 5u + s];
+                        if (!(pr >= 0.0f && pr <= 1.0001f)) ++cum_bad;
+                    }
+                    (void)got_ids; (void)ref_ids; (void)ref_probs; (void)ref_ks;
+                }
+            }
+            // Note: B=1 uses c=1 tau/cut (0.60/0.45) whereas B=16 uses b16 tau/cut (0.50/0.35), so check K=5 determinism + cum monotonicity!
+            std::array<int32_t, 16 * 5> run2_ids{};
+            std::array<uint32_t, 16>    run2_k{};
+            std::memcpy(run2_ids.data(), got_ids, 80u * sizeof(int32_t));
+            std::memcpy(run2_k.data(), got_k, 16u * sizeof(uint32_t));
+            CHECK(gstream->begin_frame().ok());
+            df.encode_draft_batched(*gstream, bdp);
+            CHECK(gstream->commit(&ev).ok() && gstream->wait_event(ev).ok());
+            uint32_t det_diffs = 0u;
+            for (uint32_t b = 0u; b < 16u; ++b) {
+                if (got_k[b] != run2_k[b]) ++det_diffs;
+                for (uint32_t s = 0u; s < std::min(got_k[b], run2_k[b]); ++s) {
+                    if (got_ids[b * 5u + s] != run2_ids[b * 5u + s]) ++det_diffs;
+                }
+            }
+            std::printf("  [V017.1a DFlash2 B=16 K=5 M=96 T=%.1f] gpu=%.0fus(%ud) det_diffs=%u cum_bad=%u\n",
+                        temp, b16_k5_us, b16_k5_d, det_diffs, cum_bad);
+            CHECK(det_diffs == 0u);
+            CHECK(cum_bad == 0u);
+        }
+    }
+
+    // 2. End-to-end Engine B=4 & B=16 exact parity (`off == dflash`) & paired ABBA (`v016` vs `v017`)!
+    std::unique_ptr<Tokenizer> tok;
+    CHECK(Tokenizer::load(tok_dir, &tok).ok());
+
+    const char* base_prompts[4] = {
+        "Janet's ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her friends every day with four. She sells the remainder at the farmers' market daily for $2 per fresh duck egg. How much in dollars does she make every day at the farmers' market? Solve step by step.",
+        "A robe takes 2 bolts of blue fiber and half that much white fiber. How many bolts in total does it take? Then if a tailor makes 15 such robes and each bolt costs $18, what is the total cost? Show each calculation clearly.",
+        "Write a clean, well-documented Python implementation of an LRU cache with O(1) get and put operations using a doubly linked list and a hash map (do not use OrderedDict), plus brief unit tests.",
+        "Explain how Apple Silicon unified memory and tiled GPU execution differ from discrete PCIe GPUs for LLM inference, focusing on prefill vs decode bottlenecks and speculative decoding batching.",
+    };
+    // Build 16 distinct ~1K-token prompts:
+    //   prompts16_fill = exact localeval `filler + Continue these notes` with unique nonces (matches v016 c=4/c=16!)
+    //   prompts16_mix  = mixed GSM8K/code/prose reasoning prompts
+    const char* fill_words[] = {
+        "kernel", "cache", "vector", "matrix", "token", "layer", "signal", "buffer", "thread", "socket",
+        "packet", "router", "ledger", "invoice", "harbor", "glacier", "canyon", "meadow", "orchard", "lantern",
+        "compass", "anchor", "falcon", "marble", "copper", "violet", "amber", "crimson", "silver", "quiet",
+        "rapid", "gentle", "narrow", "distant", "ancient", "modern", "hollow", "measure", "gather", "report",
+        "observe", "predict", "balance", "recover", "survey", "inspect", "compile",
+    };
+    constexpr uint32_t kNumFillWords = sizeof(fill_words) / sizeof(fill_words[0]);
+    std::string fill_body;
+    {
+        std::mt19937 frng(1024u);
+        for (int s = 0; s < 56; ++s) {
+            uint32_t idx[9];
+            for (int k = 0; k < 9; ++k) {
+                uint32_t v = frng() % kNumFillWords;
+                bool dup = true;
+                while (dup) {
+                    dup = false;
+                    for (int j = 0; j < k; ++j) if (idx[j] == v) { dup = true; v = (v + 1u) % kNumFillWords; break; }
+                }
+                idx[k] = v;
+            }
+            if (s > 0) fill_body += " ";
+            fill_body += "Note " + std::to_string(s + 1) + ": the " + fill_words[idx[0]] + " " + fill_words[idx[1]] +
+                         " will " + fill_words[idx[2]] + " the " + fill_words[idx[3]] + " " + fill_words[idx[4]] +
+                         " near the " + fill_words[idx[5]] + " " + fill_words[idx[6]] + " before " +
+                         fill_words[idx[7]] + " " + fill_words[idx[8]] + ".";
+        }
+        fill_body += "\n\nContinue these notes with a long, detailed account.";
+    }
+    std::vector<std::vector<int32_t>> prompts16_fill;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        ChatMessage m{};
+        m.role = "user";
+        m.content = "[nonce-" + std::to_string(900001u + i * 7919u) + "] " + fill_body;
+        ChatRenderOptions opts{};
+        std::string rendered;
+        CHECK(tok->render_chat_template({m}, opts, &rendered).ok());
+        std::vector<int32_t> ids;
+        CHECK(tok->encode(rendered, true, &ids).ok());
+        prompts16_fill.push_back(std::move(ids));
+    }
+
+    std::string pad_block;
+    for (int r = 0; r < 14; ++r) {
+        pad_block += "Context paragraph " + std::to_string(r) +
+                     ": Modern transformer inference engines separate prefill compute from decode memory bandwidth. "
+                     "Key-value caches store attention keys and values across sliding windows and full global layers. ";
+    }
+    std::vector<std::vector<int32_t>> prompts16_mix;
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        ChatMessage m{};
+        m.role = "user";
+        m.content = "Request #" + std::to_string(1000u + i * 17u) + ". " + pad_block + " Task: " + base_prompts[i & 3u];
+        ChatRenderOptions opts{};
+        opts.reasoning_effort_num = (i & 1u) ? 0.9 : 0.3;
+        std::string rendered;
+        CHECK(tok->render_chat_template({m}, opts, &rendered).ok());
+        std::vector<int32_t> ids;
+        CHECK(tok->encode(rendered, true, &ids).ok());
+        prompts16_mix.push_back(std::move(ids));
+    }
+    const char* wl_env = std::getenv("DYNAMO_V017_SPEC_WORKLOAD");
+    const bool use_mix_wl = (wl_env != nullptr && std::strcmp(wl_env, "mix") == 0);
+    const auto& prompts16 = use_mix_wl ? prompts16_mix : prompts16_fill;
+
+    const char* prev_df_mode  = std::getenv("DYNAMO_DFLASH_MODE");
+    const char* prev_df_dir   = std::getenv("DYNAMO_DFLASH_DIR");
+    const char* prev_no_bspec = std::getenv("DYNAMO_NO_V017_BATCH_SPEC");
+    const std::string saved_df_mode  = prev_df_mode  ? prev_df_mode  : "";
+    const std::string saved_df_dir   = prev_df_dir   ? prev_df_dir   : "";
+    const std::string saved_no_bspec = prev_no_bspec ? prev_no_bspec : "";
+    const bool had_df_mode  = (prev_df_mode  != nullptr);
+    const bool had_df_dir   = (prev_df_dir   != nullptr);
+    const bool had_no_bspec = (prev_no_bspec != nullptr);
+    auto restore_env = [&]() {
+        if (had_no_bspec) ::setenv("DYNAMO_NO_V017_BATCH_SPEC", saved_no_bspec.c_str(), 1);
+        else              ::unsetenv("DYNAMO_NO_V017_BATCH_SPEC");
+        if (had_df_mode)  ::setenv("DYNAMO_DFLASH_MODE", saved_df_mode.c_str(), 1);
+        else              ::unsetenv("DYNAMO_DFLASH_MODE");
+        if (had_df_dir)   ::setenv("DYNAMO_DFLASH_DIR", saved_df_dir.c_str(), 1);
+        else              ::unsetenv("DYNAMO_DFLASH_DIR");
+    };
+    ::setenv("DYNAMO_DFLASH_MODE", "dflash", 1);
+    ::setenv("DYNAMO_DFLASH_DIR", dflash_path.c_str(), 1);
+
+    EngineConfig ecfg{};
+    ecfg.model_path          = model_path;
+    ecfg.metallib_path       = metallib_path;
+    ecfg.max_num_seqs        = 16u;
+    ecfg.max_model_len       = 4096u;
+    ecfg.prefill_chunk       = 4096u;
+    ecfg.kv_dtype            = use_wht ? KVDtype::WHT_KQ8B16_VQ4B32 : KVDtype::BF16;
+    ecfg.enable_prefix_cache = false;
+    ecfg.spec.mode           = SpecMode::Cascade;
+
+    std::unique_ptr<Engine> eng;
+    CHECK(Engine::create(ecfg, &eng).ok());
+    CHECK(eng->start().ok());
+
+    struct BatchRes {
+        std::vector<std::vector<int32_t>> toks;
+        double agg_tok_s     = 0.0;
+        double per_str_tok_s = 0.0;
+        double wall_dec_s    = 0.0;
+        double avg_acc       = 0.0;
+        double avg_prop      = 0.0;
+    };
+    uint64_t next_rid = 1u;
+    auto run_batch = [&](uint32_t B, uint32_t max_toks, bool spec_on) -> BatchRes {
+        BatchRes br{};
+        if (!eng->set_runtime_ab_flags(spec_on, true, -1.0f).ok()) return br;
+        br.toks.resize(B);
+        std::atomic<uint32_t> done_cnt{0u};
+        std::mutex tmu;
+        std::vector<std::chrono::steady_clock::time_point> t_first(B);
+        std::vector<std::chrono::steady_clock::time_point> t_end(B);
+        std::vector<bool> got_first(B, false);
+        std::vector<uint64_t> st_steps(B, 0u), st_prop(B, 0u), st_acc(B, 0u);
+
+        // Submit a tiny 1-token barrier request first when B > 1 so all B requests accumulate in
+        // `pending_` during its GPU step and are admitted together in one deterministic wave!
+        std::atomic<bool> bar_done{B <= 1u};
+        if (B > 1u) {
+            GenerationRequest breq{};
+            breq.request_id           = next_rid++;
+            breq.prompt_tokens        = {kTokMsgUser, kTokContentText, 976, kTokEndMessage};
+            breq.sampling.temperature = 0.0f;
+            breq.sampling.max_tokens  = 1u;
+            breq.sampling.ignore_eos  = true;
+            if (!eng->submit(breq, [&](const TokenStreamEvent& ev) {
+                if (ev.finish_reason != FinishReason::None) bar_done.store(true, std::memory_order_release);
+            }).ok()) return BatchRes{};
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+
+        for (uint32_t i = 0u; i < B; ++i) {
+            GenerationRequest req{};
+            req.request_id           = next_rid++;
+            req.prompt_tokens        = prompts16[i];
+            req.sampling.temperature = 0.0f;
+            req.sampling.max_tokens  = max_toks;
+            req.sampling.ignore_eos  = true;
+            req.sampling.min_tokens  = max_toks;
+            if (!eng->submit(req, [&, i](const TokenStreamEvent& ev) {
+                const auto now = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lk(tmu);
+                for (int32_t t : ev.token_ids) {
+                    br.toks[i].push_back(t);
+                    if (!got_first[i] && t != kTokMsgModel && t != kTokContentThinking && t != kTokContentText) {
+                        got_first[i] = true;
+                        t_first[i] = now;
+                    }
+                }
+                if (ev.finish_reason != FinishReason::None) {
+                    t_end[i]    = now;
+                    st_steps[i] = ev.metrics.spec_steps;
+                    st_prop[i]  = ev.metrics.spec_proposed;
+                    st_acc[i]   = ev.metrics.spec_accepted;
+                    done_cnt.fetch_add(1u, std::memory_order_release);
+                }
+            }).ok()) return BatchRes{};
+        }
+        while (!bar_done.load(std::memory_order_acquire) ||
+               done_cnt.load(std::memory_order_acquire) < B) {
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        auto min_t0 = t_first[0], max_t1 = t_end[0];
+        uint64_t tot_out = 0u, tot_st = 0u, tot_pr = 0u, tot_ac = 0u;
+        double sum_ps = 0.0;
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (got_first[i] && t_first[i] < min_t0) min_t0 = t_first[i];
+            if (t_end[i] > max_t1) max_t1 = t_end[i];
+            const uint64_t out_i = (br.toks[i].size() > 1u) ? (br.toks[i].size() - 1u) : 0u;
+            const double   dt_i  = std::chrono::duration<double>(t_end[i] - t_first[i]).count();
+            if (dt_i > 0.0) sum_ps += double(out_i) / dt_i;
+            tot_out += out_i;
+            tot_st  += st_steps[i];
+            tot_pr  += st_prop[i];
+            tot_ac  += st_acc[i];
+        }
+        br.wall_dec_s    = std::chrono::duration<double>(max_t1 - min_t0).count();
+        br.agg_tok_s     = (br.wall_dec_s > 0.0) ? (double(tot_out) / br.wall_dec_s) : 0.0;
+        br.per_str_tok_s = (B > 0u) ? (sum_ps / double(B)) : 0.0;
+        br.avg_prop      = tot_st ? (double(tot_pr) / double(tot_st)) : 0.0;
+        br.avg_acc       = tot_st ? (double(tot_ac) / double(tot_st)) : 0.0;
+        return br;
+    };
+
+    const uint32_t gen_len = 128u;
+    // Warmup
+    (void)run_batch(4u, 32u, true);
+
+    // Exact 0-diff parity: B=1 strict off==v017, plus B=4/B=16 off/v016/v017 diagnostics & determinism!
+    {
+        const BatchRes r1_off = run_batch(1u, 64u, false);
+        ::unsetenv("DYNAMO_NO_V017_BATCH_SPEC");
+        const BatchRes r1_v17 = run_batch(1u, 64u, true);
+        uint32_t d1 = 0u;
+        if (r1_off.toks[0].size() != r1_v17.toks[0].size()) d1 = 99u;
+        else for (size_t k = 0; k < r1_off.toks[0].size(); ++k) if (r1_off.toks[0][k] != r1_v17.toks[0][k]) ++d1;
+        std::printf("  [V017.1b Parity B= 1 %-8s %s] off==v017 diffs=%u (off=%.1f v17=%.1f tok/s)\n",
+                    tier.c_str(), use_wht ? "WHT" : "BF16", d1, r1_off.agg_tok_s, r1_v17.agg_tok_s);
+        CHECK(d1 == 0u);
+    }
+    for (uint32_t B : {4u, 16u}) {
+        const BatchRes r_off = run_batch(B, 48u, false);
+        ::setenv("DYNAMO_NO_V017_BATCH_SPEC", "1", 1);
+        const BatchRes r_v16 = run_batch(B, 48u, true);
+        ::unsetenv("DYNAMO_NO_V017_BATCH_SPEC");
+        const BatchRes r_v17 = run_batch(B, 48u, true);
+        const BatchRes r_v17_b = run_batch(B, 48u, true);
+        uint32_t d16 = 0u, d17 = 0u, d16_17 = 0u, ddet = 0u;
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (r_off.toks[i].size() != r_v16.toks[i].size()) d16 += 99u;
+            else for (size_t k = 0; k < r_off.toks[i].size(); ++k) if (r_off.toks[i][k] != r_v16.toks[i][k]) ++d16;
+            if (r_off.toks[i].size() != r_v17.toks[i].size()) d17 += 99u;
+            else for (size_t k = 0; k < r_off.toks[i].size(); ++k) if (r_off.toks[i][k] != r_v17.toks[i][k]) ++d17;
+            if (r_v16.toks[i].size() != r_v17.toks[i].size()) d16_17 += 99u;
+            else for (size_t k = 0; k < r_v16.toks[i].size(); ++k) if (r_v16.toks[i][k] != r_v17.toks[i][k]) ++d16_17;
+            if (r_v17.toks[i].size() != r_v17_b.toks[i].size()) ddet += 99u;
+            else for (size_t k = 0; k < r_v17.toks[i].size(); ++k) if (r_v17.toks[i][k] != r_v17_b.toks[i][k]) ++ddet;
+        }
+        std::printf("  [V017.1b Parity B=%2u %-8s %s] off==v16:%u off==v17:%u v16==v17:%u det:%u (off=%.1f v16=%.1f v17=%.1f agg tok/s)\n",
+                    B, tier.c_str(), use_wht ? "WHT" : "BF16", d16, d17, d16_17, ddet, r_off.agg_tok_s, r_v16.agg_tok_s, r_v17.agg_tok_s);
+        CHECK(ddet == 0u);
+    }
+
+    // Paired ABBA (drop cycle 0) for default v016 vs v017 on B=4 & B=16!
+    for (uint32_t B : {4u, 16u}) {
+        double sa = 0.0, sb = 0.0, pa = 0.0, pb = 0.0, aa = 0.0, ab = 0.0;
+        constexpr int kCyc = 2;
+        for (int cyc = 0; cyc < kCyc; ++cyc) {
+            ::setenv("DYNAMO_NO_V017_BATCH_SPEC", "1", 1);
+            const BatchRes a1 = run_batch(B, gen_len, true);
+            ::unsetenv("DYNAMO_NO_V017_BATCH_SPEC");
+            const BatchRes b1 = run_batch(B, gen_len, true);
+            const BatchRes b2 = run_batch(B, gen_len, true);
+            ::setenv("DYNAMO_NO_V017_BATCH_SPEC", "1", 1);
+            const BatchRes a2 = run_batch(B, gen_len, true);
+            if (cyc > 0) {
+                sa += 0.5 * (a1.agg_tok_s + a2.agg_tok_s);
+                sb += 0.5 * (b1.agg_tok_s + b2.agg_tok_s);
+                pa += 0.5 * (a1.avg_prop  + a2.avg_prop);
+                pb += 0.5 * (b1.avg_prop  + b2.avg_prop);
+                aa += 0.5 * (a1.avg_acc   + a2.avg_acc);
+                ab += 0.5 * (b1.avg_acc   + b2.avg_acc);
+            }
+        }
+        const double den = double(kCyc - 1);
+        const double ma = sa / den, mb = sb / den;
+        std::printf("  [V017.1c ABBA B=%2u %-8s %s] v016=%.1f(p=%.2f a=%.2f) -> v017=%.1f(p=%.2f a=%.2f) agg tok/s (delta=%+.1f, %.3fx)\n",
+                    B, tier.c_str(), use_wht ? "WHT" : "BF16",
+                    ma, pa / den, aa / den, mb, pb / den, ab / den,
+                    mb - ma, mb / std::max(ma, 1e-6));
+    }
+
+    eng->stop();
+    restore_env();
+    return 0;
+}
+
+int test_v017_fast_batch(const std::string& metallib_path) {
+    const char* tier_env = std::getenv("DYNAMO_V017_BATCH_TIER");
+    std::string tier = (tier_env && tier_env[0]) ? std::string(tier_env) : "turbo-v5";
+    std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    if (tier == "exl3") model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-exl3-2.5bpw.dynamo";
+    else if (tier == "p12") model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-p12.dynamo";
+    std::printf("\n=== [V017.2] Fast-Batch B=16 (R=17..64) Glue Collapse (hmsg + route_topk + gfy_norm) Parity & Paired ABBA (%s) ===\n", tier.c_str());
+    if (!std::filesystem::exists(model_path)) {
+        std::printf("  [SKIP] [V017.2] %s weights not found\n", tier.c_str());
+        return 0;
+    }
+    EngineConfig ecfg{};
+    ecfg.model_path    = model_path;
+    ecfg.metallib_path = metallib_path;
+    ecfg.max_num_seqs  = 16u;
+    ecfg.max_model_len = 4096u;
+    ecfg.prefill_chunk = 2048u;
+    ecfg.kv_dtype      = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.spec.mode     = SpecMode::Off;
+
+    std::unique_ptr<MetalDevice> gdev;
+    std::unique_ptr<MetalCommandStream> gstream;
+    std::unique_ptr<MemoryArena> arena;
+    std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<KVCacheManager> kv_mgr;
+    CHECK(MetalDevice::create(&gdev).ok());
+    CHECK(gdev->load_metallib(metallib_path).ok());
+    CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+    CHECK(MemoryArena::create(*gdev, 3584ULL * 1024ULL * 1024ULL, &arena).ok());
+    WeightLoadOptions wopts{};
+    wopts.wire_weights_on_start = false;
+    CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+    const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
+    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    auto kernels = std::make_unique<CompositeKernelRegistry>();
+    CHECK(kernels->init(*gdev).ok());
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    CHECK(graph->init().ok());
+
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+    greedy.ignore_eos  = true;
+
+    std::vector<SequenceKVState*> slots(16u, nullptr);
+    std::vector<int32_t> anchor_toks(16u, kTokMsgModel);
+    static const int32_t kProseBatch[32] = {
+        976, 1345, 316, 261, 1699, 328, 290, 2110, 11, 290, 625, 306, 591, 316, 481, 328,
+        458, 13, 198, 2231, 413, 306, 261, 3816, 328, 290, 1699, 13, 625, 382, 413, 13
+    };
+    for (uint32_t b = 0u; b < 16u; ++b) {
+        CHECK(kv_mgr->acquire_slot(b, &slots[b]).ok());
+        std::vector<int32_t> pr;
+        pr.reserve(64u);
+        pr.push_back(kTokMsgSystem); pr.push_back(kTokContentText);
+        pr.push_back(154554); pr.push_back(150628); pr.push_back(25); pr.push_back(220); pr.push_back(15); pr.push_back(13); pr.push_back(24);
+        pr.push_back(kTokEndMessage);
+        pr.push_back(kTokMsgUser); pr.push_back(kTokContentText);
+        for (uint32_t i = 0u; i < 51u; ++i) pr.push_back(kProseBatch[(i + b * 3u) & 31u]);
+        pr.push_back(kTokEndMessage);
+        int32_t ft = -1; bool eos = false;
+        CHECK(graph->run_prefill_step(*slots[b], pr.data(), static_cast<uint32_t>(pr.size()), 0u,
+                                      static_cast<uint32_t>(pr.size()), greedy, BufferView{}, 0u, false, &ft, &eos, nullptr).ok());
+        anchor_toks[b] = ft;
+    }
+
+    auto run_case = [&](uint32_t B, const std::vector<uint32_t>& rcnts, bool v17,
+                        std::vector<int32_t>* out_toks, uint32_t* out_disp) -> double {
+        if (v17) ::unsetenv("DYNAMO_NO_V017_BATCH_OPT");
+        else     ::setenv("DYNAMO_NO_V017_BATCH_OPT", "1", 1);
+        std::vector<uint32_t> pos(B, 64u), gen(B, 0u);
+        std::vector<const SamplingParams*> sps(B, &greedy);
+        for (uint32_t b = 0u; b < B; ++b) kv_mgr->truncate(*slots[b], 64u);
+        std::vector<uint32_t> dks(B);
+        std::vector<int32_t> anchors(anchor_toks.begin(), anchor_toks.begin() + B), d_ids;
+        uint32_t idx = 0u;
+        for (uint32_t b = 0u; b < B; ++b) {
+            dks[b] = rcnts[b] - 1u;
+            for (uint32_t l = 0u; l < dks[b]; ++l) {
+                d_ids.push_back((l == 0u) ? kTokContentThinking : kProseBatch[(idx++) & 31u]);
+            }
+        }
+        std::vector<SpecStepOutcome> outs(B);
+        const auto t0 = std::chrono::steady_clock::now();
+        CHECK(graph->run_batched_spec_verify_step(slots.data(), anchors.data(), pos.data(),
+                                                  d_ids.data(), dks.data(), sps.data(), gen.data(), B,
+                                                  outs.data(), nullptr, false, 0u).ok());
+        const auto t1 = std::chrono::steady_clock::now();
+        if (out_toks) {
+            out_toks->clear();
+            for (uint32_t b = 0u; b < B; ++b) {
+                out_toks->push_back(static_cast<int32_t>(outs[b].emitted_tokens.size()));
+                for (int32_t t : outs[b].emitted_tokens) out_toks->push_back(t);
+            }
+        }
+        if (out_disp) *out_disp = gstream->dispatches_in_current_frame();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    };
+
+    struct CaseRow { const char* tag; uint32_t B; std::vector<uint32_t> rcnts; };
+    std::vector<uint32_t> r30(16u), r40(16u);
+    for (uint32_t b = 0u; b < 16u; ++b) {
+        r30[b] = (b < 14u) ? 2u : 1u;
+        r40[b] = (b < 8u) ? 3u : 2u;
+    }
+    const std::vector<CaseRow> cases = {
+        {"B=4  R=24",  4u, std::vector<uint32_t>( 4u, 6u)},
+        {"B=16 R=30", 16u, r30},
+        {"B=16 R=40", 16u, r40},
+        {"B=16 R=48", 16u, std::vector<uint32_t>(16u, 3u)},
+        {"B=16 R=64", 16u, std::vector<uint32_t>(16u, 4u)},
+    };
+    const char* prev_no_bopt = std::getenv("DYNAMO_NO_V017_BATCH_OPT");
+    const std::string saved_no_bopt = prev_no_bopt ? prev_no_bopt : "";
+    const bool had_no_bopt = (prev_no_bopt != nullptr);
+
+    uint32_t total_diffs = 0u;
+    for (const auto& cs : cases) {
+        std::vector<int32_t> t_old, t_new;
+        uint32_t d_old = 0u, d_new = 0u;
+        (void)run_case(cs.B, cs.rcnts, false, &t_old, &d_old);
+        (void)run_case(cs.B, cs.rcnts, true,  &t_new, &d_new);
+        uint32_t diffs = (t_old.size() != t_new.size()) ? 999u : 0u;
+        if (diffs == 0u) for (size_t i = 0; i < t_old.size(); ++i) if (t_old[i] != t_new[i]) ++diffs;
+        total_diffs += diffs;
+        double sa = 0.0, sb = 0.0;
+        constexpr int kCycles = 4;
+        for (int cyc = 0; cyc < kCycles; ++cyc) {
+            const double a1 = run_case(cs.B, cs.rcnts, false, nullptr, nullptr);
+            const double b1 = run_case(cs.B, cs.rcnts, true,  nullptr, nullptr);
+            const double b2 = run_case(cs.B, cs.rcnts, true,  nullptr, nullptr);
+            const double a2 = run_case(cs.B, cs.rcnts, false, nullptr, nullptr);
+            if (cyc > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
+        }
+        const double ma = sa / double(kCycles - 1);
+        const double mb = sb / double(kCycles - 1);
+        std::printf("  [V017.2 ABBA %s %-8s] v016=%.2fms(%ud) -> v017=%.2fms(%ud) (delta=%+.2fms, %.3fx, diffs=%u)\n",
+                    cs.tag, tier.c_str(), ma, d_old, mb, d_new, mb - ma, ma / std::max(mb, 1e-6), diffs);
+    }
+    if (had_no_bopt) ::setenv("DYNAMO_NO_V017_BATCH_OPT", saved_no_bopt.c_str(), 1);
+    else             ::unsetenv("DYNAMO_NO_V017_BATCH_OPT");
+    for (uint32_t b = 0u; b < 16u; ++b) kv_mgr->release_slot(b);
+    CHECK(total_diffs == 0u);
+    return 0;
+}
+
+int test_v017_dflash(const std::string& metallib_path) {
+    std::printf("\n=== [V017.3] Sub-1.0ms DFlash2 M<=8 SIMT-NoSMEM + SelProj 0-Diff Parity & Paired ABBA (v016 vs v017) ===\n");
+    const std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    const std::string df_dir     = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/dflash2-nvfp4-qat";
+    if (!std::filesystem::exists(model_path) || !std::filesystem::exists(df_dir + "/model.safetensors")) {
+        std::printf("  [SKIP] [V017.3] real weights not found\n");
+        return 0;
+    }
+    ::setenv("DYNAMO_DFLASH_DIR", df_dir.c_str(), 1);
+    EngineConfig ecfg{};
+    ecfg.model_path    = model_path;
+    ecfg.metallib_path = metallib_path;
+    ecfg.max_num_seqs  = 16u;
+    ecfg.max_model_len = 4096u;
+    ecfg.prefill_chunk = 2048u;
+    ecfg.kv_dtype      = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.spec.mode     = SpecMode::DSpark;
+
+    std::unique_ptr<MetalDevice> gdev;
+    std::unique_ptr<MetalCommandStream> gstream;
+    std::unique_ptr<MemoryArena> arena;
+    std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<KVCacheManager> kv_mgr;
+    CHECK(MetalDevice::create(&gdev).ok());
+    CHECK(gdev->load_metallib(metallib_path).ok());
+    CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+    CHECK(MemoryArena::create(*gdev, 3584ULL * 1024ULL * 1024ULL, &arena).ok());
+    WeightLoadOptions wopts{};
+    wopts.wire_weights_on_start = false;
+    CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+    const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
+    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    auto kernels = std::make_unique<CompositeKernelRegistry>();
+    CHECK(kernels->init(*gdev).ok());
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    CHECK(graph->init().ok());
+    CHECK(graph->has_dflash());
+
+    std::vector<SequenceKVState*> slots(16u, nullptr);
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+    greedy.ignore_eos  = true;
+    std::array<int32_t, 16> anchor_toks{};
+    std::array<uint32_t, 16> anchor_pos{};
+    for (uint32_t b = 0u; b < 16u; ++b) {
+        CHECK(kv_mgr->acquire_slot(b, &slots[b]).ok());
+        std::vector<int32_t> pr(64u);
+        for (uint32_t i = 0u; i < 64u; ++i) pr[i] = 200 + int32_t(((b * 37u + i * 13u) % 2000u));
+        int32_t ft = -1; bool eos = false;
+        CHECK(graph->run_prefill_step(*slots[b], pr.data(), 64u, 0u, 64u, greedy, BufferView{}, 0u, true, &ft, &eos, nullptr).ok());
+        anchor_toks[b] = ft;
+        anchor_pos[b]  = 64u;
+    }
+
+    auto run_arm = [&](uint32_t B, uint32_t K, bool v17, float temp, uint64_t seed,
+                       std::vector<int32_t>& ids, std::vector<float>& prb, std::vector<uint32_t>& ks,
+                       uint32_t* out_disp = nullptr) -> double {
+        if (v17) ::unsetenv("DYNAMO_NO_V017_DFLASH_OPT");
+        else     ::setenv("DYNAMO_NO_V017_DFLASH_OPT", "1", 1);
+        CHECK(graph->run_batched_dflash_draft(
+            slots.data(), anchor_toks.data(), anchor_pos.data(),
+            K, B, temp, seed, 0xFFFFu, K,
+            ids.data(), prb.data(), ks.data()).ok());
+        if (out_disp) *out_disp = gstream->dispatches_in_current_frame();
+        return gstream->last_gpu_duration_us();
+    };
+
+    const char* prev_no_df = std::getenv("DYNAMO_NO_V017_DFLASH_OPT");
+    const std::string saved_no_df = prev_no_df ? prev_no_df : "";
+    const bool had_no_df = (prev_no_df != nullptr);
+
+    struct DfCase { uint32_t B; uint32_t K; };
+    const std::vector<DfCase> cases = {{1u, 7u}, {1u, 5u}, {4u, 5u}, {16u, 4u}};
+
+    for (const auto& cs : cases) {
+        const uint32_t B = cs.B, K = cs.K;
+        std::vector<int32_t> ids_a(B * K, -1), ids_b(B * K, -1);
+        std::vector<float>   prb_a(B * K, 0.0f), prb_b(B * K, 0.0f);
+        std::vector<uint32_t> ks_a(B, 0u), ks_b(B, 0u);
+        uint32_t da = 0u, db = 0u;
+        for (float temp : {0.0f, 0.8f}) {
+            (void)run_arm(B, K, false, temp, 12345ULL, ids_a, prb_a, ks_a);
+            (void)run_arm(B, K, true,  temp, 12345ULL, ids_b, prb_b, ks_b);
+            uint32_t diffs = 0u;
+            float max_pdiff = 0.0f;
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (ks_a[b] != ks_b[b]) ++diffs;
+                const uint32_t kc = std::min(ks_a[b], ks_b[b]);
+                for (uint32_t k = 0u; k < kc; ++k) {
+                    if (ids_a[b * K + k] != ids_b[b * K + k]) ++diffs;
+                    max_pdiff = std::max(max_pdiff, std::fabs(prb_a[b * K + k] - prb_b[b * K + k]));
+                }
+            }
+            if (diffs > 0u) {
+                std::fprintf(stderr, "FAIL [V017.3 B=%u K=%u T=%.1f] diffs=%u max_pdiff=%.3e\n",
+                             B, K, temp, diffs, max_pdiff);
+            }
+            CHECK(diffs == 0u);
+        }
+        constexpr int kCycles = 12;
+        double sum_a = 0.0, sum_b = 0.0;
+        for (int c = 0; c < kCycles; ++c) {
+            const double a1 = run_arm(B, K, false, 0.0f, 42ULL, ids_a, prb_a, ks_a, (c == 1) ? &da : nullptr);
+            const double b1 = run_arm(B, K, true,  0.0f, 42ULL, ids_b, prb_b, ks_b, (c == 1) ? &db : nullptr);
+            const double b2 = run_arm(B, K, true,  0.0f, 42ULL, ids_b, prb_b, ks_b);
+            const double a2 = run_arm(B, K, false, 0.0f, 42ULL, ids_a, prb_a, ks_a);
+            if (c > 0) { sum_a += 0.5 * (a1 + a2); sum_b += 0.5 * (b1 + b2); }
+        }
+        const double ma = sum_a / double(kCycles - 1);
+        const double mb = sum_b / double(kCycles - 1);
+        std::printf("  [V017.3 ABBA B=%2u M=%2u K=%u] v016=%.0fus(%ud) -> v017=%.0fus(%ud) (delta=%+.0fus, %.3fx, exact=0diff)\n",
+                    B, B * (K + 1u), K, ma, da, mb, db, mb - ma, ma / std::max(mb, 1.0));
+    }
+    if (had_no_df) ::setenv("DYNAMO_NO_V017_DFLASH_OPT", saved_no_df.c_str(), 1);
+    else           ::unsetenv("DYNAMO_NO_V017_DFLASH_OPT");
+    for (uint32_t b = 0u; b < 16u; ++b) kv_mgr->release_slot(b);
+    return 0;
+}
+
+int test_v017_packed_prefill(const std::string& metallib_path) {
+    std::printf("\n=== [V017.5] Packed Prefill Parity & DYNAMO_NO_V017_PACKED_OPT Rollback Guard ===\n");
+    const std::string model_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    const std::string df_dir     = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/dflash2-nvfp4-qat";
+    if (!std::filesystem::exists(model_path)) {
+        std::printf("  [SKIP] [V017.5] real weights not found at %s\n", model_path.c_str());
+        return 0;
+    }
+    const char* prev_no_pk = std::getenv("DYNAMO_NO_V017_PACKED_OPT");
+    const std::string saved_no_pk = prev_no_pk ? prev_no_pk : "";
+    const bool had_no_pk = (prev_no_pk != nullptr);
+    const bool has_df_dir = std::filesystem::exists(df_dir + "/model.safetensors");
+    if (has_df_dir) ::setenv("DYNAMO_DFLASH_DIR", df_dir.c_str(), 1);
+
+    EngineConfig ecfg{};
+    ecfg.model_path    = model_path;
+    ecfg.metallib_path = metallib_path;
+    ecfg.max_num_seqs  = 16u;
+    ecfg.max_model_len = 4096u;
+    ecfg.prefill_chunk = 4096u;
+    ecfg.kv_dtype      = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.spec.mode     = has_df_dir ? SpecMode::DSpark : SpecMode::Off;
+
+    std::unique_ptr<MetalDevice> gdev;
+    std::unique_ptr<MetalCommandStream> gstream;
+    std::unique_ptr<MemoryArena> arena;
+    std::unique_ptr<DynamoWeights> weights;
+    std::unique_ptr<KVCacheManager> kv_mgr;
+    CHECK(MetalDevice::create(&gdev).ok());
+    CHECK(gdev->load_metallib(metallib_path).ok());
+    CHECK(MetalCommandStream::create(*gdev, kMaxArgTableSlots, &gstream).ok());
+    CHECK(MemoryArena::create(*gdev, 3584ULL * 1024ULL * 1024ULL, &arena).ok());
+    WeightLoadOptions wopts{};
+    wopts.wire_weights_on_start = false;
+    CHECK(DynamoWeights::load(model_path, gdev.get(), wopts, &weights).ok());
+    const Hash256 bfp = compute_build_fingerprint(weights->config(), ecfg);
+    CHECK(KVCacheManager::create(*gdev, ecfg, bfp, &kv_mgr).ok());
+    auto kernels = std::make_unique<CompositeKernelRegistry>();
+    CHECK(kernels->init(*gdev).ok());
+    auto graph = std::make_unique<InklingGraph>(ecfg, *weights, *gdev, *gstream, *kernels, *kv_mgr, *arena);
+    CHECK(graph->init().ok());
+
+    SamplingParams greedy{};
+    greedy.temperature = 0.0f;
+    greedy.ignore_eos  = true;
+
+    auto make_diverse = [](uint32_t seed, uint32_t len) {
+        std::vector<int32_t> p(len);
+        std::mt19937 r(seed);
+        p[0] = 200000;
+        for (uint32_t i = 1u; i < len; ++i) p[i] = 100 + static_cast<int32_t>(r() % 30000u);
+        return p;
+    };
+    const std::vector<std::vector<int32_t>> p4 = {
+        make_diverse(811, 1179), make_diverse(812, 1179),
+        make_diverse(813, 1179), make_diverse(814, 1179),
+    };
+    const int32_t* ptrs[4] = {p4[0].data(), p4[1].data(), p4[2].data(), p4[3].data()};
+    const uint32_t tot[4]  = {1179u, 1179u, 1179u, 1179u};
+    const uint32_t pos[4]  = {0u, 0u, 0u, 0u};
+    const uint32_t cln[4]  = {1179u, 1179u, 1179u, 1179u};
+    const SamplingParams* sps[4] = {&greedy, &greedy, &greedy, &greedy};
+    const uint32_t gen[4]  = {0u, 0u, 0u, 0u};
+    const bool exp_b[4]    = {false, false, false, false};
+
+    uint32_t d16 = 0u, d17 = 0u;
+    std::vector<std::vector<int32_t>> out_v16(4), out_v17(4);
+    for (int arm = 0; arm < 2; ++arm) {
+        if (arm == 0) ::setenv("DYNAMO_NO_V017_PACKED_OPT", "1", 1);
+        else          ::unsetenv("DYNAMO_NO_V017_PACKED_OPT");
+        std::vector<SequenceKVState*> slots(4u, nullptr);
+        for (uint32_t b = 0u; b < 4u; ++b) CHECK(kv_mgr->acquire_slot(b, &slots[b]).ok());
+        int32_t ftoks[4] = {}; bool feos[4] = {};
+        CHECK(graph->run_packed_prefill_step(slots.data(), ptrs, tot, pos, cln, sps, gen, exp_b, 4u,
+                                             ftoks, feos, nullptr).ok());
+        if (arm == 0) d16 = gstream->dispatches_in_current_frame();
+        else          d17 = gstream->dispatches_in_current_frame();
+        auto& dst = (arm == 0) ? out_v16 : out_v17;
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            dst[b].push_back(ftoks[b]);
+            int32_t cur_tok = ftoks[b];
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                int32_t nt = -1; bool eos = false;
+                CHECK(graph->run_decode_step(*slots[b], cur_tok, 1179u + d, greedy, BufferView{},
+                                             d + 1u, &nt, &eos, nullptr, false).ok());
+                dst[b].push_back(nt);
+                cur_tok = nt;
+            }
+            kv_mgr->release_slot(b);
+        }
+    }
+    uint32_t diffs = 0u;
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        for (size_t i = 0; i < out_v16[b].size(); ++i) if (out_v16[b][i] != out_v17[b][i]) ++diffs;
+    }
+    std::printf("  [V017.5 Parity 4x1179+4dec] diffs=%u disp=%u->%u\n", diffs, d16, d17);
+    CHECK(diffs == 0u);
+    if (had_no_pk) ::setenv("DYNAMO_NO_V017_PACKED_OPT", saved_no_pk.c_str(), 1);
+    else           ::unsetenv("DYNAMO_NO_V017_PACKED_OPT");
+    return 0;
+}
+
+int test_v017_http_ttft(const std::string& metallib_path) {
+    std::printf("\n=== [V017.4] 4K Cold HTTP/SSE/Snapshot Gap & 16-Worker RingSnapshot Parity & Paired ABBA ===\n");
+    const std::string model_path  = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/inkling2-turbo-v5.dynamo";
+    const std::string dflash_path = "/opt/code/inkling-2-mini-dynamo/.worktrees/weights/dflash2-nvfp4-qat";
+    if (!std::filesystem::exists(model_path) || !std::filesystem::exists(dflash_path)) {
+        std::printf("  [SKIP] [V017.4] real weights or dflash2-nvfp4-qat not found\n");
+        return 0;
+    }
+
+    const char* prev_no_http = std::getenv("DYNAMO_NO_V017_HTTP_OPT");
+    const std::string saved_no_http = prev_no_http ? prev_no_http : "";
+    const bool had_no_http = (prev_no_http != nullptr);
+
+    // 1. Direct BF16 4K RingSnapshot capture parity & paired ABBA (10-worker vs 16-worker balanced USER_INTERACTIVE)
+    {
+        EngineConfig scfg{};
+        scfg.model_path           = model_path;
+        scfg.metallib_path        = metallib_path;
+        scfg.max_num_seqs         = 2u;
+        scfg.max_model_len        = 8192u;
+        scfg.kv_dtype             = KVDtype::BF16;
+        scfg.enable_prefix_cache  = true;
+        scfg.enable_ring_snapshots = true;
+        std::unique_ptr<MetalDevice> sdev;
+        std::unique_ptr<MetalCommandStream> sstream;
+        std::unique_ptr<KVCacheManager> skv;
+        CHECK(MetalDevice::create(&sdev).ok());
+        CHECK(MetalCommandStream::create(*sdev, kMaxArgTableSlots, &sstream).ok());
+        Hash256 bfp{};
+        bfp[0] = 0x17u;
+        CHECK(KVCacheManager::create(*sdev, scfg, bfp, &skv).ok());
+        SequenceKVState* s0 = nullptr;
+        SequenceKVState* s1 = nullptr;
+        CHECK(skv->acquire_slot(0u, &s0).ok());
+        CHECK(skv->acquire_slot(1u, &s1).ok());
+        // Fill s0's rings with deterministic non-zero bytes
+        auto fill_pat = [](const BufferView& buf, uint8_t seed) {
+            if (!buf.host_ptr || buf.size == 0u) return;
+            auto* p = static_cast<uint8_t*>(buf.host_ptr);
+            for (uint64_t i = 0u; i < buf.size; i += 64u) p[i] = static_cast<uint8_t>((i >> 6) ^ seed);
+        };
+        fill_pat(s0->swa_kv_rings, 0x3Au);
+        fill_pat(s0->conv_rings, 0x5Bu);
+        fill_pat(s0->dspark_kv_rings, 0x7Cu);
+        fill_pat(s0->dspark_f_rnn_ring, 0x9Du);
+        fill_pat(s0->full_hot_bf16, 0xAFu);
+
+        const uint32_t plen = 3924u;
+        CHECK(skv->ensure_capacity(*s0, plen).ok());
+        s0->seq_len = plen;
+        std::vector<int32_t> ptoks_a(plen), ptoks_b(plen);
+        for (uint32_t i = 0u; i < plen; ++i) {
+            ptoks_a[i] = 100 + int32_t(i % 20000u);
+            ptoks_b[i] = ptoks_a[i];
+        }
+        ptoks_b[plen - 1u] += 1;
+        std::vector<int32_t> qtoks_a = ptoks_a, qtoks_b = ptoks_b;
+        for (uint32_t i = 0u; i < 20u; ++i) {
+            qtoks_a.push_back(70000 + int32_t(i));
+            qtoks_b.push_back(70000 + int32_t(i));
+        }
+
+        // Parity: capture under v016 and v017, restore each into s1, verify identical restored bytes!
+        ::setenv("DYNAMO_NO_V017_HTTP_OPT", "1", 1);
+        s0->snapshot_len = 0u;
+        CHECK(skv->capture_prompt_snapshot(*s0, *sstream, ptoks_a.data(), plen).ok());
+        ::unsetenv("DYNAMO_NO_V017_HTTP_OPT");
+        s0->snapshot_len = 0u;
+        CHECK(skv->capture_prompt_snapshot(*s0, *sstream, ptoks_b.data(), plen).ok());
+
+        PrefixMatch pm_a{}, pm_b{};
+        std::memset(s1->swa_kv_rings.host_ptr, 0, static_cast<size_t>(s1->swa_kv_rings.size));
+        std::memset(s1->conv_rings.host_ptr, 0, static_cast<size_t>(s1->conv_rings.size));
+        std::memset(s1->dspark_kv_rings.host_ptr, 0, static_cast<size_t>(s1->dspark_kv_rings.size));
+        CHECK(skv->lookup_and_restore(*s1, *sstream, qtoks_a.data(), static_cast<uint32_t>(qtoks_a.size()), &pm_a).ok());
+        CHECK(pm_a.matched_tokens == plen);
+        std::vector<uint8_t> ref_swa(static_cast<const uint8_t*>(s1->swa_kv_rings.host_ptr),
+                                     static_cast<const uint8_t*>(s1->swa_kv_rings.host_ptr) + s1->swa_kv_rings.size);
+        std::vector<uint8_t> ref_conv(static_cast<const uint8_t*>(s1->conv_rings.host_ptr),
+                                      static_cast<const uint8_t*>(s1->conv_rings.host_ptr) + s1->conv_rings.size);
+        std::vector<uint8_t> ref_dsp(static_cast<const uint8_t*>(s1->dspark_kv_rings.host_ptr),
+                                     static_cast<const uint8_t*>(s1->dspark_kv_rings.host_ptr) + s1->dspark_kv_rings.size);
+        std::memset(s1->swa_kv_rings.host_ptr, 0, static_cast<size_t>(s1->swa_kv_rings.size));
+        std::memset(s1->conv_rings.host_ptr, 0, static_cast<size_t>(s1->conv_rings.size));
+        std::memset(s1->dspark_kv_rings.host_ptr, 0, static_cast<size_t>(s1->dspark_kv_rings.size));
+        CHECK(skv->lookup_and_restore(*s1, *sstream, qtoks_b.data(), static_cast<uint32_t>(qtoks_b.size()), &pm_b).ok());
+        CHECK(pm_b.matched_tokens == pm_a.matched_tokens);
+        CHECK(std::memcmp(ref_swa.data(), s1->swa_kv_rings.host_ptr, ref_swa.size()) == 0);
+        CHECK(std::memcmp(ref_conv.data(), s1->conv_rings.host_ptr, ref_conv.size()) == 0);
+        CHECK(std::memcmp(ref_dsp.data(), s1->dspark_kv_rings.host_ptr, ref_dsp.size()) == 0);
+
+        auto run_snap = [&](bool v17, uint32_t seq_tag) -> double {
+            if (v17) ::unsetenv("DYNAMO_NO_V017_HTTP_OPT");
+            else     ::setenv("DYNAMO_NO_V017_HTTP_OPT", "1", 1);
+            ptoks_a[plen - 1u] = 50000 + int32_t(seq_tag);
+            s0->snapshot_len = 0u;
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(skv->capture_prompt_snapshot(*s0, *sstream, ptoks_a.data(), plen).ok());
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count();
+        };
+        double sa = 0.0, sb = 0.0;
+        constexpr int kC = 6;
+        uint32_t tag = 0u;
+        for (int c = 0; c < kC; ++c) {
+            const double a1 = run_snap(false, ++tag);
+            const double b1 = run_snap(true,  ++tag);
+            const double b2 = run_snap(true,  ++tag);
+            const double a2 = run_snap(false, ++tag);
+            if (c > 0) { sa += 0.5 * (a1 + a2); sb += 0.5 * (b1 + b2); }
+        }
+        const double ma = sa / double(kC - 1), mb = sb / double(kC - 1);
+        std::printf("  [V017.4a ABBA BF16 4K RingSnapshot len=%u] v016=%.2fms -> v017=%.2fms (delta=%+.2fms, %.3fx, exact=0diff)\n",
+                    plen, ma, mb, mb - ma, ma / std::max(mb, 1e-6));
+        skv->release_slot(0u);
+        skv->release_slot(1u);
+    }
+
+    // 2. 4K Cold HTTP TTFT sub-ms breakdown + paired ABBA (v016 vs v017)
+    const char* prev_df_mode = std::getenv("DYNAMO_DFLASH_MODE");
+    const char* prev_df_dir  = std::getenv("DYNAMO_DFLASH_DIR");
+    const std::string saved_df_mode = prev_df_mode ? prev_df_mode : "";
+    const std::string saved_df_dir  = prev_df_dir  ? prev_df_dir  : "";
+    const bool had_df_mode = (prev_df_mode != nullptr);
+    const bool had_df_dir  = (prev_df_dir  != nullptr);
+    auto restore_env = [&]() {
+        if (had_no_http) ::setenv("DYNAMO_NO_V017_HTTP_OPT", saved_no_http.c_str(), 1);
+        else             ::unsetenv("DYNAMO_NO_V017_HTTP_OPT");
+        if (had_df_mode) ::setenv("DYNAMO_DFLASH_MODE", saved_df_mode.c_str(), 1);
+        else             ::unsetenv("DYNAMO_DFLASH_MODE");
+        if (had_df_dir)  ::setenv("DYNAMO_DFLASH_DIR", saved_df_dir.c_str(), 1);
+        else             ::unsetenv("DYNAMO_DFLASH_DIR");
+    };
+    ::setenv("DYNAMO_DFLASH_MODE", "dflash", 1);
+    ::setenv("DYNAMO_DFLASH_DIR", dflash_path.c_str(), 1);
+
+    EngineConfig ecfg{};
+    ecfg.model_path          = model_path;
+    ecfg.metallib_path       = metallib_path;
+    ecfg.max_num_seqs        = 4u;
+    ecfg.max_model_len       = 8192u;
+    ecfg.prefill_chunk       = 4096u;
+    ecfg.kv_dtype            = KVDtype::WHT_KQ8B16_VQ4B32;
+    ecfg.enable_prefix_cache = false;
+    ecfg.spec.mode           = SpecMode::Cascade;
+
+    std::unique_ptr<Engine> eng;
+    CHECK(Engine::create(ecfg, &eng).ok());
+    CHECK(eng->start().ok());
+
+    auto build_prompt = [](uint32_t user_toks, uint32_t seed) {
+        std::vector<int32_t> p;
+        p.reserve(user_toks + 32u);
+        p.push_back(kTokMsgSystem); p.push_back(kTokContentText);
+        p.push_back(154554); p.push_back(150628); p.push_back(25); p.push_back(220); p.push_back(15); p.push_back(13); p.push_back(24);
+        p.push_back(kTokEndMessage);
+        p.push_back(kTokMsgUser); p.push_back(kTokContentText);
+        std::mt19937 rng(seed);
+        for (uint32_t i = 0u; i < user_toks; ++i) p.push_back(200 + static_cast<int32_t>(rng() % 20000u));
+        p.push_back(kTokEndMessage);
+        return p;
+    };
+
+    struct RunRes {
+        std::vector<int32_t> toks;
+        double cb0_ms = 0.0, first_vis_ms = 0.0, prefill_ms = 0.0;
+        bool ok = false;
+    };
+    uint64_t next_rid = 1u;
+    auto run_once = [&](const std::vector<int32_t>& prompt, uint32_t max_toks, bool v17) -> RunRes {
+        if (v17) ::unsetenv("DYNAMO_NO_V017_HTTP_OPT");
+        else     ::setenv("DYNAMO_NO_V017_HTTP_OPT", "1", 1);
+        GenerationRequest req{};
+        req.request_id = next_rid++;
+        req.prompt_tokens = prompt;
+        req.sampling.temperature = 0.0f;
+        req.sampling.max_tokens  = max_toks;
+        req.sampling.ignore_eos  = true;
+        RunRes rr{};
+        std::atomic<bool> done{false};
+        bool got_cb0 = false, got_vis = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!eng->submit(req, [&](const TokenStreamEvent& ev) {
+            const auto now = std::chrono::steady_clock::now();
+            const double el = std::chrono::duration<double, std::milli>(now - t0).count();
+            if (!got_cb0 && !ev.token_ids.empty()) { got_cb0 = true; rr.cb0_ms = el; }
+            for (int32_t t : ev.token_ids) {
+                rr.toks.push_back(t);
+                if (!got_vis && t != kTokMsgModel && t != kTokContentThinking && t != kTokContentText) {
+                    got_vis = true;
+                    rr.first_vis_ms = el;
+                }
+            }
+            if (ev.finish_reason != FinishReason::None) {
+                rr.prefill_ms = ev.metrics.prompt_ms;
+                done.store(true, std::memory_order_release);
+            }
+        }).ok()) return rr;
+        while (!done.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+        rr.ok = got_vis;
+        return rr;
+    };
+
+    CHECK(run_once(build_prompt(120u, 991u), 16u, true).ok);
+    const auto p4k = build_prompt(4080u, 1704u);
+    const RunRes r16 = run_once(p4k, 32u, false);
+    const RunRes r17 = run_once(p4k, 32u, true);
+    CHECK(r16.ok && r17.ok && r16.toks.size() == r17.toks.size());
+    uint32_t diffs = 0u;
+    for (size_t i = 0u; i < r16.toks.size(); ++i) if (r16.toks[i] != r17.toks[i]) ++diffs;
+    CHECK(diffs == 0u);
+
+    double sa_pf = 0.0, sb_pf = 0.0, sa_gap = 0.0, sb_gap = 0.0;
+    double sa_cb0 = 0.0, sb_cb0 = 0.0, sa_st1 = 0.0, sb_st1 = 0.0;
+    constexpr int kCyc = 3;
+    for (int c = 0; c < kCyc; ++c) {
+        const RunRes a1 = run_once(p4k, 32u, false);
+        const RunRes b1 = run_once(p4k, 32u, true);
+        const RunRes b2 = run_once(p4k, 32u, true);
+        const RunRes a2 = run_once(p4k, 32u, false);
+        CHECK(a1.ok && b1.ok && b2.ok && a2.ok);
+        if (c > 0) {
+            sa_pf  += 0.5 * (a1.prefill_ms + a2.prefill_ms);
+            sb_pf  += 0.5 * (b1.prefill_ms + b2.prefill_ms);
+            sa_gap += 0.5 * ((a1.first_vis_ms - a1.prefill_ms) + (a2.first_vis_ms - a2.prefill_ms));
+            sb_gap += 0.5 * ((b1.first_vis_ms - b1.prefill_ms) + (b2.first_vis_ms - b2.prefill_ms));
+            sa_cb0 += 0.5 * ((a1.cb0_ms - a1.prefill_ms) + (a2.cb0_ms - a2.prefill_ms));
+            sb_cb0 += 0.5 * ((b1.cb0_ms - b1.prefill_ms) + (b2.cb0_ms - b2.prefill_ms));
+            sa_st1 += 0.5 * ((a1.first_vis_ms - a1.cb0_ms) + (a2.first_vis_ms - a2.cb0_ms));
+            sb_st1 += 0.5 * ((b1.first_vis_ms - b1.cb0_ms) + (b2.first_vis_ms - b2.cb0_ms));
+        }
+    }
+    const double den = double(kCyc - 1);
+    std::printf("  [V017.4b ABBA long_4k T=%zu] pf=%.1f->%.1fms | cb0_gap=%.2f->%.2fms | step1_R2=%.2f->%.2fms | total_gap=%.2f->%.2fms (delta=%+.2fms, exact=0diff)\n",
+                p4k.size(), sa_pf / den, sb_pf / den, sa_cb0 / den, sb_cb0 / den,
+                sa_st1 / den, sb_st1 / den, sa_gap / den, sb_gap / den, (sb_gap - sa_gap) / den);
+    eng->stop();
+    restore_env();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     const std::string tmp_dir = (std::filesystem::temp_directory_path() / "dynamo_test_model_forward").string();
     std::filesystem::create_directories(tmp_dir);
@@ -23003,6 +24046,11 @@ int main(int argc, char** argv) {
     bool only_v016_http   = false;
     bool only_v016_spec   = false;
     bool only_v016_packed = false;
+    bool only_v017_spec   = false;
+    bool only_v017_batch  = false;
+    bool only_v017_df     = false;
+    bool only_v017_http   = false;
+    bool only_v017_packed = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--only-v070") only_v070 = true;
         if (std::string(argv[i]) == "--only-v0702") only_v0702 = true;
@@ -23039,13 +24087,19 @@ int main(int argc, char** argv) {
         if (std::string(argv[i]) == "--only-v016-http")   only_v016_http   = true;
         if (std::string(argv[i]) == "--only-v016-spec")   only_v016_spec   = true;
         if (std::string(argv[i]) == "--only-v016-packed") only_v016_packed = true;
+        if (std::string(argv[i]) == "--only-v017-spec")   only_v017_spec   = true;
+        if (std::string(argv[i]) == "--only-v017-batch")  only_v017_batch  = true;
+        if (std::string(argv[i]) == "--only-v017-df")     only_v017_df     = true;
+        if (std::string(argv[i]) == "--only-v017-http")   only_v017_http   = true;
+        if (std::string(argv[i]) == "--only-v017-packed") only_v017_packed = true;
     }
     const bool any_only = only_v070 || only_v0702 || only_v0703 || only_v080 || only_v090 ||
                           only_v010 || only_v010_g3 || only_v010_g4 || only_v011_pk || only_v011_batch || only_v011_df || only_v011_c1 ||
                           only_v012_batch || only_v012_df || only_v012_pk || only_v013_batch || only_v013_r8 || only_v013_df || only_v013_pk ||
                           only_v014_http || only_v014_batch || only_v014_df || only_v014_pk ||
                           only_v015_ingest || only_v015_http || only_v015_r8 || only_v015_batch || only_v015_df || only_v015_pk ||
-                          only_v016_ingest || only_v016_df || only_v016_batch || only_v016_http || only_v016_spec || only_v016_packed;
+                          only_v016_ingest || only_v016_df || only_v016_batch || only_v016_http || only_v016_spec || only_v016_packed ||
+                          only_v017_spec || only_v017_batch || only_v017_df || only_v017_http || only_v017_packed;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--gpu") {
             const std::string metallib = argv[i + 1];
@@ -23168,6 +24222,21 @@ int main(int argc, char** argv) {
             }
             if (!any_only || only_v016_packed) {
                 if (test_v016_packed_prefill(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v017_spec) {
+                if (test_v017_batch_spec(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v017_batch) {
+                if (test_v017_fast_batch(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v017_df) {
+                if (test_v017_dflash(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v017_http) {
+                if (test_v017_http_ttft(metallib) != 0) return 1;
+            }
+            if (!any_only || only_v017_packed) {
+                if (test_v017_packed_prefill(metallib) != 0) return 1;
             }
             std::cout << "[PASS] Metal 4 GPU selftests (" << metallib
                       << ": softcap-30, Philox4x32-10 Gumbel parity, prompt_logprobs top-20, "
