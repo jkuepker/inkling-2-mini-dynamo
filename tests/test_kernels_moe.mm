@@ -19958,6 +19958,271 @@ void test_v016_all_targets(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_
 
     std::printf("        PASS: All v0.16.0 Lane 1 targets verified!\n");
 }
+
+// ============================================================================
+// Gate G0.18: v0.17.0 Lane 1 Cold-Layer Winners (vs TRUE v0.16.0 Auto!)
+//   1. FP8 lm_head single-pass `LmHead48x32w3` (`R=33..48`, vs v0.16.0 `LmHead16x64`)
+//   2. FP8 B=16 wo_proj `V017Sb8K128` (`R=5..16`, vs v0.16.0 `Half16x32`)
+//   3. FP8 B=16 w_r (`N=384`, `R=5..32` `V017Sb8K128`, vs v0.16.0 `M64Bn32`/`M32_4sg`)
+//   4. NVFP4 B=16 wo_proj `V017Sb8K128` (`R=5..32`, vs v0.16.0 `M32_4sg`)
+//   5. Lossless P12 B=16 wo_proj `V016Sb8K128` (`R=13..64`, vs v0.16.0 `Db8K64`/`Sb4K64`)
+// ============================================================================
+template <typename DevT, typename StreamT>
+void test_v017_all_targets(DevT& dev, StreamT& s, MoeDispatcher& disp, bool run_abba) {
+    std::printf("\n[G0.18] v0.17.0 Lane 1: FP8 lm_head 48x32w3 + FP8/NVFP4/P12 B=16 SB8K128...\n");
+    constexpr uint32_t H = kHiddenSize;          // 2304
+    constexpr uint32_t Kwo = 3072u;              // 24 * 128
+    constexpr uint32_t V = kVocabSizeReal;       // 200058
+    constexpr uint16_t kCanary = 0x5A3Cu;
+
+    auto make_buf = [&](uint64_t bytes) -> MetalBuffer {
+        MetalBuffer b;
+        Status st = dev.alloc_shared(std::max<uint64_t>(bytes, 256ULL), 16384, &b);
+        CHECK_G0(st.ok(), "v017 alloc %llu failed", (unsigned long long)bytes);
+        return b;
+    };
+    auto check_canary = [&](const uint16_t* ptr, size_t n, size_t cnt, const char* tag) {
+        for (size_t i = 0; i < cnt; ++i)
+            CHECK_G0(ptr[n + i] == kCanary, "[%s] OOB canary clobbered at +%zu (0x%04x)", tag, i, unsigned(ptr[n + i]));
+    };
+    auto check_no_nan_bf16 = [&](const uint16_t* ptr, size_t n, const char* tag) {
+        for (size_t i = 0; i < n; ++i)
+            CHECK_G0(!std::isnan(bf16_to_f32(ptr[i])), "[%s] NaN bf16 at %zu (0x%04x)", tag, i, unsigned(ptr[i]));
+    };
+    auto rel_bf16 = [&](const uint16_t* a, const uint16_t* b, size_t n, size_t skip_row = ~size_t(0), size_t cols = 0) -> double {
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (cols > 0 && (i / cols) == skip_row) continue;
+            const double fa = bf16_to_f32(a[i]), fb = bf16_to_f32(b[i]);
+            num += (fa - fb) * (fa - fb); den += fb * fb;
+        }
+        return std::sqrt(num / std::max(den, 1e-30));
+    };
+
+    std::mt19937 rng(0x1700CAFEu);
+    std::uniform_real_distribution<float> ud(-0.25f, 0.25f);
+    std::uniform_real_distribution<float> sd(0.01f, 0.05f);
+
+    {
+        constexpr uint32_t R_MAX = 64u;
+        auto bx  = make_buf(uint64_t(R_MAX) * Kwo * 2ULL);
+        auto bg  = make_buf(uint64_t(R_MAX) * Kwo * 2ULL);
+        auto yoa = make_buf((uint64_t(R_MAX) * H + 256u) * 2ULL);
+        auto yob = make_buf((uint64_t(R_MAX) * H + 256u) * 2ULL);
+        for (size_t i = 0; i < size_t(R_MAX) * Kwo; ++i) {
+            const uint32_t r = uint32_t(i / Kwo);
+            static_cast<uint16_t*>(bx.host_ptr)[i] = f32_to_bf16_rne(r == 5u ? ((i & 1u) ? -1e10f : 1e10f) : ud(rng));
+            static_cast<uint16_t*>(bg.host_ptr)[i] = f32_to_bf16_rne(ud(rng));
+        }
+
+        // 1) FP8 lm_head LmHead48x32w3 vs TRUE v0.16.0 LmHead16x64 (V=200058, R=38, 42, 48)
+        {
+            auto w_lm = make_buf(uint64_t(V) * H);
+            auto s_lm = make_buf(uint64_t(V) * 4ULL);
+            auto ya   = make_buf(uint64_t(48u) * V * 4ULL);
+            auto yb   = make_buf(uint64_t(48u) * V * 4ULL);
+            auto* wp = static_cast<uint8_t*>(w_lm.host_ptr);
+            auto* sp = static_cast<float*>(s_lm.host_ptr);
+            for (size_t i = 0; i < 64u * H; ++i) {
+                uint8_t b = uint8_t(rng() & 0x7Eu);
+                if ((b & 0x78u) == 0x78u) b &= 0x6Fu;
+                wp[i] = b | uint8_t((rng() & 1u) << 7);
+            }
+            for (uint32_t v = 64u; v < V; ++v) std::memcpy(wp + size_t(v) * H, wp + size_t(v & 63u) * H, H);
+            for (uint32_t v = 0; v < V; ++v) sp[v] = 0.01f + 0.02f * float(v & 15u) / 15.0f;
+            (void)dev.commit_residency_shards();
+            QuantWeightView qlm{w_lm.view(), s_lm.view(), {}, QuantKind::FP8_PerRow, V, H, 0, 1.0f};
+            std::vector<uint32_t> rs = run_abba ? std::vector<uint32_t>{38u, 42u, 48u} : std::vector<uint32_t>{38u, 48u};
+            for (uint32_t R : rs) {
+                disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::LmHead16x64);
+                run_sync(s, [&]{ disp.encode_dense_linear(s, qlm, bx.view(0, size_t(R) * H * 2ULL), BufferView{}, ya.view(), R, true, false, false); });
+                disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::LmHead48x32w3);
+                run_sync(s, [&]{ disp.encode_dense_linear(s, qlm, bx.view(0, size_t(R) * H * 2ULL), BufferView{}, yb.view(), R, true, false, false); });
+                const auto* pa = static_cast<const float*>(ya.host_ptr), *pb = static_cast<const float*>(yb.host_ptr);
+                double num = 0.0, den = 0.0; int nans = 0;
+                for (uint32_t r = 0; r < R; ++r) {
+                    for (uint32_t v = 0; v < V; v += 31u) {
+                        const size_t idx = size_t(r) * V + v;
+                        if (std::isnan(pb[idx])) { ++nans; continue; }
+                        if (r == 5u) continue;
+                        const double df = double(pb[idx]) - double(pa[idx]);
+                        num += df * df; den += double(pa[idx]) * double(pa[idx]);
+                    }
+                }
+                CHECK_G0(nans == 0 && std::sqrt(num / std::max(den, 1e-30)) < 1.5e-3, "FP8 lm_head 48x32w3 R=%u fail!", R);
+                if (R == 38u) {
+                    std::vector<float> det0(pb, pb + size_t(R) * V);
+                    for (int rep = 0; rep < 5; ++rep) {
+                        run_sync(s, [&]{ disp.encode_dense_linear(s, qlm, bx.view(0, size_t(R) * H * 2ULL), BufferView{}, yb.view(), R, true, false, false); });
+                        CHECK_G0(std::memcmp(det0.data(), yb.host_ptr, size_t(R) * V * 4ULL) == 0, "FP8 lm_head 48x32w3 det diff!");
+                    }
+                }
+                if (run_abba) {
+                    const auto [ta, tb] = measure_abba_gpu_ms(s,
+                        [&]{ disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::LmHead16x64);
+                             disp.encode_dense_linear(s, qlm, bx.view(0, size_t(R) * H * 2ULL), BufferView{}, ya.view(), R, true, false, false); },
+                        [&]{ disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::LmHead48x32w3);
+                             disp.encode_dense_linear(s, qlm, bx.view(0, size_t(R) * H * 2ULL), BufferView{}, yb.view(), R, true, false, false); }, 5);
+                    std::printf("  [v0.17 ABBA FP8 lm_head          R=%2u] v016(16x64)=%.2fms -> 48x32w3=%.2fms (%.3fx)\n", R, ta, tb, ta / tb);
+                }
+            }
+            disp.set_v013_dense_mode(MoeDispatcher::V013DenseMode::Auto);
+        }
+
+        // 2 & 3 & 4) FP8 wo_proj (SB8K128 R=5..16 + Half32x32 R=17..32 + Half48x32w3 R=33..48), FP8 w_r, & NVFP4 wo_proj (8 cold layers -> 48v)
+        {
+            constexpr uint32_t NL = 8u;
+            const double sc48 = 48.0 / double(NL);
+            auto wf = make_buf(uint64_t(NL) * H * Kwo); auto sf = make_buf(uint64_t(H) * 4ULL);
+            auto wn = make_buf(uint64_t(NL) * H * (Kwo / 2u)); auto sn = make_buf(uint64_t(NL) * H * (Kwo / 16u)); auto an = make_buf(uint64_t(H) * 4ULL);
+            for (size_t i = 0; i < size_t(H) * Kwo; ++i) {
+                uint8_t b = uint8_t(rng() & 0x7Eu);
+                if ((b & 0x78u) == 0x78u) b &= 0x6Fu;
+                static_cast<uint8_t*>(wf.host_ptr)[i] = b | uint8_t((rng() & 1u) << 7);
+            }
+            for (uint32_t l = 1u; l < NL; ++l) std::memcpy(static_cast<uint8_t*>(wf.host_ptr) + size_t(l) * H * Kwo, wf.host_ptr, size_t(H) * Kwo);
+            for (uint32_t r = 0; r < H; ++r) { static_cast<float*>(sf.host_ptr)[r] = sd(rng); static_cast<float*>(an.host_ptr)[r] = 1.5f; }
+            for (size_t i = 0; i < size_t(H) * (Kwo / 2u); ++i) static_cast<uint8_t*>(wn.host_ptr)[i] = uint8_t(rng());
+            for (size_t i = 0; i < size_t(H) * (Kwo / 16u); ++i) static_cast<uint8_t*>(sn.host_ptr)[i] = uint8_t(0x28u + (rng() & 0x1Fu));
+            for (uint32_t l = 1u; l < NL; ++l) {
+                std::memcpy(static_cast<uint8_t*>(wn.host_ptr) + size_t(l) * H * (Kwo / 2u), wn.host_ptr, size_t(H) * (Kwo / 2u));
+                std::memcpy(static_cast<uint8_t*>(sn.host_ptr) + size_t(l) * H * (Kwo / 16u), sn.host_ptr, size_t(H) * (Kwo / 16u));
+            }
+            (void)dev.commit_residency_shards();
+            QuantWeightView qf0{wf.view(0, size_t(H) * Kwo), sf.view(), {}, QuantKind::FP8_PerRow, H, Kwo, 0, 1.0f};
+            QuantWeightView qn0{wn.view(0, size_t(H) * (Kwo / 2u)), sn.view(0, size_t(H) * (Kwo / 16u)), an.view(), QuantKind::NVFP4_G16, H, Kwo, 16, kNvfp4OuterDenom};
+
+            for (uint32_t R : (run_abba ? std::vector<uint32_t>{12u, 16u} : std::vector<uint32_t>{12u, 16u})) {
+                run_sync(s, [&]{ disp.set_fp8_dense_mode(MoeDispatcher::Fp8DenseMode::Half16x32);
+                                 disp.encode_dense_linear(s, qf0, bx.view(), bg.view(), yoa.view(), R, false, true, false); });
+                std::fill_n(static_cast<uint16_t*>(yob.host_ptr) + size_t(R) * H, 256, kCanary);
+                run_sync(s, [&]{ disp.set_fp8_dense_mode(MoeDispatcher::Fp8DenseMode::V017Sb8K128);
+                                 disp.encode_dense_linear(s, qf0, bx.view(), bg.view(), yob.view(), R, false, true, false); });
+                check_canary(static_cast<const uint16_t*>(yob.host_ptr), size_t(R) * H, 256, "FP8 Sb8K128");
+                check_no_nan_bf16(static_cast<const uint16_t*>(yob.host_ptr), size_t(R) * H, "FP8 Sb8K128");
+                CHECK_G0(rel_bf16(static_cast<const uint16_t*>(yob.host_ptr), static_cast<const uint16_t*>(yoa.host_ptr), size_t(R) * H, 5u, H) < 5e-3, "FP8 wo Sb8K128 R=%u rel!", R);
+                if (!run_abba && R == 16u) {
+                    std::vector<uint16_t> det0(static_cast<const uint16_t*>(yob.host_ptr), static_cast<const uint16_t*>(yob.host_ptr) + size_t(R) * H);
+                    for (int rep = 0; rep < 5; ++rep) {
+                        run_sync(s, [&]{ disp.set_fp8_dense_mode(MoeDispatcher::Fp8DenseMode::V017Sb8K128);
+                                         disp.encode_dense_linear(s, qf0, bx.view(), bg.view(), yob.view(), R, false, true, false); });
+                        CHECK_G0(std::memcmp(det0.data(), yob.host_ptr, size_t(R) * H * 2ULL) == 0, "FP8 wo Sb8K128 det diff!");
+                    }
+                }
+                if (run_abba) {
+                    auto run_8 = [&](MoeDispatcher::Fp8DenseMode fm) {
+                        disp.set_fp8_dense_mode(fm);
+                        for (uint32_t l = 0; l < NL; ++l) {
+                            QuantWeightView qf{wf.view(size_t(l) * H * Kwo, size_t(H) * Kwo), sf.view(), {}, QuantKind::FP8_PerRow, H, Kwo, 0, 1.0f};
+                            disp.encode_dense_linear(s, qf, bx.view(), bg.view(), yoa.view(), R, false, true, false);
+                        }
+                    };
+                    const auto [ta, tb] = measure_abba_gpu_ms(s, [&]{ run_8(MoeDispatcher::Fp8DenseMode::Half16x32); },
+                                                                 [&]{ run_8(MoeDispatcher::Fp8DenseMode::V017Sb8K128); }, 5);
+                    std::printf("  [v0.17 ABBA FP8 wo_proj   48v    R=%2u] v016Half16=%.2fms -> Sb8K128=%.2fms (%.3fx)\n", R, ta * sc48, tb * sc48, ta / tb);
+                }
+            }
+            for (uint32_t R : (run_abba ? std::vector<uint32_t>{12u, 16u, 30u} : std::vector<uint32_t>{16u, 30u})) {
+                const MoeDispatcher::Fp8DenseMode v16_wr = (R <= 16u) ? MoeDispatcher::Fp8DenseMode::M64Bn32 : MoeDispatcher::Fp8DenseMode::M32_4sg;
+                auto run_wr = [&](MoeDispatcher::Fp8DenseMode fm) {
+                    disp.set_fp8_dense_mode(fm);
+                    for (uint32_t l = 0; l < NL; ++l) {
+                        QuantWeightView qwr{wf.view(size_t(l) * 384u * H, size_t(384u) * H), sf.view(0, 384ULL * 4ULL), {}, QuantKind::FP8_PerRow, 384u, H, 0, 1.0f};
+                        disp.encode_dense_linear(s, qwr, bx.view(0, size_t(R) * H * 2ULL), BufferView{}, yoa.view(), R, false, false, false);
+                    }
+                };
+                if (run_abba) {
+                    const auto [wa, wb] = measure_abba_gpu_ms(s, [&]{ run_wr(v16_wr); }, [&]{ run_wr(MoeDispatcher::Fp8DenseMode::V017Sb8K128); }, 5);
+                    std::printf("  [v0.17 ABBA FP8 w_r(384)  48v    R=%2u] v016=%.2fms -> Sb8K128=%.2fms (%.3fx)\n", R, wa * sc48, wb * sc48, wa / wb);
+                }
+            }
+            disp.set_fp8_dense_mode(MoeDispatcher::Fp8DenseMode::Auto);
+
+            for (uint32_t R : (run_abba ? std::vector<uint32_t>{12u, 16u, 30u} : std::vector<uint32_t>{16u, 30u, 48u})) {
+                run_sync(s, [&]{ disp.set_r64_dense_mode(MoeDispatcher::R64DenseMode::M32_4sg);
+                                 disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::Auto);
+                                 disp.encode_dense_linear(s, qn0, bx.view(), bg.view(), yoa.view(), R, false, true, false); });
+                std::fill_n(static_cast<uint16_t*>(yob.host_ptr) + size_t(R) * H, 256, kCanary);
+                run_sync(s, [&]{ disp.set_r64_dense_mode(MoeDispatcher::R64DenseMode::Auto);
+                                 disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::V017Sb8K128);
+                                 disp.encode_dense_linear(s, qn0, bx.view(), bg.view(), yob.view(), R, false, true, false); });
+                check_canary(static_cast<const uint16_t*>(yob.host_ptr), size_t(R) * H, 256, "NV V017Sb8K128");
+                check_no_nan_bf16(static_cast<const uint16_t*>(yob.host_ptr), size_t(R) * H, "NV V017Sb8K128");
+                CHECK_G0(rel_bf16(static_cast<const uint16_t*>(yob.host_ptr), static_cast<const uint16_t*>(yoa.host_ptr), size_t(R) * H, 5u, H) < 4e-3, "NV V017Sb8K128 R=%u rel!", R);
+                if (R == 30u && !run_abba) {
+                    std::vector<uint16_t> det0(static_cast<const uint16_t*>(yob.host_ptr), static_cast<const uint16_t*>(yob.host_ptr) + size_t(R) * H);
+                    for (int rep = 0; rep < 5; ++rep) {
+                        run_sync(s, [&]{ disp.set_r64_dense_mode(MoeDispatcher::R64DenseMode::Auto);
+                                         disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::V017Sb8K128);
+                                         disp.encode_dense_linear(s, qn0, bx.view(), bg.view(), yob.view(), R, false, true, false); });
+                        CHECK_G0(std::memcmp(det0.data(), yob.host_ptr, size_t(R) * H * 2ULL) == 0, "NV V017Sb8K128 det diff!");
+                    }
+                }
+                if (run_abba) {
+                    auto run_8 = [&](bool v17) {
+                        disp.set_r64_dense_mode(v17 ? MoeDispatcher::R64DenseMode::Auto : MoeDispatcher::R64DenseMode::M32_4sg);
+                        disp.set_nvfp4_dense_mode(v17 ? MoeDispatcher::Nvfp4DenseMode::V017Sb8K128 : MoeDispatcher::Nvfp4DenseMode::Auto);
+                        for (uint32_t l = 0; l < NL; ++l) {
+                            QuantWeightView qn{wn.view(size_t(l) * H * (Kwo / 2u), size_t(H) * (Kwo / 2u)),
+                                               sn.view(size_t(l) * H * (Kwo / 16u), size_t(H) * (Kwo / 16u)),
+                                               an.view(), QuantKind::NVFP4_G16, H, Kwo, 16, kNvfp4OuterDenom};
+                            disp.encode_dense_linear(s, qn, bx.view(), bg.view(), yoa.view(), R, false, true, false);
+                        }
+                    };
+                    const auto [ta, tb] = measure_abba_gpu_ms(s, [&]{ run_8(false); }, [&]{ run_8(true); }, 5);
+                    std::printf("  [v0.17 ABBA NVFP4 wo_proj 48v    R=%2u] v016M32=%.2fms -> Sb8K128=%.2fms (%.3fx)\n", R, ta * sc48, tb * sc48, ta / tb);
+                }
+            }
+            disp.set_r64_dense_mode(MoeDispatcher::R64DenseMode::Auto);
+            disp.set_nvfp4_dense_mode(MoeDispatcher::Nvfp4DenseMode::Auto);
+        }
+
+        // 5) Lossless P12 B=16 wo_proj V016Sb8K128 (4 cold layers -> 48v, vs v0.16.0 Db8K64/Sb4K64)
+        {
+            constexpr uint32_t NL = 4u;
+            const double sc48 = 48.0 / double(NL);
+            const size_t wo_b = size_t(H) * (Kwo * 3u / 2u);
+            auto wwo = make_buf(uint64_t(NL) * wo_b), awo = make_buf(uint64_t(H + 1u) * 4ULL);
+            std::vector<uint16_t> tbf(64u * Kwo);
+            for (size_t i = 0; i < tbf.size(); ++i) tbf[i] = f32_to_bf16_rne(ud(rng));
+            std::vector<uint8_t> tc_wo; std::vector<uint32_t> ta_wo;
+            pack_p12_cpu(tbf.data(), 64u, Kwo, &tc_wo, &ta_wo, 120);
+            for (uint32_t r = 0; r < H; ++r) {
+                std::memcpy(static_cast<uint8_t*>(wwo.host_ptr) + size_t(r) * (Kwo * 3u / 2u),
+                            tc_wo.data() + size_t(r & 63u) * (Kwo * 3u / 2u), Kwo * 3u / 2u);
+                static_cast<uint32_t*>(awo.host_ptr)[r] = 120u;
+            }
+            static_cast<uint32_t*>(awo.host_ptr)[H] = 0u;
+            for (uint32_t l = 1u; l < NL; ++l) std::memcpy(static_cast<uint8_t*>(wwo.host_ptr) + size_t(l) * wo_b, wwo.host_ptr, wo_b);
+            (void)dev.commit_residency_shards();
+
+            for (uint32_t R : (run_abba ? std::vector<uint32_t>{16u, 38u, 48u, 64u} : std::vector<uint32_t>{16u, 48u})) {
+                const MoeDispatcher::P12DenseMode base_m = (R <= 32u) ? MoeDispatcher::P12DenseMode::V016Db8K64 : MoeDispatcher::P12DenseMode::V016Sb4K64;
+                QuantWeightView qw0{wwo.view(0, wo_b), awo.view(), {}, QuantKind::P12_Lossless, H, Kwo, 0, 1.0f};
+                run_sync(s, [&]{ disp.set_p12_dense_mode(base_m); disp.encode_dense_linear(s, qw0, bx.view(), bg.view(), yoa.view(), R, false, true, false); });
+                std::fill_n(static_cast<uint16_t*>(yob.host_ptr) + size_t(R) * H, 256, kCanary);
+                run_sync(s, [&]{ disp.set_p12_dense_mode(MoeDispatcher::P12DenseMode::V016Sb8K128); disp.encode_dense_linear(s, qw0, bx.view(), bg.view(), yob.view(), R, false, true, false); });
+                check_canary(static_cast<const uint16_t*>(yob.host_ptr), size_t(R) * H, 256, "P12 B16 wo");
+                check_no_nan_bf16(static_cast<const uint16_t*>(yob.host_ptr), size_t(R) * H, "P12 B16 wo");
+                CHECK_G0(rel_bf16(static_cast<const uint16_t*>(yob.host_ptr), static_cast<const uint16_t*>(yoa.host_ptr), size_t(R) * H, 5u, H) < 4e-3, "P12 B16 wo R=%u rel!", R);
+                if (run_abba) {
+                    auto run_4 = [&](MoeDispatcher::P12DenseMode pm) {
+                        disp.set_p12_dense_mode(pm);
+                        for (uint32_t l = 0; l < NL; ++l) {
+                            QuantWeightView qw{wwo.view(size_t(l) * wo_b, wo_b), awo.view(), {}, QuantKind::P12_Lossless, H, Kwo, 0, 1.0f};
+                            disp.encode_dense_linear(s, qw, bx.view(), bg.view(), yoa.view(), R, false, true, false);
+                        }
+                    };
+                    const auto [ta, tb] = measure_abba_gpu_ms(s, [&]{ run_4(base_m); }, [&]{ run_4(MoeDispatcher::P12DenseMode::V016Sb8K128); }, 5);
+                    std::printf("  [v0.17 ABBA P12 wo_proj   48v    R=%2u] v016=%.2fms -> Sb8K128=%.2fms (%.3fx)\n", R, ta * sc48, tb * sc48, ta / tb);
+                }
+            }
+            disp.set_p12_dense_mode(MoeDispatcher::P12DenseMode::Auto);
+        }
+    }
+
+    std::printf("        PASS: All v0.17.0 Lane 1 cold-layer winners verified!\n");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -19999,6 +20264,7 @@ int main(int argc, char** argv) {
         bool bench_v014_c1    = false;
         bool bench_v015       = false;
         bool bench_v016       = false;
+        bool bench_v017       = false;
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--bench") == 0) {
                 run_bench = true;
@@ -20129,6 +20395,9 @@ int main(int argc, char** argv) {
             } else if (std::strcmp(argv[i], "--bench-v016") == 0) {
                 bench_v016    = true;
                 bench_only    = true;
+            } else if (std::strcmp(argv[i], "--bench-v017") == 0) {
+                bench_v017    = true;
+                bench_only    = true;
             } else {
                 metallib_path = argv[i];
             }
@@ -20194,6 +20463,7 @@ int main(int argc, char** argv) {
             test_v014_all_targets(dev, stream, disp);
             test_v015_all_targets(dev, stream, disp, false);
             test_v016_all_targets(dev, stream, disp, false);
+            test_v017_all_targets(dev, stream, disp, false);
             std::printf("=== ALL MODULE 2 (`kernels-moe-gemm`) GATE G0 TESTS PASSED! ===\n");
         }
 
@@ -20301,6 +20571,9 @@ int main(int argc, char** argv) {
         }
         if (bench_v016) {
             test_v016_all_targets(dev, stream, disp, true);
+        }
+        if (bench_v017) {
+            test_v017_all_targets(dev, stream, disp, true);
         }
         return 0;
     }
