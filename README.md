@@ -16,7 +16,7 @@ Zero Python, zero MLX, and zero garbage collection in the serving hot path — e
 
 ### Head-to-Head Engine Comparison (Nov 29–Dec 3, 2026 · Same Machine · 64K BF16 KV)
 
-All five engines were benchmarked on the **same Apple M5 Max (18-Core CPU / 40-Core GPU NAX / 128 GB Unified Memory)** with **64K BF16 KV cache** (`32 KiB/token`: `512 MiB` @ 16K, `2.0 GiB` @ 64K), 45–90s idle thermal cooldowns, `macmon` clock telemetry, and identical streamed OpenAI HTTP workloads (`128..16K` nonce-prefixed cold prompts × 256 output tokens × 3 reps + warmup, `c=4` & `c=16` concurrent streams, plus pinned 25-problem `GSM8K` real-prompt decode & accuracy). Every engine ran its latest release and fastest supported native speculative decoder on `inkling2_loop`:
+All six engines were benchmarked on the **same Apple M5 Max (18-Core CPU / 40-Core GPU NAX / 128 GB Unified Memory)** with **64K BF16 KV cache** (`32 KiB/token`: `512 MiB` @ 16K, `2.0 GiB` @ 64K; Splash ran its default `1,010,000` ctx + `int8` KV + `--verify-rows auto`), 45–90s idle thermal cooldowns, `macmon` clock telemetry, and identical streamed OpenAI HTTP workloads (`128..16K` nonce-prefixed cold prompts × 256 output tokens × 3 reps + warmup, `c=4` & `c=16` concurrent streams, plus pinned 25-problem `GSM8K` real-prompt decode & accuracy). Every engine ran its latest release and fastest supported native speculative decoder on `inkling2_loop`:
 
 | Engine (Version · Weights · Spec) | Size | `GSM8K-25` Decode *(Score · TTFT)* | Sweep Decode `128 / 1K / 4K / 16K` *(Peak)* | Cold Prefill `1K / 4K / 16K` *(Marg)* | `c=4` / `c=16` Agg |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -24,6 +24,7 @@ All five engines were benchmarked on the **same Apple M5 Max (18-Core CPU / 40-C
 | `MTPLX v2.13.3` *(Opt Speed · DSpark)* | `17.2 GB` | `107.4 tok/s` *(`96%` · `0.43 s`)* | `78.8 / 81.1 / 88.0 / 74.9` *(`145.6`)* | `1,559 / 2,072 / 2,213` *(`2,329`)* | `66.3 / 68.3 tok/s` |
 | `mlx-serve v26.11.4` *(oQ4e · DSpark)* | `16.9 GB` | `105.0 tok/s` *(`96%` · `0.45 s`)* | `98.1 / 81.2 / 60.8 / 48.4` *(`172.4`)* | `2,548 / 3,084 / 1,774` *(`4,265`)* | `82.5 / 121.4 tok/s` |
 | `oMLX v0.8.4` *(oQ4e · DSpark)* | `16.9 GB` | `107.2 tok/s` *(`96%` · `0.37 s`)* | `97.4 / 77.8 / 91.3 / 77.0` *(`142.9`)* | `2,063 / 2,389 / 2,470` *(`3,068`)* | `77.5 / 131.9 tok/s` |
+| `Splash v1.7.5` *(UD-Q4_K_M · DFlash2 · int8 KV · 1M ctx)* | `16.6 GB` | `161.2 tok/s` *(`96%` · `0.30 s`)* | `137.9 / 134.7 / 127.1 / 134.2` *(`350.7` / `445.8` max)* | `2,766 / 2,583 / 2,292` *(`3,514`)* | `177.8 / 164.2 tok/s` |
 | **Dynamo `exl3` `v0.6.0`** *(2.49 bpw · `R≤64` NAX + Zero-KV Attn)*¶ | **`9.69 GB`** | `118.4 tok/s` *(`96%` · `0.28 s`)* | `112.6 / 96.9 / 102.2 / 81.7` *(`163.1`)* | `2,971 / 3,210 / 2,696` *(`4,607`)*¶ | `120.7 / 208.9 tok/s`¶ |
 | **Dynamo `exl3` `v0.7.0`** *(2.49 bpw · Fast-Math EXL3 NAX + Intra-TG GQA-3)*★ | **`9.69 GB`** | `132.4 tok/s` *(`96%` · `0.20 s`)* | `108.0 / 110.7 / 98.8 / 91.0` *(`171.4`)* | `3,203 / 3,865 / 3,539` *(**`5,262`**)*★ | `141.2 / 253.6 tok/s`★ |
 | **Dynamo `exl3` `v0.8.0`** *(2.49 bpw · 8-SG UnionOpt + Hybrid Reg-GEMV/NAX)*✦ | **`9.69 GB`** | **`153.8 tok/s`** *(`96%` · **`0.20 s`**)* | `127.3 /` **`118.5`** `/ 108.2 / 94.6` *(`197.7`)* | `3,425 / 3,826 / 3,556` *(`4,717`)*✦ | **`201.3`** `/` **`315.1 tok/s`**✦ |
