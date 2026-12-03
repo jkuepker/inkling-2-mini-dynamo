@@ -6,6 +6,7 @@
 #include "kv_pool_views.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #if defined(__APPLE__)
 #include <dispatch/dispatch.h>
@@ -258,7 +259,92 @@ Status capture_leaf_ring_snapshot(const SequenceKVState& slot,
     };
 
 #if defined(__APPLE__)
-    if (v010_snap_opt_enabled() && total_bytes >= (4ULL * 1024 * 1024)) {
+    const char* no_v017_http_env = std::getenv("DYNAMO_NO_V017_HTTP_OPT");
+    const bool  use_v017_snap    = v010_snap_opt_enabled() &&
+                                   !(no_v017_http_env != nullptr && no_v017_http_env[0] != '\0' &&
+                                     std::strcmp(no_v017_http_env, "0") != 0);
+    if (use_v017_snap && total_bytes >= (4ULL * 1024 * 1024)) {
+        // v0.17.0: Balanced 16-worker USER_INTERACTIVE fan-out across 80 (visit, half-plane) SWA slices,
+        // 48 conv visits (3/worker), evenly split DSpark L1/local planes, and full_hot_bf16 slices.
+        constexpr size_t kWorkers = 16u;
+        auto copy_swa_chunk = [&](size_t w) noexcept {
+            if (swa_bytes == 0 || slot.swa_kv_rings.host_ptr == nullptr) return;
+            const auto* src_swa = static_cast<const uint8_t*>(slot.swa_kv_rings.host_ptr);
+            uint8_t*    dst_swa = dst_base;
+            // Split 40 local visits x 2 halves (4 heads each) = 80 balanced chunks -> exact 5 chunks/worker!
+            const uint32_t c_beg = static_cast<uint32_t>(w) * 5u;
+            const uint32_t c_end = c_beg + 5u;
+            for (uint32_t cid = c_beg; cid < c_end; ++cid) {
+                const uint32_t lv    = cid >> 1u;
+                const uint32_t h_beg = (cid & 1u) * (kNumKVHeads / 2u);
+                const uint32_t h_end = h_beg + (kNumKVHeads / 2u);
+                const uint8_t* s_v   = src_swa + static_cast<uint64_t>(lv) * src_visit_bytes;
+                uint8_t*       d_v   = dst_swa + static_cast<uint64_t>(lv) * dst_visit_bytes;
+                if (contiguous_plane) {
+                    const uint64_t half_b = dst_visit_bytes >> 1u;
+                    const uint64_t off_b  = (cid & 1u) ? half_b : 0ULL;
+                    const uint64_t len_b  = (cid & 1u) ? (dst_visit_bytes - half_b) : half_b;
+                    std::memcpy(d_v + off_b, s_v + off_b, static_cast<size_t>(len_b));
+                    continue;
+                }
+                for (int p = 0; p < 4; ++p) {
+                    if (plane_tok_bytes[p] == 0) continue;
+                    const uint64_t head_row_bytes = plane_tok_bytes[p] / kNumKVHeads;
+                    for (uint32_t kvh = h_beg; kvh < h_end; ++kvh) {
+                        unroll_ring_2d(s_v + static_cast<uint64_t>(kvh) * geom.swa_ring_cap * head_row_bytes,
+                                       geom.swa_ring_cap,
+                                       prompt_len,
+                                       swa_rows,
+                                       head_row_bytes,
+                                       d_v + static_cast<uint64_t>(kvh) * swa_rows * head_row_bytes);
+                    }
+                    s_v += static_cast<uint64_t>(geom.swa_ring_cap) * plane_tok_bytes[p];
+                    d_v += static_cast<uint64_t>(swa_rows) * plane_tok_bytes[p];
+                }
+            }
+        };
+        auto copy_dspark_chunk = [&](size_t w) noexcept {
+            if (dspark_bytes == 0 || slot.dspark_kv_rings.host_ptr == nullptr ||
+                slot.dspark_f_rnn_ring.host_ptr == nullptr) {
+                return;
+            }
+            if (w < 4u) {
+                copy_dspark_part(static_cast<uint32_t>(w));
+            } else if (w == 4u) {
+                copy_dspark_part(6u);
+            }
+            if (dspark_l1_rows > 0u) {
+                constexpr uint64_t kDsparkRowBytes = kKVDim * sizeof(uint16_t);
+                uint8_t* dst_dsp = dst_base + swa_bytes + conv_bytes;
+                const uint64_t l1_bytes = static_cast<uint64_t>(dspark_l1_rows) * kDsparkRowBytes;
+                const uint64_t chunk    = l1_bytes / kWorkers;
+                const uint64_t beg      = static_cast<uint64_t>(w) * chunk;
+                const uint64_t end      = (w + 1u == kWorkers) ? l1_bytes : (beg + chunk);
+                if (end > beg) {
+                    uint8_t* dst_l1_k = dst_dsp + 4ULL * dspark_local_rows * kDsparkRowBytes;
+                    uint8_t* dst_l1_v = dst_dsp + (4ULL * dspark_local_rows + dspark_l1_rows) * kDsparkRowBytes;
+                    std::memcpy(dst_l1_k + beg, static_cast<const uint8_t*>(dv.kv_k[1].host_ptr) + beg, static_cast<size_t>(end - beg));
+                    std::memcpy(dst_l1_v + beg, static_cast<const uint8_t*>(dv.kv_v[1].host_ptr) + beg, static_cast<size_t>(end - beg));
+                }
+            }
+        };
+        struct ParallelCtx17 {
+            decltype(copy_swa_chunk)*    swa_fn;
+            decltype(copy_conv_range)*   conv_fn;
+            decltype(copy_dspark_chunk)* dsp_fn;
+            decltype(copy_hot_slice)*    hot_fn;
+        } pctx{&copy_swa_chunk, &copy_conv_range, &copy_dspark_chunk, &copy_hot_slice};
+        dispatch_apply_f(kWorkers, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), &pctx,
+                         [](void* raw, size_t w) {
+                             auto* c = static_cast<ParallelCtx17*>(raw);
+                             (*c->swa_fn)(w);
+                             const uint32_t cb = static_cast<uint32_t>(w) * 3u;
+                             const uint32_t ce = std::min<uint32_t>(kNumVisits, cb + 3u);
+                             (*c->conv_fn)(cb, ce);
+                             (*c->dsp_fn)(w);
+                             (*c->hot_fn)(w, kWorkers);
+                         });
+    } else if (v010_snap_opt_enabled() && total_bytes >= (4ULL * 1024 * 1024)) {
         // Single 10-worker GCD parallel fan-out across SWA (4 visits/w), Conv (4-5 visits/w),
         // DSpark planes (w=0..6), and full_hot_bf16 (1/10 slice/w) to saturate M5 Max P-core UMEM BW.
         constexpr size_t kWorkers = 10u;

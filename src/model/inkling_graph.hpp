@@ -328,7 +328,8 @@ public:
                                     uint32_t* out_draft_ks,
                                     std::function<void()> on_gpu_in_flight = nullptr,
                                     const float* per_stream_temps = nullptr,
-                                    const uint64_t* per_stream_seeds = nullptr);
+                                    const uint64_t* per_stream_seeds = nullptr,
+                                    float* out_draft_cums = nullptr);
 
     void reset_dflash_slot(uint32_t slot_idx, uint32_t valid_pos_lo = 0u) noexcept;
 
@@ -548,6 +549,9 @@ private:
     MetalPipeline pl_v016_mix_route_part_slim_u4_;
     // v0.16.0 Packed Prefill looped MixRoute strict 0-bit-diff pipeline
     MetalPipeline pl_v016_pk_loop_full_route_msgu_;
+    // v0.17.0 Fast-Batch R=25..64 (B=16) Left-Only NAX Down (`DYNAMO_NO_V017_BATCH_OPT=1`)
+    MetalPipeline pl_v017_loop_down_nax_sk_left_bf16_m32_;
+    MetalPipeline pl_v017_loop_down_nax_sk_left_bf16_m64_;
     MetalBuffer   ctrl_bf16_buf_;
     struct CachedCtrlViews {
         QuantWeightView down;
@@ -568,6 +572,7 @@ private:
     bool          has_v014_batch_opt_         = false;
     bool          has_v015_batch_opt_         = false;
     bool          has_v016_batch_opt_         = false;
+    bool          has_v017_batch_opt_         = false;
     bool          has_ctrl_bf16_cache_        = false;
     bool          has_batch_v010_opt_         = false;
     bool          has_batch_loop_fused_norm_  = false;

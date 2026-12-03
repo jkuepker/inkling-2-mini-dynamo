@@ -140,9 +140,9 @@ struct DFlashTreePlan {
 class DFlash2Drafter {
 public:
     static constexpr uint32_t kMaxLayers     = 8;
-    static constexpr uint32_t kMaxBlockRows  = 64; // anchor + draft tokens across solo K<=15 or B<=16 (M_tot<=64)
+    static constexpr uint32_t kMaxBlockRows  = 96; // anchor + draft tokens across solo K<=15 or B<=16 K<=5 (M_tot<=96)
     static constexpr uint32_t kMaxLargeIngestRows = 4864; // v0.15.0 batched large-prompt ingest cap (c=16 waves!)
-    static constexpr uint32_t kKvRingCap     = 2112; // >= sliding_window(2048) + kMaxBlockRows(64)
+    static constexpr uint32_t kKvRingCap     = 2176; // >= sliding_window(2048) + kMaxBlockRows(96), 64-aligned
     static constexpr uint32_t kTop16Chunks   = 64;
     static constexpr uint32_t kMaxSplits     = 16;
 
@@ -240,6 +240,9 @@ public:
     bool       has_compact_taps() const noexcept { return has_compact_taps_; }
     BufferView cand_ids_view()  const noexcept { return scratch_cand_ids_.view(); }
     BufferView cand_probs_view()const noexcept { return scratch_cand_probs_.view(); }
+    const float* last_draft_cums() const noexcept {
+        return static_cast<const float*>(scratch_draft_cum_.host_ptr);
+    }
     BufferView tree_out_view()  const noexcept { return scratch_tree_out_.view(); }
     BufferView tree_cand_ids_view()   const noexcept { return scratch_tree_cand_ids_.view(); }
     BufferView tree_cand_probs_view() const noexcept { return scratch_tree_cand_probs_.view(); }
@@ -332,6 +335,8 @@ private:
     bool             min_k_env_set_ = false;
     bool             tau_env_set_   = false;
     bool             cut_env_set_   = false;
+    bool             b16_tau_env_set_ = false;
+    bool             b16_cut_env_set_ = false;
     WeightTier       target_weight_tier_ = WeightTier::Native;
 
     // Weights
@@ -528,6 +533,18 @@ private:
     MetalPipeline pl_v016_pcn_ss_nvfp4_simt_m8_lg8_u4_;
     MetalPipeline pl_v016_unembed_fp8_simt_m8_1r_u4_;
     bool          has_v016_df_opt_ = false;
+    // v0.17.0 Dynamic B=4..16 DFlash2 batch spec (M_tot <= 96, K <= 5, F_{s-1} cum_conf export & 1x-weight 6-SG M=96!)
+    MetalPipeline pl_v017_pcn_ss_nvfp4_m64_bn32_;
+    MetalPipeline pl_v017_linear_nvfp4_m96_6sg_;
+    MetalPipeline pl_v017_swiglu_nvfp4_m96_6sg_;
+    MetalPipeline pl_v017_unembed_fp8_nax_direct_m96_6sg_;
+    MetalPipeline pl_v017_top16_s2_remap_cand_batch_;
+    bool          has_v017_batch_spec_ = false;
+    // v0.17.0 Sub-1.0ms DFlash2 M<=8 Kernels (`DYNAMO_NO_V017_DFLASH_OPT=1`)
+    MetalPipeline pl_v017_attn_simt_gqa4_m8_half_;
+    MetalPipeline pl_v017_pcn_ss_nvfp4_simt_m8_lg8_u4_;
+    MetalPipeline pl_v017_unembed_fp8_simt_m8_1r_u4_;
+    bool          has_v017_df_opt_ = false;
     MetalPipeline pl_v015_ln_kp_int8_8sg_bk768_;
     MetalPipeline pl_v015_pcn_ss_nvfp4_h64_m32_bn32_;
     MetalPipeline pl_v015_swiglu_nvfp4_m32_k2_;
@@ -645,6 +662,7 @@ private:
     MetalBuffer scratch_tree_cand_ids_;  // [16, 16] I32
     MetalBuffer scratch_tree_cand_probs_;// [16, 16] F32
     MetalBuffer scratch_anchor_id_;      // [1] I32
+    MetalBuffer scratch_draft_cum_;      // [16, 16] F32 (F_{s-1}-measurable running cum_conf per stream/step)
 };
 
 } // namespace dynamo
