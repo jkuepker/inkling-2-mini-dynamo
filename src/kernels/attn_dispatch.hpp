@@ -538,6 +538,8 @@ public:
     bool v017_loop_collapse_opt_enabled() const noexcept { return v017_loop_collapse_opt_; }
     void set_v017_prefill_opt_enabled(bool en) noexcept { v017_prefill_opt_ = en; }
     bool v017_prefill_opt_enabled() const noexcept { return v017_prefill_opt_; }
+    void set_v018_prefill_opt_enabled(bool en) noexcept { v018_prefill_opt_ = en; }
+    bool v018_prefill_opt_enabled() const noexcept { return v018_prefill_opt_; }
 
 private:
     BufferView safe_view(const BufferView& v) const noexcept {
@@ -1059,6 +1061,7 @@ private:
     bool     v017_attn_batch_opt_       = true;
     bool     v017_loop_collapse_opt_    = true;
     bool     v017_prefill_opt_          = true;
+    bool     v018_prefill_opt_          = true;
 };
 
 } // namespace dynamo

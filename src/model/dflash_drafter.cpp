@@ -4271,15 +4271,17 @@ void DFlash2Drafter::encode_draft_batched_impl(MetalCommandStream& s,
         const float t0 = p.use_per_stream_sampling ? p.stream_temp[0] : p.temperature;
         const char* no_spec_env = std::getenv("DYNAMO_NO_V016_SPEC_OPT");
         const bool  v016_spec   = !(no_spec_env != nullptr && no_spec_env[0] != '\0' && std::strcmp(no_spec_env, "0") != 0);
+        const char* no_v018_c1_env = std::getenv("DYNAMO_NO_V018_C1_SPEC");
+        const bool  v018_c1_spec   = !(no_v018_c1_env != nullptr && no_v018_c1_env[0] != '\0' && std::strcmp(no_v018_c1_env, "0") != 0);
         if (v016_spec && t0 == 0.0f) {
             if (!min_k_env_set_) eff_c1_mink = 0u;
             if (target_weight_tier_ == WeightTier::Turbo) {
                 if (!tau_env_set_) eff_c1_tau = 0.60f;
                 if (!cut_env_set_) eff_c1_cut = 0.45f;
-            } else if (v017_spec_on && target_weight_tier_ == WeightTier::P12) {
+            } else if (!v018_c1_spec && v017_spec_on && target_weight_tier_ == WeightTier::P12) {
                 if (!tau_env_set_) eff_c1_tau = 0.55f;
                 if (!cut_env_set_) eff_c1_cut = 0.40f;
-            } else if (v017_spec_on && target_weight_tier_ == WeightTier::EXL3) {
+            } else if (!v018_c1_spec && v017_spec_on && target_weight_tier_ == WeightTier::EXL3) {
                 if (!tau_env_set_) eff_c1_tau = 0.70f;
                 if (!cut_env_set_) eff_c1_cut = 0.55f;
             }

@@ -852,6 +852,7 @@ Status AttnDispatcher::init(MetalDevice& device) {
     if (std::getenv("DYNAMO_NO_V017_ATTN_BATCH") != nullptr) v017_attn_batch_opt_ = false;
     if (std::getenv("DYNAMO_NO_V017_LOOP_COLLAPSE") != nullptr) v017_loop_collapse_opt_ = false;
     if (std::getenv("DYNAMO_NO_V017_PREFILL_OPT") != nullptr) v017_prefill_opt_ = false;
+    if (std::getenv("DYNAMO_NO_V018_PREFILL_OPT") != nullptr) v018_prefill_opt_ = false;
 
     return Status::Ok();
 }
@@ -4406,6 +4407,7 @@ void AttnDispatcher::encode_attn_prefill_nax(MetalCommandStream& s, const AttnPr
             k_proc, v_proc, safe_view(p.out_gated),
         };
         const bool use_v17_dir = v17_pf_en;
+        const bool use_v17_swa = use_v17_dir && !v018_prefill_opt_;
         const MetalPipeline& pl = use_v013_full_f32
                                       ? (v014_prefill_opt_ ? pso_prefill_full_v14_f32_ : pso_prefill_full_f32_s6_v13_)
                                       : (use_v070_full_fp16
@@ -4413,7 +4415,7 @@ void AttnDispatcher::encode_attn_prefill_nax(MetalCommandStream& s, const AttnPr
                                                             : (v014_prefill_opt_ ? pso_prefill_full_v14_shuf_
                                                                                  : (v011_prefill_opt_ ? pso_prefill_full_fp16_s6_v11_ : pso_prefill_full_fp16_s6_)))
                                              : ((v070_swa_mode_ == 0)
-                                                    ? (use_v17_dir ? pso_prefill_swa_v17_str32_
+                                                    ? (use_v17_swa ? pso_prefill_swa_v17_str32_
                                                                    : (v014_prefill_opt_ ? pso_prefill_swa_v14_str32_
                                                                                         : (v011_prefill_opt_ ? pso_prefill_swa_fp16_f32_s6_v11_ : pso_prefill_swa_fp16_f32_s6_)))
                                                     : pso_prefill_swa_bf16_s6_));
@@ -4800,11 +4802,12 @@ void AttnDispatcher::encode_attn_prefill_nax_batch(MetalCommandStream& s, const 
             k_proc, v_proc, descs_view, qmap_view, safe_view(p.out_gated),
         };
         const bool use_v17_pk_dir = v17_pk_en;
+        const bool use_v17_pk_swa = use_v17_pk_dir && !v018_prefill_opt_;
         const MetalPipeline& pl = (use_v13_packed && is_full && any_pos0_gt_0)
             ? (v014_prefill_opt_ ? pso_prefill_full_batch_v14_f32_ : pso_prefill_full_batch_v13_f32_)
             : (is_full ? (use_v17_pk_dir ? pso_prefill_full_batch_v17_shuf_
                                          : (v014_prefill_opt_ ? pso_prefill_full_batch_v14_shuf_ : pso_prefill_full_batch_v12_))
-                       : (use_v17_pk_dir ? pso_prefill_swa_batch_v17_str32_
+                       : (use_v17_pk_swa ? pso_prefill_swa_batch_v17_str32_
                                          : (v014_prefill_opt_ ? pso_prefill_swa_batch_v14_str32_ : pso_prefill_swa_batch_v12_)));
         s.dispatch_threadgroups(pl, tot_qt, Hk, 1u, 192u, 1u, 1u, att_bufs, 10u, &ap, sizeof(ap));
     }

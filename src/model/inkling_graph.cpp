@@ -9252,16 +9252,26 @@ void InklingEngine::step_batched_spec_decode(std::vector<ActiveSequence>& active
         return -1;
     }();
 
-    // v0.6.0 / v0.17.0 DFlash2 row caps & dynamic per-stream budget (with mr2/mr3/mr4/mr6_g3_batch, R<=64 NAX):
+    // v0.6.0 / v0.17.0 / v0.18.0 DFlash2 row caps & dynamic per-stream budget (with mr2/mr3/mr4/mr6_g3_batch, R<=64 NAX):
     //   B=2..4  -> 24 (B=4 -> K<=5, B=3 -> K<=7, B=2 -> K<=7..11)
-    //   B=5..16 -> v0.17.0 dynamic per-stream K<=4 (`max_stream_R<=5`) packed into `total_R <= 64`
-    //              using exact F_{s-1}-measurable forward-greedy `cum_conf` selection (rollback: `DYNAMO_NO_V017_BATCH_SPEC=1`)!
+    //   B=5..16 -> v0.18.0 dynamic per-stream K<=4 (`max_stream_R<=5`) packed into `total_R <= 48`
+    //              (stays inside single-pass LmHead48x32w3 + mr3/4 batch NAX + avoids diverged 64-expert MoE cliff;
+    //               rollback: `DYNAMO_NO_V018_B16_CAP=1` -> 64, `DYNAMO_NO_V017_BATCH_SPEC=1` -> v0.16 static cap)!
     const char* no_v017_bspec_env = std::getenv("DYNAMO_NO_V017_BATCH_SPEC");
     const bool  v017_batch_spec   = graph_->has_dflash() && (kBatchKOverride < 0) && !kRowCapEnv &&
                                     !(no_v017_bspec_env != nullptr && no_v017_bspec_env[0] != '\0' &&
                                       std::strcmp(no_v017_bspec_env, "0") != 0);
-    constexpr uint32_t kV017B16MaxK   = 4u;
-    constexpr uint32_t kV017B16RowCap = 64u;
+    const char* no_v018_cap_env   = std::getenv("DYNAMO_NO_V018_B16_CAP");
+    const bool  v018_b16_cap_on   = !(no_v018_cap_env != nullptr && no_v018_cap_env[0] != '\0' &&
+                                      std::strcmp(no_v018_cap_env, "0") != 0);
+    uint32_t kV017B16MaxK   = 4u;
+    uint32_t kV017B16RowCap = v018_b16_cap_on ? 48u : 64u;
+    if (const char* s = std::getenv("DYNAMO_V018_B16_MAX_K"); s != nullptr && s[0] != '\0') {
+        kV017B16MaxK = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 1u, 5u);
+    }
+    if (const char* s = std::getenv("DYNAMO_V018_B16_ROW_CAP"); s != nullptr && s[0] != '\0') {
+        kV017B16RowCap = std::clamp<uint32_t>(static_cast<uint32_t>(std::strtoul(s, nullptr, 10)), 8u, 64u);
+    }
     uint32_t dflash_row_cap = kBatchRowCap;
     if (!kRowCapEnv && graph_->has_dflash()) {
         if (B <= 4u)              dflash_row_cap = 24u;
