@@ -22052,6 +22052,233 @@ void run_bench_v017(std::mt19937& rng, MetalDevice& dev, MetalCommandStream& str
     disp.set_v017_prefill_opt_enabled(orig_p);
 }
 
+// ============================================================================
+// 1M (1,048,576) Context Full-Attention GPU Needle-in-a-Haystack + Split-K Test
+// Tests BOTH BF16 and WHT-Q4 Full decode at pos0 = 1,048,570 (4,096 pages,
+// 547-586 split-K chunks!) with planted needles at pos=500,000 and pos=1,000,000.
+// ============================================================================
+bool test_1m_context_needle(std::mt19937& /*rng*/, MetalDevice& dev, MetalCommandStream& strm, AttnDispatcher& disp) {
+    std::printf("\n--- 1M Context (pos0=1,048,570) Full-Attention Needle-in-a-Haystack (BF16 + WHT-Q4) ---\n");
+    const uint32_t H = 24u, Hk = 8u, Dh = 128u, d_rel = 16u, E_rel = 1024u, page_tok = 256u;
+    const uint32_t pos0 = 1048570u;
+    const uint32_t n_logical_pages = 4096u; // 4096 * 256 = 1,048,576 tokens
+    const uint32_t n_phys_pages    = 4u;    // 0=haystack, 1=needle@500k, 2=needle@1M, 3=tail page 4095
+    const uint32_t pos_n1 = 500000u;        // page 1953, tok 32 (targeted by kvh 0..3 / qh 0..11)
+    const uint32_t pos_n2 = 1000000u;       // page 3906, tok 64 (targeted by kvh 4..7 / qh 12..23)
+
+    auto wht128_local = [](float x[128]) {
+        for (uint32_t len = 1u; len < 128u; len <<= 1u) {
+            for (uint32_t i = 0u; i < 128u; i += (len << 1u)) {
+                for (uint32_t j = 0u; j < len; ++j) {
+                    const float u = x[i + j], v = x[i + len + j];
+                    x[i + j] = u + v;
+                    x[i + len + j] = u - v;
+                }
+            }
+        }
+        const float inv = 1.0f / std::sqrt(128.0f);
+        for (uint32_t i = 0u; i < 128u; ++i) x[i] *= inv;
+    };
+
+    // Build deterministic unit key directions and distinct value signatures for Needle 1 & Needle 2
+    std::vector<float> k_dir1(Dh), k_dir2(Dh), v_sig1(Dh), v_sig2(Dh);
+    for (uint32_t d = 0; d < Dh; ++d) {
+        k_dir1[d] = ((d & 1u) == 0u ? 1.0f : -1.0f) / std::sqrt(float(Dh));
+        k_dir2[d] = (((d >> 1u) & 1u) == 0u ? 1.0f : -1.0f) / std::sqrt(float(Dh));
+        v_sig1[d] = 0.75f * std::sin(0.17f * float(d) + 0.3f);
+        v_sig2[d] = 0.75f * std::cos(0.23f * float(d) - 0.5f);
+    }
+
+    // Logical -> physical page table (4,096 entries -> full 1M address space!)
+    std::vector<int32_t> ptable(n_logical_pages, 0);
+    ptable[pos_n1 / page_tok] = 1;
+    ptable[pos_n2 / page_tok] = 2;
+    ptable[pos0   / page_tok] = 3;
+
+    // Populate BF16 physical pages [4, Hk, 256, 128]
+    const uint64_t kv_elems = uint64_t(n_phys_pages) * Hk * page_tok * Dh;
+    std::vector<uint16_t> kp_bf16(kv_elems, 0u), vp_bf16(kv_elems, 0u);
+    auto fill_row_bf16 = [&](uint32_t pg, uint32_t kvh, uint32_t tok, const float* kf, const float* vf) {
+        const uint64_t base = ((uint64_t(pg) * Hk + kvh) * page_tok + tok) * Dh;
+        for (uint32_t d = 0; d < Dh; ++d) {
+            kp_bf16[base + d] = f2bf_u16(kf[d]);
+            vp_bf16[base + d] = f2bf_u16(vf[d]);
+        }
+    };
+    std::vector<float> k_hay1(Dh), k_hay2(Dh), k_n1(Dh), k_n2(Dh), v_zero(Dh, 0.0f);
+    for (uint32_t d = 0; d < Dh; ++d) {
+        k_hay1[d] = -4.0f * k_dir1[d];
+        k_hay2[d] = -4.0f * k_dir2[d];
+        k_n1[d]   = 28.0f * k_dir1[d];
+        k_n2[d]   = 28.0f * k_dir2[d];
+    }
+    for (uint32_t pg = 0; pg < n_phys_pages; ++pg) {
+        for (uint32_t kvh = 0; kvh < Hk; ++kvh) {
+            const float* kh = (kvh < 4u) ? k_hay1.data() : k_hay2.data();
+            for (uint32_t tok = 0; tok < page_tok; ++tok) {
+                fill_row_bf16(pg, kvh, tok, kh, v_zero.data());
+            }
+        }
+    }
+    for (uint32_t kvh = 0; kvh < 4u; ++kvh) {
+        fill_row_bf16(1u, kvh, pos_n1 % page_tok, k_n1.data(), v_sig1.data());
+    }
+    for (uint32_t kvh = 4u; kvh < 8u; ++kvh) {
+        fill_row_bf16(2u, kvh, pos_n2 % page_tok, k_n2.data(), v_sig2.data());
+    }
+
+    // Build matching WHT-Q4 physical pages (K: WHT128 + Q8_b16, V: Q4_b32)
+    const uint64_t n_rows = uint64_t(n_phys_pages) * Hk * page_tok;
+    std::vector<int8_t>   kp_q8(n_rows * Dh, 0);
+    std::vector<uint16_t> ksc_f16(n_rows * (Dh / 16u), 0u);
+    std::vector<uint8_t>  vp_q4(n_rows * (Dh / 2u), 0u);
+    std::vector<uint16_t> vsc_f16(n_rows * (Dh / 32u), 0u);
+    auto f32_to_f16_u16 = [](float x) -> uint16_t {
+        __fp16 h = static_cast<__fp16>(x);
+        uint16_t bits = 0;
+        std::memcpy(&bits, &h, 2);
+        return bits;
+    };
+    auto f16_to_f32 = [](uint16_t bits) -> float {
+        __fp16 h;
+        std::memcpy(&h, &bits, 2);
+        return static_cast<float>(h);
+    };
+    for (uint64_t row = 0; row < n_rows; ++row) {
+        float kw[128], vw[128];
+        for (uint32_t d = 0; d < Dh; ++d) {
+            kw[d] = bf2f(kp_bf16[row * Dh + d]);
+            vw[d] = bf2f(vp_bf16[row * Dh + d]);
+        }
+        wht128_local(kw);
+        for (uint32_t b = 0; b < 8u; ++b) {
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 16u; ++i) amax = std::max(amax, std::fabs(kw[b * 16u + i]));
+            const uint16_t s16 = f32_to_f16_u16(amax / 127.0f);
+            ksc_f16[row * 8u + b] = s16;
+            const float sf = f16_to_f32(s16);
+            const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+            for (uint32_t i = 0; i < 16u; ++i) {
+                const float q = std::clamp(std::rint(kw[b * 16u + i] * inv), -127.0f, 127.0f);
+                kp_q8[row * Dh + b * 16u + i] = static_cast<int8_t>(q);
+            }
+        }
+        for (uint32_t b = 0; b < 4u; ++b) {
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 32u; ++i) amax = std::max(amax, std::fabs(vw[b * 32u + i]));
+            const uint16_t s16 = f32_to_f16_u16(amax / 7.0f);
+            vsc_f16[row * 4u + b] = s16;
+            const float sf = f16_to_f32(s16);
+            const float inv = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+            for (uint32_t i = 0; i < 32u; i += 2u) {
+                const int q0 = static_cast<int>(std::clamp(std::rint(vw[b * 32u + i] * inv), -8.0f, 7.0f)) + 8;
+                const int q1 = static_cast<int>(std::clamp(std::rint(vw[b * 32u + i + 1u] * inv), -8.0f, 7.0f)) + 8;
+                vp_q4[row * 64u + b * 16u + (i >> 1u)] = static_cast<uint8_t>((q0 & 0xFu) | ((q1 & 0xFu) << 4u));
+            }
+        }
+    }
+
+    // Query & auxiliary inputs for R=4 (row 0 tested both as R=1 and R=4!)
+    const uint32_t Rmax = 4u;
+    std::vector<uint16_t> q_raw(Rmax * H * Dh, 0u);
+    for (uint32_t r = 0; r < Rmax; ++r) {
+        for (uint32_t h = 0; h < H; ++h) {
+            const float* kd = (h < 12u) ? k_dir1.data() : k_dir2.data();
+            for (uint32_t d = 0; d < Dh; ++d) {
+                q_raw[(r * H + h) * Dh + d] = f2bf_u16(kd[d]);
+            }
+        }
+    }
+    std::vector<uint16_t> r_raw(Rmax * H * d_rel, 0u);
+    std::vector<uint16_t> gate(Rmax * H * Dh, f2bf_u16(10.0f)); // sigmoid(10) ~ 0.999955
+    std::vector<uint16_t> sink(Rmax * H, f2bf_u16(-20.0f));
+    std::vector<uint16_t> k_raw(Rmax * Hk * Dh, 0u), v_raw(Rmax * Hk * Dh, 0u);
+    std::vector<uint16_t> ktaps(Rmax * Hk * 4u, 0u), vtaps(Rmax * Hk * 4u, 0u);
+    std::vector<uint16_t> kr_0(19u * Hk * Dh, 0u), vr_0(19u * Hk * Dh, 0u);
+    std::vector<uint16_t> q_sc(H, f2bf_u16(6.0f)), r_sc(H, f2bf_u16(1.0f));
+    std::vector<uint16_t> rproj(E_rel * d_rel, 0u), k_sw(Hk * 4u, 0u), v_sw(Hk * 4u, 0u);
+
+    MetalBuffer b_pt  = alloc_fill(dev, ptable);
+    MetalBuffer b_q   = alloc_fill(dev, q_raw), b_r = alloc_fill(dev, r_raw);
+    MetalBuffer b_g   = alloc_fill(dev, gate),  b_s = alloc_fill(dev, sink);
+    MetalBuffer b_k   = alloc_fill(dev, k_raw), b_v = alloc_fill(dev, v_raw);
+    MetalBuffer b_kt  = alloc_fill(dev, ktaps), b_vt = alloc_fill(dev, vtaps);
+    MetalBuffer b_kr  = alloc_fill(dev, kr_0),  b_vr = alloc_fill(dev, vr_0);
+    MetalBuffer b_qsc = alloc_fill(dev, q_sc),  b_rsc = alloc_fill(dev, r_sc);
+    MetalBuffer b_rpj = alloc_fill(dev, rproj), b_ksw = alloc_fill(dev, k_sw), b_vsw = alloc_fill(dev, v_sw);
+    MetalBuffer b_o1  = alloc_zero(dev, 1u * H * Dh * 2u);
+    MetalBuffer b_o4  = alloc_zero(dev, Rmax * H * Dh * 2u);
+
+    MetalBuffer b_kbf = alloc_fill(dev, kp_bf16), b_vbf = alloc_fill(dev, vp_bf16);
+    MetalBuffer b_kq8 = alloc_fill(dev, kp_q8),   b_vq4 = alloc_fill(dev, vp_q4);
+    MetalBuffer b_ksc = alloc_fill(dev, ksc_f16), b_vsc = alloc_fill(dev, vsc_f16);
+    MetalBuffer b_hot = alloc_zero(dev, 68u * 2u * Hk * Dh * 2u);
+
+    auto run_case = [&](const char* label, KVDtype dtype, float min_cos) -> bool {
+        auto run_r = [&](uint32_t R, MetalBuffer& out_b) {
+            std::memset(out_b.host_ptr, 0, out_b.size);
+            AttnDecodeFusedDispatch dt{};
+            dt.q_raw = b_q.view(0, size_t(R) * H * Dh * 2u);
+            dt.r_raw = b_r.view(0, size_t(R) * H * d_rel * 2u);
+            dt.gate  = b_g.view(0, size_t(R) * H * Dh * 2u);
+            dt.sink  = b_s.view(0, size_t(R) * H * 2u);
+            dt.k_raw = b_k.view(0, size_t(R) * Hk * Dh * 2u);
+            dt.v_raw = b_v.view(0, size_t(R) * Hk * Dh * 2u);
+            dt.k_taps = b_kt.view(0, size_t(R) * Hk * 4u * 2u);
+            dt.v_taps = b_vt.view(0, size_t(R) * Hk * 4u * 2u);
+            dt.q_l2_scale = b_qsc.view(); dt.rel_l2_scale = b_rsc.view(); dt.rel_proj_t = b_rpj.view();
+            dt.k_sconv_w = b_ksw.view();  dt.v_sconv_w = b_vsw.view();
+            dt.conv_ring_k = b_kr.view(); dt.conv_ring_v = b_vr.view();
+            if (dtype == KVDtype::BF16) {
+                dt.kv_cache_k = b_kbf.view(); dt.kv_cache_v = b_vbf.view();
+            } else {
+                dt.kv_cache_k = b_kq8.view(); dt.kv_cache_v = b_vq4.view();
+                dt.kv_scales_k = b_ksc.view(); dt.kv_scales_v = b_vsc.view();
+                dt.kv_hot_bf16 = b_hot.view();
+            }
+            dt.page_table = b_pt.view();
+            dt.out_gated  = out_b.view();
+            dt.pos0 = pos0; dt.num_rows = R; dt.page_tokens = page_tok;
+            dt.kv_dtype = dtype; dt.is_full_visit = true; dt.open_verify = true; dt.exact_rows = false;
+            (void)strm.begin_frame();
+            disp.encode_attn_decode_fused(strm, dt);
+            uint64_t ev = 0; (void)strm.commit(&ev); (void)strm.wait_event(ev);
+        };
+        run_r(1u, b_o1);
+        run_r(4u, b_o4);
+
+        const auto* o1 = static_cast<const uint16_t*>(b_o1.host_ptr);
+        const auto* o4 = static_cast<const uint16_t*>(b_o4.host_ptr);
+        uint32_t non_finite = 0u, bit_mm = 0u;
+        double min_cos_n1 = 1.0, min_cos_n2 = 1.0;
+        for (uint32_t h = 0; h < H; ++h) {
+            const float* ref = (h < 12u) ? v_sig1.data() : v_sig2.data();
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (uint32_t d = 0; d < Dh; ++d) {
+                const uint32_t idx = h * Dh + d;
+                if (o1[idx] != o4[idx]) ++bit_mm;
+                const float v = bf2f(o1[idx]);
+                if (!std::isfinite(v)) { ++non_finite; continue; }
+                dot += double(v) * double(ref[d]);
+                na  += double(v) * double(v);
+                nb  += double(ref[d]) * double(ref[d]);
+            }
+            const double cs = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 0.0;
+            if (h < 12u) min_cos_n1 = std::min(min_cos_n1, cs);
+            else         min_cos_n2 = std::min(min_cos_n2, cs);
+        }
+        const bool pass = (non_finite == 0u) && (min_cos_n1 >= min_cos) && (min_cos_n2 >= min_cos) && (bit_mm == 0u);
+        std::printf("[%s] %-36s cos@500K=%.5f cos@1M=%.5f non_fin=%u R1==R4_mm=%u\n",
+                    pass ? "PASS" : "FAIL", label, min_cos_n1, min_cos_n2, non_finite, bit_mm);
+        return pass;
+    };
+
+    bool ok = true;
+    ok &= run_case("1M Full Decode BF16 (pos0=1,048,570)",   KVDtype::BF16,               0.999f);
+    ok &= run_case("1M Full Decode WHT-Q4 (pos0=1,048,570)", KVDtype::WHT_KQ8B16_VQ4B32,  0.990f);
+    return ok;
+}
+
 std::string resolve_metallib(int argc, char** argv) {
     if (argc > 1 && std::filesystem::exists(argv[1])) return argv[1];
     const char* candidates[] = {
@@ -22330,6 +22557,9 @@ int main(int argc, char** argv) {
                 run_bench_v017(rng, *dev, *strm, disp);
                 return 0;
             }
+            if (std::string(argv[i]) == "--test-1m") {
+                return test_1m_context_needle(rng, *dev, *strm, disp) ? 0 : 1;
+            }
         }
         bool all_ok = true;
         all_ok &= test_wht128_and_p12(rng, *dev, *strm, disp);
@@ -22365,6 +22595,7 @@ int main(int argc, char** argv) {
         all_ok &= test_v015_accuracy(rng, *dev, *strm, disp);
         all_ok &= test_v016_accuracy(rng, *dev, *strm, disp);
         all_ok &= test_v017_accuracy(rng, *dev, *strm, disp);
+        all_ok &= test_1m_context_needle(rng, *dev, *strm, disp);
 
         std::printf("\n============================================\n");
         std::printf("Module 3 (kernels-attn-loop) G0 Suite: %s\n", all_ok ? "ALL PASSED" : "FAILED");

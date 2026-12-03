@@ -304,7 +304,26 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-For 64K long context with `2.3×` smaller KV cache, add `--kv-dtype wht_q8_q4`. For opt-in multi-branch tree verification, pass `--spec dflash-tree`.
+For **long context up to 1M (`1,048,576`) tokens** (`Inkling-2-Mini`'s full native `model_max_length` with `log_scaling_n_floor=8192`), pass `--max-model-len 1048576` and `--kv-dtype wht-q4` (`13.5 GiB` demand-paged unwired KV pool at 1M vs `32.0 GiB` in BF16; auto-sized automatically when `--ram-cache-gb` is omitted):
+
+```bash
+# 1M (1,048,576) context with WHT-Q4 KV + DFlash2 (auto-sizes 13.50 GiB demand-paged KV pool)
+./build/dynamo-serve \
+  --model weights/inkling2-turbo-v5.dynamo \
+  --dflash-model weights/dflash2-prequant \
+  --spec dflash \
+  --kv-dtype wht-q4 \
+  --max-model-len 1048576 \
+  --host 127.0.0.1 --port 8080
+```
+
+Verified on Apple M5 Max (`inkling2-turbo-v5` + `WHT-Q4` + `DFlash2`, cold `--no-prefix-cache`, 50%-depth Needle-in-a-Haystack):
+- **`70K` (`70,214` tok):** **PASS** exact needle recall · **`3,285 tok/s` prefill** (`21.38 s` TTFT) · **`117.0 tok/s` decode** · `17.19 GiB` RSS
+- **`140K` (`140,542` tok):** **PASS** exact needle recall · **`1,993 tok/s` prefill** (`70.53 s` TTFT) · **`80.5 tok/s` decode** · `17.20 GiB` RSS
+- **`281K` (`281,139` tok):** **PASS** exact needle recall · **`1,028 tok/s` prefill** (`273.39 s` TTFT) · **`25.9 tok/s` decode** · `17.12 GiB` RSS
+- **`1M` (`pos0 = 1,048,570`, `4,096` pages GPU kernel test `--test-1m`):** **PASS** exact needle recovery at `500K` & `1M` (`BF16 cos = 1.00000`, `WHT-Q4 cos = 0.99859 / 0.99852`, `0`-bit diff `R=1 == R=4`).
+
+For opt-in multi-branch tree verification, pass `--spec dflash-tree`.
 
 ### 4. Benchmark & Test
 

@@ -116,7 +116,8 @@ BufferView AttnDispatcher::alloc_split_kv_ring(MetalCommandStream& s, uint64_t n
         }
         uint64_t new_slot = std::max<uint64_t>(4ull * 1024ull * 1024ull, split_kv_slot_bytes_ * 2ull);
         while (new_slot < need_bytes) new_slot *= 2ull;
-        const uint32_t nslots = (new_slot <= 8ull * 1024ull * 1024ull) ? 8u : 4u;
+        const uint32_t nslots = (new_slot <= 8ull * 1024ull * 1024ull) ? 8u
+                                                                       : ((new_slot <= 32ull * 1024ull * 1024ull) ? 4u : 2u);
         MetalBuffer next;
         if (device_ && device_->alloc_private(uint64_t(nslots) * new_slot, 16384, &next).ok()) {
             if (split_kv_buf_.valid()) retired_split_kv_.push_back(std::move(split_kv_buf_));

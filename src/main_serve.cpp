@@ -40,7 +40,7 @@ void print_usage(const char* argv0) {
         "  --metallib <path>           Path to offline-compiled dynamo.metallib\n"
         "  --served-model-name <name>  Model ID reported on /v1/models (default: inkling-2-mini)\n"
         "  --quant <tier>              Weight tier label: native|p12|fp8-attn|turbo (default: p12)\n"
-        "  --max-model-len <N>         Maximum context length in tokens (default: 65536)\n"
+        "  --max-model-len <N>         Maximum context length in tokens (default: 65536; up to 1048576)\n"
         "  --max-batch <N>             Max concurrent sequences / --max-num-seqs (default: 16)\n"
         "  --prefill-chunk <N>         Prefill chunk size (default: 4096)\n"
         "  --busy-chunk <N>            Prefill chunk size while decode active (default: 2048)\n"
@@ -62,7 +62,7 @@ void print_usage(const char* argv0) {
         "Prefix Cache (RAM + NVMe SSD):\n"
         "  --ssd-cache-dir <dir>       NVMe SSD radix/ring cache directory (empty = RAM-only)\n"
         "  --ssd-cache-gb <GiB>        Max SSD cache size in GiB (default: 64)\n"
-        "  --ram-cache-gb <GiB>        Max unwired L1 RAM radix cache in GiB (default: 8)\n"
+        "  --ram-cache-gb <GiB>        Max unwired L1 RAM radix cache in GiB (default: 8, auto-sized for >64K)\n"
         "  --ssd-io-threads <N>        F_NOCACHE pread worker threads (default: 4)\n"
         "  --no-prefix-cache           Disable radix prefix cache\n"
         "  --no-ring-snapshots         Disable prompt-boundary SWA/conv ring snapshots\n"
@@ -115,6 +115,7 @@ int main(int argc, char** argv) {
     dynamo::server::HttpServerConfig http_cfg;
     dynamo::server::ServerLaunchMeta launch_meta;
     bool dflash_requested = false;
+    bool ram_cache_gb_explicit = false;
     uint32_t pending_spec_k = 0;
     bool has_pending_spec_k = false;
 
@@ -308,6 +309,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
             engine_cfg.ram_cache_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+            ram_cache_gb_explicit = true;
         } else if (flag == "--max-model-len") {
             if (!next_val(i, flag, eq_val, &val) || !parse_u32(val, &engine_cfg.max_model_len)) {
                 fmt::print(stderr, "Error: invalid --max-model-len: {}\n", val);
@@ -482,6 +484,36 @@ int main(int argc, char** argv) {
     }
     fmt::print(stderr, "[dynamo-serve] Tokenizer ready (vocab_real={}, eos={}, pad={})\n",
                tokenizer->vocab_size_real(), tokenizer->eos_token_id(), tokenizer->pad_token_id());
+
+    {
+        uint64_t visit_tok_bytes = 4096ULL; // BF16 default: 2048 K + 2048 V
+        switch (engine_cfg.kv_dtype) {
+            case dynamo::KVDtype::BF16:              visit_tok_bytes = 4096ULL; break;
+            case dynamo::KVDtype::Q8_B32:            visit_tok_bytes = 2176ULL; break;
+            case dynamo::KVDtype::WHT_KQ8B16_VQ8B32: visit_tok_bytes = 2240ULL; break;
+            case dynamo::KVDtype::WHT_KQ8B16_VQ4B32: visit_tok_bytes = 1728ULL; break;
+        }
+        const uint32_t page_toks = (engine_cfg.kv_page_tokens > 0u) ? engine_cfg.kv_page_tokens : 256u;
+        const uint64_t full_page_bytes = static_cast<uint64_t>(page_toks) *
+                                         static_cast<uint64_t>(dynamo::kNumFullVisits) * visit_tok_bytes;
+        const uint64_t min_pages = (static_cast<uint64_t>(engine_cfg.max_model_len) + page_toks - 1ULL) / page_toks;
+        const uint64_t min_ram_bytes = min_pages * full_page_bytes;
+        if (!ram_cache_gb_explicit && engine_cfg.ram_cache_max_bytes < min_ram_bytes) {
+            engine_cfg.ram_cache_max_bytes = min_ram_bytes;
+            fmt::print(stderr,
+                       "[dynamo-serve] Auto-sized unwired RAM KV pool to {:.2f} GiB ({} pages) to fit max_model_len={} (demand-paged)\n",
+                       static_cast<double>(min_ram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                       min_pages, engine_cfg.max_model_len);
+        } else if (ram_cache_gb_explicit && engine_cfg.ram_cache_max_bytes < min_ram_bytes) {
+            const uint64_t fit_pages = engine_cfg.ram_cache_max_bytes / std::max<uint64_t>(1ULL, full_page_bytes);
+            const uint64_t fit_tokens = fit_pages * page_toks;
+            fmt::print(stderr,
+                       "[dynamo-serve] Warning: --ram-cache-gb ({:.2f} GiB) fits at most {} tokens (< max_model_len={}); need >= {:.2f} GiB\n",
+                       static_cast<double>(engine_cfg.ram_cache_max_bytes) / (1024.0 * 1024.0 * 1024.0),
+                       fit_tokens, engine_cfg.max_model_len,
+                       static_cast<double>(min_ram_bytes) / (1024.0 * 1024.0 * 1024.0));
+        }
+    }
 
     fmt::print(stderr, "[dynamo-serve] Initializing engine from {}\n", engine_cfg.model_path);
     std::unique_ptr<dynamo::Engine> engine;
